@@ -302,22 +302,27 @@ async fn fetch_cms_page(
     }
 }
 
-/// 单站详情：ac=detail&ids=（P19 按 `api|vodId` 缓存，追更巡检也走这里）
+/// 单站详情：ac=detail&ids=。历史续播主动回源，其余调用按 `api|vodId` 复用缓存。
 async fn detail_one(
     store: &CacheStore,
     policy: &SrcCachePolicy,
     api: &str,
     vod_id: &str,
+    refresh: bool,
 ) -> Result<(CmsVodItem, Mark), String> {
     let key = format!("{api}|{vod_id}");
-    let (body, mark) = fetch_text_cached(store, policy, KIND_DETAIL, &key, async {
-        fetch_text(&cms::detail_url(api, vod_id)).await
-    })
-    .await?;
+    let url = cms::detail_url(api, vod_id);
+    let (body, mark) = if refresh {
+        (fetch_text(&url).await?, Mark::default())
+    } else {
+        fetch_text_cached(store, policy, KIND_DETAIL, &key, fetch_text(&url)).await?
+    };
     let items = match cms::parse_vod_list(&body) {
         Ok(v) => v,
         Err(e) => {
-            store.src_cache_invalidate(KIND_DETAIL, &key);
+            if !refresh {
+                store.src_cache_invalidate(KIND_DETAIL, &key);
+            }
             return Err(e);
         }
     };
@@ -325,8 +330,11 @@ async fn detail_one(
         .iter()
         .find(|i| i.vod_id == vod_id)
         .cloned()
-        .or_else(|| items.into_iter().next())
+        .or_else(|| if refresh { None } else { items.into_iter().next() })
         .ok_or_else(|| "详情无数据".to_string())?;
+    if refresh && !item.vod_play_url.trim().is_empty() {
+        remember(store, policy, KIND_DETAIL, &key, &body);
+    }
     Ok((item, mark))
 }
 
@@ -1145,7 +1153,8 @@ pub async fn handle(
                 .and_then(|sid| store.get_catalog_source(sid).ok().flatten())
                 .map(|s| s.name)
                 .unwrap_or_else(|| api_host(&api));
-            match detail_one(store, &policy, &api, &vod_id).await {
+            let refresh = params.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+            match detail_one(store, &policy, &api, &vod_id, refresh).await {
                 Ok((item, mark)) => {
                     let detail = item_to_detail(&item, &api, &site_name);
                     Ok(json!({
@@ -1216,7 +1225,7 @@ pub async fn handle(
                     let site_name = e.site_name.clone();
                     let pol = policy.clone();
                     async move {
-                        detail_one(store, &pol, &api, &vod_id)
+                        detail_one(store, &pol, &api, &vod_id, false)
                             .await
                             .map(|(it, _)| (it, api, vod_id, site_name))
                     }
@@ -1438,8 +1447,14 @@ pub async fn handle(
                     "invalid params: title / episodeUrl required",
                 ));
             }
-            let key = history_key(params);
-            let prev = store.get_play_history(&key).ok().flatten();
+            // 换站续播更新原记录，避免留下仍指向失效地址的历史卡片。
+            let resumed_row = nonempty(str_param(params, "historyKey").unwrap_or(""))
+                .and_then(|key| store.get_play_history(&key).ok().flatten());
+            let key = resumed_row
+                .as_ref()
+                .map(|row| row.key.clone())
+                .unwrap_or_else(|| history_key(params));
+            let prev = resumed_row.or_else(|| store.get_play_history(&key).ok().flatten());
             let mut rec = PlayHistoryRecord {
                 key,
                 title,
@@ -1463,6 +1478,7 @@ pub async fn handle(
             };
             // 换集（同片不同集）从 0 开始；同一集重播保留旧进度（用户可能是来续播的）
             let same_episode = match prev.as_ref() {
+                Some(p) if str_param(params, "resumedFromUrl") == Some(p.episode_url.as_str()) => true,
                 Some(p) if !rec.episode_name.is_empty() => p.episode_name == rec.episode_name,
                 Some(p) => p.episode_url == rec.episode_url,
                 None => false,
@@ -1796,7 +1812,7 @@ async fn refresh_favorite_sources(
                 let api = j.api.clone();
                 let vod_id = j.vod_id.clone();
                 let pol = policy.clone();
-                async move { detail_one(store, &pol, &api, &vod_id).await.map(|(it, _)| it) }
+                async move { detail_one(store, &pol, &api, &vod_id, false).await.map(|(it, _)| it) }
             });
             let done = join_all(futs).await;
             for (j, r) in batch.into_iter().zip(done) {

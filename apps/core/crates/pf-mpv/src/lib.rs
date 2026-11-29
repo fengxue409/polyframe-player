@@ -337,9 +337,14 @@ impl MpvHost {
 
     /// 载入媒体。窗口显隐跟随 `surface_visible`：在别的页面上自动连播下一集时，
     /// loadfile 不能把视频窗口重新弹出来盖住当前页面。
-    pub fn load(&self, url: &str, paused: bool) -> Result<(), String> {
+    pub fn load(&self, url: &str, paused: bool, start_at: Option<f64>) -> Result<(), String> {
         self.set_property("pause", if paused { "yes" } else { "no" })?;
-        let r = self.command(&["loadfile", url, "replace"]);
+        let r = if let Some(seconds) = start_at {
+            let options = format!("start={seconds}");
+            self.command(&["loadfile", url, "replace", "-1", &options])
+        } else {
+            self.command(&["loadfile", url, "replace"])
+        };
         if r.is_ok() && self.surface_visible() {
             self.show();
         }

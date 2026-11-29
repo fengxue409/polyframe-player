@@ -2,7 +2,7 @@
  * P19 无头冒烟测试：片源内容缓存（src_cache）
  *
  *  A. 搜索缓存：同一关键词第二次不再回源（origin 命中数不变），出参 cache.fromCache=1
- *  B. 详情缓存：同一 vodId 第二次命中缓存
+ *  B. 详情缓存：普通请求复用缓存，历史续播能主动刷新仍在有效期内的详情
  *  C. 海报缓存：/pic 首次 miss 落盘，二次 x-pf-cache=hit，图床只被打一次
  *  D. 解析直链缓存：二次 resolve 返回 cached=true，解析接口只被打一次
  *  E. TTL 过期 + 源站挂掉 → 回退旧数据（cache.stale=1，卡片仍在）
@@ -45,7 +45,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 /** 假源：苹果CMS 采集站 + 图床 + 解析接口（fail=true 时全站 503） */
 function startOrigin() {
-  const state = { fail: false }
+  const state = { fail: false, detailEpisodeCount: 1 }
   const hits = { list: 0, search: 0, fallback: 0, detail: 0, poster: 0, parse: 0 }
   const VOD = {
     vod_id: 1,
@@ -74,8 +74,11 @@ function startOrigin() {
       }
       if (ac === 'detail' && u.searchParams.get('ids')) {
         hits.detail++
+        const vod_play_url = Array.from({ length: state.detailEpisodeCount }, (_, i) =>
+          `第 ${i + 1} 集$http://127.0.0.1:1/media/ep${i + 1}.m3u8`
+        ).join('#')
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ code: 1, list: [VOD] }))
+        res.end(JSON.stringify({ code: 1, list: [{ ...VOD, vod_play_url }] }))
         return
       }
       if (ac === 'detail') {
@@ -138,10 +141,10 @@ function startCore(envOverride = {}) {
     const timer = setTimeout(() => reject(new Error('等待 PF_CORE_PORT 超时')), 20000)
     const onData = (d) => {
       buf += d.toString()
-      const m = buf.match(/PF_CORE_PORT=(\d+)/)
-      const t = buf.match(/PF_CORE_TOKEN=([0-9a-f]+)/)
-      if (t) rpcToken = t[1]
-      if (m) {
+      const m = buf.match(/^PF_CORE_PORT=(\d+)\r?\n/m)
+      const t = buf.match(/^PF_CORE_TOKEN=([0-9a-f]+)\r?\n/m)
+      if (m && t) {
+        rpcToken = t[1]
         clearTimeout(timer)
         proc.stdout.off('data', onData)
         resolve(Number(m[1]))
@@ -201,6 +204,7 @@ function connectRpc(port) {
 
 let proc = null
 let origin = null
+let socket = null
 const TTL = 2500
 
 try {
@@ -211,7 +215,9 @@ try {
   })
   proc = first.proc
   const port = await first.portReady
-  const { request } = connectRpc(port)
+  const rpc = connectRpc(port)
+  socket = rpc.socket
+  const { request } = rpc
   const hello = await request('core.hello')
   const proxyBase = `http://127.0.0.1:${hello.proxyPort}/pic/${hello.proxyToken}`
 
@@ -221,6 +227,10 @@ try {
 
   // ============ 准备：注册源站 ============
   console.log(`\n${DIM}—— A 搜索缓存 ——${RESET}`)
+  const { sources } = await request('catalog.source.list')
+  for (const source of sources.filter((s) => s.enabled)) {
+    await request('catalog.source.update', { id: source.id, enabled: false })
+  }
   await request('catalog.source.add', { name: '冒烟源', api })
   const q = '冒烟'
   const s1 = await request('catalog.search', { q })
@@ -244,6 +254,24 @@ try {
   check('二次详情命中缓存', d2.cache.fromCache === 1, JSON.stringify(d2.cache))
   check('二次详情零回源', origin.hits.detail === detailHits)
   check('详情剧集仍在', (d2.detail.groups?.[0]?.episodes ?? []).length === 1)
+  origin.state.detailEpisodeCount = 3
+  const refreshedDetail = await request('catalog.detail', { api, vodId: '1', refresh: true })
+  check('历史续播强制回源并看到新增剧集',
+    origin.hits.detail === detailHits + 1 && refreshedDetail.cache.fromCache === 0 &&
+    refreshedDetail.detail.groups?.[0]?.episodes.length === 3)
+  origin.state.fail = true
+  try {
+    await request('catalog.detail', { api, vodId: '1', refresh: true })
+    check('主动刷新失败时返回错误供历史快照兜底', false)
+  } catch (e) {
+    check('主动刷新失败时返回错误供历史快照兜底', e.message.includes('HTTP 503'))
+  } finally {
+    origin.state.fail = false
+  }
+  const updatedCache = await request('catalog.detail', { api, vodId: '1' })
+  check('刷新成功更新缓存，后续刷新失败保留缓存',
+    origin.hits.detail === detailHits + 1 && updatedCache.cache.fromCache === 1 &&
+    updatedCache.detail.groups?.[0]?.episodes.length === 3)
 
   // ============ C 海报缓存 ============
   console.log(`\n${DIM}—— C 海报缓存 ——${RESET}`)
@@ -337,6 +365,7 @@ try {
 } catch (e) {
   check('冒烟执行未抛异常', false, e.message)
 } finally {
+  socket?.destroy()
   try {
     origin?.close()
   } catch {

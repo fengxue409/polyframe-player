@@ -502,7 +502,7 @@ export interface WatchProgress {
  * 无来源站（直链/网盘/磁力/解析）按归一化后的 URL 去重。
  */
 export interface PlayHistoryItem {
-  /** 去重键：`vod|api|vodId` 或 `url|scheme://host/path` */
+  /** 历史记录键，续播换源时保留原键。 */
   key: string
   title: string
   episodeName: string
@@ -511,7 +511,7 @@ export interface PlayHistoryItem {
   api?: string
   vodId?: string
   poster?: string
-  /** 剧集快照 JSON：CatalogEpisodeGroup[]（续播不用重新回源） */
+  /** 剧集快照 JSON：CatalogEpisodeGroup[]（续播回源失败时使用） */
   groups: string
   groupIndex: number
   positionSec: number
@@ -1111,7 +1111,7 @@ export interface RpcMethodMap {
   /** hwnd=主窗口 HWND（10 进制），0 = headless（vo=null，冒烟用） */
   'mpv.attach': { params: { hwnd: number }; result: { attached: boolean; reused?: boolean; headless?: boolean } }
   'mpv.detach': { params: undefined; result: { detached: boolean } }
-  'mpv.load': { params: { url: string; paused?: boolean }; result: { loaded: boolean } }
+  'mpv.load': { params: { url: string; paused?: boolean; startAt?: number }; result: { loaded: boolean } }
   'mpv.stop': { params: undefined; result: { stopped: boolean } }
   'mpv.seek': { params: { seconds: number; absolute?: boolean }; result: { seeked: boolean } }
   /** 子窗口移动（父窗口客户区物理像素，renderer 侧完成 DPI 换算） */
@@ -1192,7 +1192,7 @@ export interface RpcMethodMap {
   }
   /** 单站详情：ac=detail&ids= 拉取完整元数据与分组剧集 */
   'catalog.detail': {
-    params: { api: string; vodId: string; sourceId?: string }
+    params: { api: string; vodId: string; sourceId?: string; refresh?: boolean }
     result: { detail: CatalogDetail; cache?: CacheSummary }
   }
   'catalog.favorite.list': { params: undefined; result: { favorites: Favorite[] } }
@@ -1272,6 +1272,8 @@ export interface RpcMethodMap {
       api?: string
       vodId?: string
       poster?: string
+      historyKey?: string
+      resumedFromUrl?: string
       groups?: CatalogEpisodeGroup[]
       groupIndex?: number
     }

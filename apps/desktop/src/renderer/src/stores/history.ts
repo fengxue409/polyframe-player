@@ -5,7 +5,7 @@
  * 「最近播放」与「进度」两件事。
  * - 起播/换集：`record()`（PlayerView 监听当前任务变化时调用）
  * - 进度：`updateProgress()`（与收藏进度同一 5s 节流）
- * - 续播：`resume()`，用记录里的剧集快照重建队列，不重新回源
+ * - 续播：`resume()`，刷新剧集并在原地址失效时查找同一集的备用片源
  */
 import { defineStore } from 'pinia'
 import { RpcMethod, type CatalogEpisodeGroup, type PlayHistoryItem } from '@polyframe/shared'
@@ -28,6 +28,8 @@ function normalizePayload(p: HistoryRecordPayload): HistoryRecordPayload {
     api: p.api || undefined,
     vodId: p.vodId || undefined,
     poster: p.poster || undefined,
+    historyKey: p.historyKey || undefined,
+    resumedFromUrl: p.resumedFromUrl || undefined,
     // 剧集快照可能是几万字符，只在真有内容时带
     groups: p.groups?.length ? (JSON.parse(JSON.stringify(p.groups)) as CatalogEpisodeGroup[]) : undefined,
     groupIndex: p.groupIndex ?? 0
@@ -43,6 +45,8 @@ export interface HistoryRecordPayload {
   api?: string
   vodId?: string
   poster?: string
+  historyKey?: string
+  resumedFromUrl?: string
   groups?: CatalogEpisodeGroup[]
   groupIndex?: number
 }
@@ -292,34 +296,12 @@ export const useHistoryStore = defineStore('history', {
       this.activeKey = ''
     },
 
-    /**
-     * 续播：优先用记录里的剧集快照原地重建队列（不重新回源），
-     * 没有快照（直链/网盘/磁力）就按记录的 URL 重新起播。
-     */
+    /** 首页和历史页共享续播入口。 */
     async resume(item: PlayHistoryItem): Promise<void> {
-      const catalog = useCatalogStore()
-      const groups = parseHistoryGroups(item.groups)
       // 续播定位：看过 >15s 且距片尾 >30s 才跳，否则从头（与「继续观看」同口径）
       const nearEnd = item.durationSec > 0 && item.positionSec > item.durationSec - 30
-      catalog.pendingSeek = item.positionSec > 15 && !nearEnd ? item.positionSec : 0
-
-      if (groups.length) {
-        const gi = Math.max(0, Math.min(item.groupIndex, groups.length - 1))
-        const eps = groups[gi].episodes
-        const idx = Math.max(0, eps.findIndex((e) => e.name === item.episodeName))
-        await catalog.playFromQueue(eps, idx, item.title, '', {
-          title: item.title,
-          poster: item.poster,
-          siteName: item.siteName ?? '历史记录',
-          api: item.api,
-          vodId: item.vodId,
-          groups,
-          groupIndex: gi
-        })
-        return
-      }
-      catalog.setLooseContext(item.title, item.siteName || '历史记录')
-      await catalog.playEpisode(item.episodeUrl, item.title)
+      const position = item.positionSec > 15 && !nearEnd ? item.positionSec : 0
+      await useCatalogStore().resumeHistory(item, parseHistoryGroups(item.groups), position)
     }
   }
 })

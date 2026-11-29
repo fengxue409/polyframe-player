@@ -2,8 +2,7 @@
 
 Windows 桌面端视频播放器：**多源镜像聚合 + 自动分片 + 多线程并行加载 + 边下边播**。
 
-播放内核基于 libmpv，下载引擎、解析器、播放内核各自独立进程，坏源或崩溃不拖垮 UI。
-界面为 Electron + Vue 3；核心逻辑由 Rust 实现，通过本地 TCP 上的 JSON-RPC 与前端通信。
+桌面界面使用 Electron + Vue 3。独立的 Rust 进程 `pf-core.exe` 负责下载、解析、本地代理、libmpv 播放和 SQLite 存储。Electron 主进程通过本地 TCP 上的 JSON-RPC 与内核通信，渲染层通过 preload 暴露的接口调用主进程。
 
 > ⚠️ 本项目**仅用于技术研究与个人学习**，不提供、不存储、不分发任何音视频内容。
 > 程序本身不含内容资源，所聚合的第三方源站由其运营方负责。请在遵守当地法律法规的前提下使用。
@@ -14,7 +13,7 @@ Windows 桌面端视频播放器：**多源镜像聚合 + 自动分片 + 多线�
 
 ```
 ┌─────────────── Electron 主进程 ───────────────┐
-│  window / 托盘 / 本地回环代理 / 日志           │
+│  window / 更新 / 日志                         │
 │        │ preload (contextBridge)              │
 │        ▼                                       │
 │  Renderer: Vue 3 + Pinia + Vite               │
@@ -35,7 +34,7 @@ Windows 桌面端视频播放器：**多源镜像聚合 + 自动分片 + 多线�
 | `pf-core` | `apps/core/crates/pf-core` | RPC 服务端、任务生命周期、设置与历史、聚合搜索 |
 | `pf-engine` | `apps/core/crates/pf-engine` | 分片下载调度、连接池、断点续存、缓存与清理 |
 | `pf-parser` | `apps/core/crates/pf-parser` | CMS 采集站协议、页面提取、直链识别 |
-| `pf-proxy` | `apps/core/crates/pf-proxy` | 本地 HTTP 代理，播放与下载的唯一边界 |
+| `pf-proxy` | `apps/core/crates/pf-proxy` | 内核进程内的本地 HTTP 代理，为播放器提供分片和直通流 |
 | `pf-mpv` | `apps/core/crates/pf-mpv` | libmpv 内核绑定与子窗口管理 |
 | `pf-danmaku` | `apps/core/crates/pf-danmaku` | 弹幕协议、ASS 渲染、轨道调度 |
 | `pf-netdisk` | `apps/core/crates/pf-netdisk` | 网盘 Provider（阿里云盘 / 百度网盘等）授权与直链 |
@@ -48,7 +47,7 @@ Windows 桌面端视频播放器：**多源镜像聚合 + 自动分片 + 多线�
 ## 环境要求
 
 - Windows 10/11 x64
-- Node.js ≥ 20、pnpm 9+
+- Node.js 20.19+（20.x）或 22.12+，pnpm 9+
 - Rust stable（MSVC toolchain）
 - Visual Studio 2022 Build Tools（C++ 桌面开发负载）
 - libmpv 二进制（见下节，不入库）
@@ -87,11 +86,14 @@ pnpm -r typecheck
 
 ```bash
 pnpm dev    # 开发模式（electron-vite）
-pnpm dist   # 打包：NSIS 安装包 + 免安装版，输出到 apps/desktop/release/
+pnpm dist   # 打包：NSIS 安装包 + 免安装版，输出到 apps/desktop/release/<version>/
+pnpm dist:dry # 打印打包命令和产物路径
 ```
 
 `pnpm dist` 依赖上一步产出的 `apps/core/target/release/pf-core.exe` 与 libmpv DLL，
 electron-builder 通过 `extraResources` 将其放入 `<install>/resources/pf-core/`。
+
+`pnpm smoke` 使用已编译的内核与本地 HTTP 测试源，验证 RPC、代理回源、多源容错、缓存和导出。
 
 ## 运行期配置
 

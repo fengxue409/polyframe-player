@@ -25,7 +25,6 @@ import {
   readFileSync,
   rmSync,
   statSync,
-  unlinkSync,
   writeFileSync
 } from 'node:fs'
 import fs from 'node:fs'
@@ -102,6 +101,11 @@ interface ReleaseAsset {
   name: string
   size: number
   browser_download_url: string
+}
+
+interface PickedAsset {
+  asset: ReleaseAsset
+  sha: ReleaseAsset | null
 }
 
 interface GithubRelease {
@@ -234,7 +238,7 @@ export class Updater {
     this.state.config = { ...this.config }
     this.cleanupPortableAfterUpgrade()
     this.state.backupAvailable = this.hasPortableBackup()
-    this.scheduleAutoCheck()
+    this.scheduleAutoCheck(10_000, 'startup')
     diag('update', `init form=${this.state.form} v${this.state.currentVersion} repo=${this.config.repo}`)
   }
 
@@ -278,7 +282,7 @@ export class Updater {
   }
 
   async setConfig(patch: Partial<UpdateConfig>): Promise<UpdateState> {
-    const prevInterval = this.config.intervalHours
+    const { enabled, intervalHours } = this.config
     this.config = {
       ...this.config,
       ...patch,
@@ -292,8 +296,10 @@ export class Updater {
     }
     this.state.config = { ...this.config }
     this.saveConfig()
-    if (patch.intervalHours !== undefined && patch.intervalHours !== prevInterval) this.scheduleAutoCheck()
-    if (patch.enabled === true) void this.check('config-enabled')
+    if (this.config.enabled !== enabled || this.config.intervalHours !== intervalHours) {
+      this.scheduleAutoCheck()
+    }
+    if (this.config.enabled && !enabled) void this.check('config-enabled')
     this.emit()
     return this.state
   }
@@ -307,10 +313,9 @@ export class Updater {
       .map((s) => s.trim())
       .filter(Boolean)
       .map((prefix, i) => ({ id: `custom-${i + 1}`, prefix: prefix.endsWith('/') ? prefix : `${prefix}/` }))
-    const all = [...list, ...extra]
+    const all = [...list, ...extra].filter((c) => !this.config.disabledChannels.includes(c.id))
     const good = all.find((c) => c.id === this.config.lastGoodChannel)
-    const rest = all.filter((c) => c.id !== this.config.lastGoodChannel && !this.config.disabledChannels.includes(c.id))
-    return good ? [good, ...rest] : rest
+    return good ? [good, ...all.filter((c) => c !== good)] : all
   }
 
   /** 通道可用性探测（UI 手动触发）：逐个 GET 元数据 URL 计时 */
@@ -370,24 +375,25 @@ export class Updater {
 
   // ----- 检查 -----
 
-  /** 拉最新 Release 元数据；返回 null 表示网络全挂但不想报错打扰的场合暂不区分 */
-  private async fetchLatest(): Promise<{ release: GithubRelease; channelId: string }> {
-    const url = `https://api.github.com/repos/${this.config.repo}/releases/latest`
+  private async fetchRelease(tag?: string): Promise<{ release: GithubRelease; channelId: string }> {
+    const releasePath = tag ? `tags/${encodeURIComponent(tag)}` : 'latest'
+    const url = `https://api.github.com/repos/${this.config.repo}/releases/${releasePath}`
     const { res, channelId } = await this.fetchViaChannels(url, METADATA_TIMEOUT_MS, {
       Accept: 'application/vnd.github+json'
     })
     const release = (await res.json()) as GithubRelease
     if (!release.tag_name) throw new Error('元数据缺少 tag_name')
+    if (tag && release.tag_name !== tag) throw new Error(`更新源返回的版本与 ${tag} 不一致`)
     return { release, channelId }
   }
 
-  private pickAsset(release: GithubRelease): { asset: ReleaseAsset; sha: ReleaseAsset | null } | null {
+  private pickAsset(release: GithubRelease): PickedAsset | null {
     const assets = (release.assets ?? []).filter((a) => a && a.name && !a.name.endsWith('.blockmap'))
     const exe = assets.filter((a) => a.name.toLowerCase().endsWith('.exe'))
     const target =
       this.state.form === 'portable'
         ? exe.find((a) => !/setup/i.test(a.name))
-        : exe.find((a) => /setup/i.test(a.name)) ?? exe[0]
+        : exe.find((a) => /setup/i.test(a.name))
     if (!target) return null
     const sha = assets.find((a) => a.name === `${target.name}.sha256`) ?? null
     return { asset: target, sha }
@@ -410,10 +416,11 @@ export class Updater {
       return this.state
     }
     this.checking = true
+    this.state.pkg = null
     this.setPhase('checking')
     diag('update', `check (${reason}) repo=${this.config.repo}`)
     try {
-      const { release, channelId } = await this.fetchLatest()
+      const { release, channelId } = await this.fetchRelease()
       this.state.channel = channelId
       const info = this.toReleaseInfo(release)
       this.state.latest = info
@@ -426,17 +433,19 @@ export class Updater {
         if (!picked) {
           this.setPhase('error', `Release ${info.tag} 未提供${this.state.form === 'portable' ? '便携版' : '安装版'}安装包`)
         } else {
-          this.setPhase('available')
           diag('update', `new version ${info.tag} asset=${picked.asset.name} (${Math.round(picked.asset.size / 1048576)}MB)`)
           // 已缓存过同版本包则直接标记就绪
           const cached = this.findCachedPkg(info.tag, picked.asset)
           if (cached) {
-            this.state.pkg = { path: cached, tag: info.tag, name: picked.asset.name, shaVerified: false }
+            this.state.pkg = await this.verifyPackage(info.tag, picked, cached)
             this.setPhase('downloaded')
-          } else if (this.config.autoDownload) {
-            this.checking = false
-            void this.download('auto')
-            return this.state
+          } else {
+            this.setPhase('available')
+            if (this.config.autoDownload) {
+              this.checking = false
+              void this.download('auto')
+              return this.state
+            }
           }
         }
       }
@@ -452,16 +461,41 @@ export class Updater {
   private findCachedPkg(tag: string, asset: ReleaseAsset): string | null {
     const file = path.join(updatesDir(), `${sanitizeTag(tag)}-${asset.name}`)
     try {
-      return existsSync(file) && statSync(file).size === asset.size ? file : null
+      const stat = statSync(file)
+      return stat.isFile() && stat.size === asset.size ? file : null
     } catch {
       return null
     }
   }
 
+  private async verifyPackage(tag: string, { asset, sha }: PickedAsset, file: string): Promise<NonNullable<UpdateState['pkg']>> {
+    if (sha) {
+      const { res } = await this.fetchViaChannels(sha.browser_download_url, SHA_TIMEOUT_MS)
+      const expect = (await res.text()).match(/\b[0-9a-fA-F]{64}\b/)?.[0]?.toLowerCase()
+      if (!expect) throw new Error('SHA256 校验文件格式无效')
+      const actual = await sha256File(file)
+      if (actual !== expect) {
+        rmSync(file, { force: true })
+        throw new Error(`SHA256 校验不匹配（期望 ${expect.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…）`)
+      }
+    }
+    return { path: file, tag, name: asset.name, shaVerified: !!sha }
+  }
+
+  private async downloadRelease(tag: string, picked: PickedAsset): Promise<NonNullable<UpdateState['pkg']>> {
+    const { asset } = picked
+    const cached = this.findCachedPkg(tag, asset)
+    if (cached) return this.verifyPackage(tag, picked, cached)
+    const file = path.join(updatesDir(), `${sanitizeTag(tag)}-${asset.name}`)
+    this.state.progress = { received: 0, total: asset.size, speed: 0 }
+    await this.downloadWithResume(asset.browser_download_url, file, asset.size)
+    return this.verifyPackage(tag, picked, file)
+  }
+
   // ----- 下载（断点续传） -----
 
   async download(reason = 'manual'): Promise<UpdateState> {
-    if (this.downloading) return this.state
+    if (this.checking || this.downloading || this.applyRequested) return this.state
     const latest = this.state.latest
     if (!latest) {
       // 没检查过就点下载：先查再下
@@ -470,41 +504,19 @@ export class Updater {
       return this.download(reason)
     }
     this.downloading = true
-    this.setPhase('downloading')
+    this.state.pkg = null
     this.state.progress = { received: 0, total: 0, speed: 0 }
+    this.setPhase('downloading')
+    diag('update', `download (${reason}) version=${latest.tag}`)
     try {
-      const { release } = await this.fetchLatest()
+      const { release } = await this.fetchRelease(latest.tag)
       const picked = this.pickAsset(release)
       if (!picked) throw new Error('Release 资产里找不到对应安装包')
-      const { asset, sha } = picked
-      const file = path.join(updatesDir(), `${sanitizeTag(latest.tag)}-${asset.name}`)
-      this.state.progress.total = asset.size
-      await this.downloadWithResume(asset.browser_download_url, file, asset.size)
-      // 校验
-      let shaVerified = false
-      if (sha) {
-        try {
-          const { res } = await this.fetchViaChannels(sha.browser_download_url, SHA_TIMEOUT_MS)
-          const text = await res.text()
-          const expect = text.match(/[0-9a-fA-F]{64}/)?.[0]?.toLowerCase()
-          if (expect) {
-            const actual = await sha256File(file)
-            if (actual !== expect) {
-              try { unlinkSync(file) } catch { /* 清理失败不影响报错 */ }
-              throw new Error(`SHA256 校验不匹配（期望 ${expect.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…）`)
-            }
-            shaVerified = true
-          }
-        } catch (err) {
-          if ((err as Error).message.includes('SHA256')) throw err
-          diag('update', `sha256 资产拉取失败（跳过校验）：${(err as Error).message}`)
-        }
-      }
-      this.state.pkg = { path: file, tag: latest.tag, name: asset.name, shaVerified }
+      this.state.pkg = await this.downloadRelease(latest.tag, picked)
       this.state.progress = null
       this.state.error = ''
       this.setPhase('downloaded')
-      diag('update', `downloaded ${file} shaVerified=${shaVerified}`)
+      diag('update', `downloaded ${this.state.pkg.path} shaVerified=${this.state.pkg.shaVerified}`)
     } catch (err) {
       this.state.progress = null
       this.setPhase('error', `下载失败：${(err as Error).message}（保留断点，可重试）`)
@@ -519,15 +531,17 @@ export class Updater {
    * 45s 无字节即断，保留 .part 下次继续。
    */
   private async downloadWithResume(url: string, file: string, totalSize: number): Promise<void> {
+    if (!Number.isSafeInteger(totalSize) || totalSize <= 0) throw new Error('更新包大小无效')
     mkdirSync(path.dirname(file), { recursive: true })
+    const part = `${file}.part`
     let received = 0
     try {
-      received = statSync(`${file}.part`).size
-      if (received > totalSize && totalSize > 0) received = 0 // 上游换包了，断点作废
+      received = statSync(part).size
+      if (received > totalSize) received = 0
     } catch {
       received = 0
     }
-    for (let attempt = 1; attempt <= 5; attempt++) {
+    for (let attempt = 1; attempt <= 5 && received < totalSize; attempt++) {
       const headers: Record<string, string> = {}
       if (received > 0) headers.Range = `bytes=${received}-`
       // 空闲超时：45s 没有任何字节就 abort（区别于总时长超时，大包慢网也能下完）
@@ -550,12 +564,24 @@ export class Updater {
         if (idleTimer) clearTimeout(idleTimer)
         throw new Error('响应无内容')
       }
+      if (res.status === 206) {
+        const range = res.headers.get('content-range')?.match(/^bytes (\d+)-(\d+)\/(\d+)$/i)
+        if (!range || Number(range[1]) !== received || Number(range[2]) >= totalSize || Number(range[3]) !== totalSize) {
+          if (idleTimer) clearTimeout(idleTimer)
+          await res.body.cancel()
+          if (received === 0) throw new Error('下载响应的分片范围无效')
+          received = 0
+          continue
+        }
+      }
 
-      const fd = openSync(`${file}.part`, received > 0 ? 'a' : 'w')
+      let fd: number | undefined
       let lastEmit = 0
       let lastBytes = received
       let lastTime = Date.now()
       try {
+        const target = openSync(part, received > 0 ? 'a' : 'w')
+        fd = target
         const reader = res.body.getReader()
         await new Promise<void>((resolve, reject) => {
           const armIdle = (): void => {
@@ -576,7 +602,7 @@ export class Updater {
                 }
                 const buf = Buffer.from(value)
                 try {
-                  fs.writeSync(fd, buf)
+                  fs.writeSync(target, buf)
                 } catch (err) {
                   reject(err as Error)
                   return
@@ -602,25 +628,23 @@ export class Updater {
           }
           pump()
         })
-      } catch (err) {
-        // 空闲超时/IO 错误：关句柄保住 .part，外层重试继续断点
-        throw err
       } finally {
         if (idleTimer) clearTimeout(idleTimer)
-        try { closeSync(fd) } catch { /* 已关 */ }
+        ac.abort()
+        if (fd !== undefined) closeSync(fd)
       }
-      // 校验大小：对齐或超出预期（totalSize 未知时以服务器 Content-Range 头为准，这里只做下限保护）
-      const have = statSync(`${file}.part`).size
-      if (totalSize > 0 && have >= totalSize) {
-        if (have > totalSize) {
-          fs.truncateSync(`${file}.part`, totalSize)
-        }
-        rmSync(file, { force: true })
-        fs.renameSync(`${file}.part`, file)
-        return
+      received = statSync(part).size
+      if (received > totalSize) {
+        rmSync(part, { force: true })
+        throw new Error('下载大小超过发布包大小')
       }
-      received = have
-      diag('update', `download attempt ${attempt} incomplete: ${have}/${totalSize}，继续断点重试`)
+      if (received < totalSize) {
+        diag('update', `download attempt ${attempt} incomplete: ${received}/${totalSize}，继续断点重试`)
+      }
+    }
+    if (received === totalSize) {
+      fs.renameSync(part, file)
+      return
     }
     throw new Error('多次重试后仍未下载完整（断点已保留）')
   }
@@ -816,29 +840,28 @@ export class Updater {
 
   /** 回退：下载并安装指定历史版本（同一套下载/校验/安装流程） */
   async installVersion(tag: string): Promise<UpdateState> {
-    if (this.downloading || this.applyRequested) return this.state
+    if (this.checking || this.downloading || this.applyRequested) return this.state
+    if (!tag) {
+      this.setPhase('error', '缺少要安装的版本号')
+      return this.state
+    }
+    this.downloading = true
+    this.state.pkg = null
+    this.state.progress = { received: 0, total: 0, speed: 0 }
+    this.setPhase('downloading')
     try {
-      const url = `https://api.github.com/repos/${this.config.repo}/releases/tags/${encodeURIComponent(tag)}`
-      const { res } = await this.fetchViaChannels(url, METADATA_TIMEOUT_MS, {
-        Accept: 'application/vnd.github+json'
-      })
-      const release = (await res.json()) as GithubRelease
+      const { release } = await this.fetchRelease(tag)
       const picked = this.pickAsset(release)
       if (!picked) throw new Error(`${tag} 未提供对应形态的安装包`)
-      this.downloading = true
-      this.setPhase('downloading')
-      this.state.progress = { received: 0, total: picked.asset.size, speed: 0 }
-      const file = path.join(updatesDir(), `${sanitizeTag(tag)}-${picked.asset.name}`)
-      await this.downloadWithResume(picked.asset.browser_download_url, file, picked.asset.size)
-      this.state.pkg = { path: file, tag, name: picked.asset.name, shaVerified: false }
+      this.state.pkg = await this.downloadRelease(tag, picked)
       this.state.progress = null
-      this.downloading = false
       return await this.install()
     } catch (err) {
-      this.downloading = false
       this.state.progress = null
       this.setPhase('error', `回退到 ${tag} 失败：${(err as Error).message}`)
       return this.state
+    } finally {
+      this.downloading = false
     }
   }
 
@@ -849,19 +872,14 @@ export class Updater {
 
   // ----- 调度与状态 -----
 
-  private scheduleAutoCheck(): void {
-    if (this.checkTimer) clearTimeout(this.checkTimer)
+  private scheduleAutoCheck(delayMs = this.config.intervalHours * 3600_000, reason = 'interval'): void {
+    this.dispose()
     if (!this.config.enabled) return
-    // 开发模式不自动检查（默认仓库多半没配置，避免每次 dev 启动都报错）
     if (this.state.form === 'dev') return
-    // 启动 10s 后首查，此后按配置间隔定期查
-    this.checkTimer = setTimeout(
-      () => {
-        void this.check('startup')
-        this.checkTimer = setInterval(() => void this.check('interval'), this.config.intervalHours * 3600_000) as unknown as NodeJS.Timeout
-      },
-      10_000
-    )
+    this.checkTimer = setTimeout(() => {
+      this.scheduleAutoCheck()
+      void this.check(reason)
+    }, delayMs)
   }
 
   private setPhase(phase: UpdatePhase, error = ''): void {

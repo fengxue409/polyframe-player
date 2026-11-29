@@ -68,20 +68,18 @@ export class CoreBridge extends EventEmitter {
 
   /** 幂等调度重启：socket close 与 proc exit 都可能触发，只生效一次 */
   private scheduleRestart(reason: string): void {
+    const bin = this.binPath
+    if (!bin) return
     if (this.restartTimer) return
     if (this.restartAttempts >= CoreBridge.MAX_RESTARTS) {
       console.error(`[bridge] restart limit reached, give up (${reason})`)
       return
     }
     this.restartAttempts += 1
-    const bin = this.binPath
-    if (!bin) return
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null
       console.error(`[bridge] restart tick (${reason}) status=${this.statusValue}`)
       if (this.statusValue !== 'stopped') {
-        this.port = 0
-        this.proxyPort = 0
         void this.start(bin).then(() =>
           console.error(`[bridge] start() done status=${this.statusValue}`)
         )
@@ -96,48 +94,55 @@ export class CoreBridge extends EventEmitter {
     this.emit('status', this.statusSnapshot())
   }
 
+  private fail(message: string, reason: string): void {
+    this.stop(true)
+    this.setStatus('error', message)
+    this.scheduleRestart(reason)
+  }
+
   /** 启动内核；bin 为 null 表示未找到可执行文件 → unavailable（UI 优雅降级） */
   async start(bin: string | null): Promise<void> {
     this.stop(true)
+    this.binPath = bin
     if (!bin) {
       this.setStatus('unavailable', '未找到 pf-core.exe（先运行 pnpm core:build 构建 Rust 内核）')
       return
     }
-    this.binPath = bin
     this.setStatus('starting')
-    this.proc = spawn(bin, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
-    diag('main', `[bridge] spawned pid=${this.proc.pid} bin=${bin}`)
-    console.error(`[bridge] spawned pid=${this.proc.pid}`)
+    const proc = spawn(bin, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    this.proc = proc
+    diag('main', `[bridge] spawned pid=${proc.pid} bin=${bin}`)
+    console.error(`[bridge] spawned pid=${proc.pid}`)
 
-    this.proc.stdout!.setEncoding('utf8')
-    this.proc.stdout!.on('data', (chunk: string) => this.consumeStdout(chunk))
+    proc.stdout.setEncoding('utf8')
+    proc.stdout.on('data', (chunk: string) => {
+      if (this.proc === proc) this.consumeStdout(chunk)
+    })
     // 内核 stderr 是调试日志（含 `[pf-proxy] 回源失败` 这类唯一故障取证）：
     // 不落盘就永远查不了「黑屏」，但也绝不能同步写（Windows 管道反压）。diag 内部是异步流。
-    this.proc.stderr!.setEncoding('utf8')
-    this.proc.stderr!.on('data', (chunk: string) => diag('core', chunk))
-    this.proc.on('exit', (code) => {
-      diag('main', `[bridge] proc exit code=${code} status=${this.statusValue}`)
-      console.error(`[bridge] proc exit code=${code} status=${this.statusValue}`)
-      this.teardownSocket()
-      if (this.statusValue !== 'stopped') {
-        this.setStatus('error', `内核进程退出（code=${code ?? 'signal'}）`)
-        // 崩溃自动重启（成功上线后计数归零）；Windows 下 exit 事件可能显著延迟，
-        // 故 socket close 也会触发 scheduleRestart（幂等），此处为兜底
-        this.scheduleRestart('proc exit')
+    proc.stderr.setEncoding('utf8')
+    proc.stderr.on('data', (chunk: string) => diag('core', chunk))
+    proc.on('error', (err) => {
+      if (this.proc === proc) this.fail(`内核进程启动失败: ${err.message}`, 'proc error')
+    })
+    proc.once('exit', (code, signal) => {
+      if (this.proc === proc) {
+        this.fail(`内核进程退出（code=${code ?? signal}）`, 'proc exit')
       }
     })
 
     // 等待端口发现（端口 + 鉴权 token 都就绪才连接）
     const deadline = Date.now() + START_TIMEOUT_MS
-    while ((this.port === 0 || !this.rpcToken) && Date.now() < deadline && this.proc.exitCode === null) {
+    while (this.proc === proc && (this.port === 0 || !this.rpcToken) && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 50))
     }
+    if (this.proc !== proc) return
     if (this.port === 0) {
-      this.setStatus('error', '等待 PF_CORE_PORT 超时')
+      this.fail('等待 PF_CORE_PORT 超时', 'startup timeout')
       return
     }
     if (!this.rpcToken) {
-      this.setStatus('error', '等待 PF_CORE_TOKEN 超时')
+      this.fail('等待 PF_CORE_TOKEN 超时', 'startup timeout')
       return
     }
 
@@ -151,11 +156,16 @@ export class CoreBridge extends EventEmitter {
       this.restartTimer = null
     }
     this.teardownSocket()
-    if (this.proc) {
-      this.proc.removeAllListeners()
-      this.proc.kill()
-      this.proc = null
+    const proc = this.proc
+    this.proc = null
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      proc.kill()
     }
+    this.port = 0
+    this.proxyPort = 0
+    this.rpcToken = ''
+    this.info = null
+    this.stdoutBuf = ''
     if (!silent) this.setStatus('stopped')
   }
 
@@ -179,51 +189,31 @@ export class CoreBridge extends EventEmitter {
     const socket = net.connect(this.port, '127.0.0.1')
     this.socket = socket
     socket.setNoDelay(true)
-
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const onError = (err: Error): void => {
-          cleanup()
-          reject(err)
-        }
-        const onConnect = (): void => {
-          cleanup()
-          resolve()
-        }
-        const cleanup = (): void => {
-          socket.off('error', onError)
-          socket.off('connect', onConnect)
-        }
-        socket.once('error', onError)
-        socket.once('connect', onConnect)
-      })
-    } catch (err) {
-      this.setStatus('error', `连接内核失败: ${(err as Error).message}`)
-      return
-    }
-    if (socket !== this.socket) return // 已被 stop() 清理
-
-    // H2：连接鉴权 —— 首行必须回传 `PF_AUTH <token>`，否则内核直接断开
-    socket.write(`PF_AUTH ${this.rpcToken}\n`)
-
     const rl = readline.createInterface({ input: socket, crlfDelay: Infinity })
-    rl.on('line', (line) => this.handleLine(line.trim()))
+    const onError = (err: Error): void => {
+      if (this.socket === socket) this.fail(`内核连接错误: ${err.message}`, 'socket error')
+    }
+    socket.on('error', onError)
+    rl.on('error', onError)
+    rl.on('line', (line) => {
+      if (this.socket === socket) this.handleLine(line.trim())
+    })
     socket.on('close', () => {
-      if (this.statusValue === 'online' || this.statusValue === 'starting') {
-        this.setStatus('error', '与内核的连接已断开')
-        // TCP 断开先于进程 exit 可知：立即调度重启（与 exit 兜底去重）
-        this.scheduleRestart('socket close')
-      }
+      rl.close()
+      if (this.socket === socket) this.fail('与内核的连接已断开', 'socket close')
     })
 
-    // 握手：core.hello（获取内核信息与代理端口）
+    // socket 会按顺序发送连接建立前写入的数据：先鉴权，再发送 core.hello。
+    socket.write(`PF_AUTH ${this.rpcToken}\n`)
     try {
-      this.info = (await this.request('core.hello')) as CoreInfo
+      const info = (await this.request('core.hello')) as CoreInfo
+      if (this.socket !== socket) return
+      this.info = info
       this.proxyPort = this.info?.proxyPort ?? 0
       this.restartAttempts = 0
       this.setStatus('online')
     } catch (err) {
-      this.setStatus('error', `core.hello 失败: ${(err as Error).message}`)
+      if (this.socket === socket) this.fail(`core.hello 失败: ${(err as Error).message}`, 'handshake failed')
     }
   }
 
@@ -233,8 +223,9 @@ export class CoreBridge extends EventEmitter {
       p.reject(new Error('core 已停止'))
     }
     this.pending.clear()
-    this.socket?.destroy()
+    const socket = this.socket
     this.socket = null
+    socket?.destroy()
   }
 
   /** NDJSON 帧解析：响应按 id 关联，通知广播 */
@@ -261,15 +252,16 @@ export class CoreBridge extends EventEmitter {
 
   request(method: string, params?: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<unknown> {
     const socket = this.socket
-    if (!socket) return Promise.reject(new Error('内核未连接'))
+    if (!socket || socket.destroyed) return Promise.reject(new Error('内核未连接'))
     const id = this.nextId++
     return new Promise<unknown>((resolve, reject) => {
+      const frame = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'
       const timer = setTimeout(() => {
         this.pending.delete(id)
         reject(new Error(`RPC 超时: ${method}`))
       }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer })
-      socket.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+      socket.write(frame)
     })
   }
 }

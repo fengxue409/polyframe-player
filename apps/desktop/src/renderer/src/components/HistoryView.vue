@@ -3,7 +3,7 @@
  * P26 播放历史 / P33 卡片式改版
  *
  * 一屏「最近看过什么 + 看到哪」，点卡片即续播：
- * 有剧集快照的直接重建队列（不重新回源），没有的按记录 URL 重新起播。
+ * 采集站续播会刷新剧集，原线路失效时查找同集备用片源。
  *
  * 视觉上是「时间线 + 卡片墙」：按天分组（今天 / 昨天 / 具体日期），
  * 每组一行卡片。缩略图按 16:9 而非海报的 2:3 —— 历史是视频语义（进度、集数、
@@ -19,24 +19,6 @@ const history = useHistoryStore()
 const catalog = useCatalogStore()
 const store = usePlayerStore()
 const busyKey = ref('')
-
-/** 续播最长等待：建任务卡住时按钮不能永远停在「起播中…」 */
-const RESUME_TIMEOUT_MS = 20_000
-function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error(`${label}超时（${Math.round(ms / 1000)}s 无响应）`)), ms)
-    p.then(
-      (v) => {
-        window.clearTimeout(timer)
-        resolve(v)
-      },
-      (e: unknown) => {
-        window.clearTimeout(timer)
-        reject(e instanceof Error ? e : new Error(String(e)))
-      }
-    )
-  })
-}
 
 const countLabel = computed(() => (history.total ? `共 ${history.total} 部` : '暂无记录'))
 
@@ -116,7 +98,7 @@ async function resume(it: PlayHistoryItem): Promise<void> {
   busyKey.value = it.key
   history.error = ''
   try {
-    await withTimeout(history.resume(it), RESUME_TIMEOUT_MS, '续播')
+    await history.resume(it)
   } catch (e) {
     history.error = `${it.title}：${(e as Error).message}`
   } finally {

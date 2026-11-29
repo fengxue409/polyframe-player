@@ -19,7 +19,9 @@ import {
   type FavoriteAutoscanStatus,
   type FavoriteRefreshItem,
   type FavoriteSource,
+  type PlayHistoryItem,
   type SeriesPrefetchStatus,
+  type Task,
   type TmdbInfo,
   type WatchProgress
 } from '@polyframe/shared'
@@ -49,6 +51,8 @@ export function mergeCards(base: CatalogCard[], extra: CatalogCard[]): CatalogCa
 
 /** 单站详情（拉剧集列表）最长等待 */
 const BOOT_DETAIL_MS = 9_000
+/** 限制同时试播的站点数，单个慢站不会耗尽其余站点的等待时间。 */
+const BOOT_SOURCE_CONCURRENCY = 4
 /** 建任务 + 起播最长等待 */
 const BOOT_TASK_MS = 12_000
 /** 一次点击的总预算（超过就带着已收集的原因报错，用户可以重试/换片） */
@@ -64,6 +68,51 @@ export interface BootState {
   attempt: number
   attempts: number
   startedAt: number
+}
+
+interface BootCandidate {
+  task: Task
+  title: string
+  episodes: CatalogEpisode[]
+  episodeIndex: number
+  context: Partial<PlayContext>
+}
+
+interface HistoryPlayback {
+  item: PlayHistoryItem
+  groups: CatalogEpisodeGroup[]
+  position: number
+}
+
+function normalizedLabel(value: string): string {
+  return value.normalize('NFKC').replace(/\s+/g, '').toLowerCase()
+}
+
+function episodeNumber(name: string): number | undefined {
+  const match = normalizedLabel(name).match(/^(?:第|ep?|episode)?(\d{1,4})(?:集|话|期|回)?$/)
+  return match ? Number(match[1]) : undefined
+}
+
+function historyEpisodeIndex(episodes: CatalogEpisode[], item: PlayHistoryItem): number {
+  const byUrl = episodes.findIndex((episode) => episode.url === item.episodeUrl)
+  if (byUrl >= 0) return byUrl
+  const name = normalizedLabel(item.episodeName || '')
+  if (!name) return -1
+  const byName = episodes.findIndex((episode) => normalizedLabel(episode.name || '') === name)
+  if (byName >= 0) return byName
+  const number = episodeNumber(name)
+  return number === undefined
+    ? -1
+    : episodes.findIndex((episode) => episodeNumber(episode.name || '') === number)
+}
+
+function cardSources(card: CatalogCard): PlaySourceRef[] {
+  return (card.entries ?? []).map(({ siteName, api, vodId, sourceId }) => ({ siteName, api, vodId, sourceId }))
+}
+
+function preferredGroupFirst(groups: CatalogEpisodeGroup[], preferred: number): number[] {
+  const indexes = groups.map((_, index) => index)
+  return groups[preferred] ? [preferred, ...indexes.filter((index) => index !== preferred)] : indexes
 }
 
 /** 用户主动取消（与「失败」区分：取消不该弹错误提示） */
@@ -96,6 +145,17 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
       }
     )
   })
+}
+
+function bootFailure(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  const status = message.match(/\bHTTP\s+(\d{3})\b/)?.[1]
+  if (status === '404' || status === '410') return `播放地址失效（HTTP ${status}）`
+  if (status === '403') return '源站拒绝访问（HTTP 403）'
+  if (status) return `源站返回 HTTP ${status}`
+  if (message.includes('超时')) return '连接超时'
+  if (message.includes('请求失败')) return '连接源站失败'
+  return message.replace(/https?:\/\/\S+/g, '').trim().slice(0, 96) || '线路不可用'
 }
 
 /** P9 分类浏览大类（与服务端 category_matches 关键词一致） */
@@ -134,6 +194,9 @@ export interface PlayContext {
   /** 当前片源在 sources 中的下标 */
   sourceIndex: number
   favoriteId?: string
+  /** 续播换源后仍更新用户点击的那条历史。 */
+  historyKey?: string
+  resumedFromUrl?: string
   /** 起播时刻（列表排序/调试用） */
   startedAt: number
 }
@@ -337,12 +400,7 @@ export const useCatalogStore = defineStore('catalog', {
 
     // ---------- P9 剧集连播队列 ----------
 
-    /**
-     * 入队起播：同组剧集整组进队，PlayerView 的 ended 事件驱动自动连播。
-     * favoriteId 非空时进度随集推进（来自收藏片源弹层）。
-     * ctx 为 P20 播放页侧栏信息（详情/海报/简介/线路），缺省时侧栏仅显示标题与队列。
-     */
-    async playFromQueue(
+    setPlaybackQueue(
       episodes: CatalogEpisode[],
       index: number,
       title: string,
@@ -369,6 +427,19 @@ export const useCatalogStore = defineStore('catalog', {
       this.nowPlaying = favoriteId
         ? { favoriteId, episodeName: ep.name, episodeUrl: ep.url }
         : null
+    },
+
+    /** 入队起播：同组剧集整组进队，收藏入口继续追踪观看进度。 */
+    async playFromQueue(
+      episodes: CatalogEpisode[],
+      index: number,
+      title: string,
+      favoriteId = '',
+      ctx?: Partial<PlayContext>
+    ) {
+      const ep = episodes[index]
+      if (!ep) return
+      this.setPlaybackQueue(episodes, index, title, favoriteId, ctx)
       await this.playEpisode(ep.url, `${title} · ${ep.name}`)
       if (favoriteId) {
         await this.rpc(RpcMethod.CatalogFavoriteTouch, { id: favoriteId }).catch(() => {})
@@ -913,96 +984,262 @@ export const useCatalogStore = defineStore('catalog', {
 
     /**
      * 静默拉详情（不写 detail / 不弹层）：点卡片直接起播、播放页换源都要用。
-     * 走 catalog.detail RPC，P19 已给该接口做 30min 缓存，重复点击不会再打源站。
+     * 普通查询使用详情缓存，历史续播可以要求本次回源。
      */
-    async fetchDetail(api: string, vodId: string, sourceId?: string): Promise<CatalogDetail> {
-      const r = (await this.rpc(RpcMethod.CatalogDetail, { api, vodId, sourceId })) as {
+    async fetchDetail(api: string, vodId: string, sourceId?: string, refresh = false): Promise<CatalogDetail> {
+      const request = this.rpc(RpcMethod.CatalogDetail, { api, vodId, sourceId, refresh })
+      const r = (await (refresh ? withTimeout(request, BOOT_DETAIL_MS, '刷新剧集') : request)) as {
         detail: CatalogDetail
       }
       if (!r?.detail) throw new Error('详情为空')
       return r.detail
     },
 
-    /**
-     * P22 点卡片直接起播：按聚合条目顺序试站，第一个能拉到剧集的就用它起播并跳播放页。
-     * 失败自动顺延到下一个站（源站单点故障不该让用户点了没反应）。
-     */
+    /** 点卡片直接起播：限制并行试播数，首个成功的线路接管播放。 */
     async playCard(card: CatalogCard, uiKey?: string): Promise<void> {
       if (this.boot) return
-      const sources: PlaySourceRef[] = (card.entries ?? []).map((e) => ({
-        siteName: e.siteName,
-        api: e.api,
-        vodId: e.vodId,
-        sourceId: e.sourceId
-      }))
+      const sources = cardSources(card)
       if (!sources.length) throw new Error('该片没有可用片源')
-      // 起播最多试 4 个站（够覆盖绝大多数失效场景，又不至于把等待时间拖太长）；
-      // 侧栏下拉里保留全部站，用户可以自己换。
-      const attempts = Math.min(sources.length, 4)
+      await this.playCatalogSources(card.name, uiKey || card.key, sources)
+    },
+
+    async resumeHistory(item: PlayHistoryItem, groups: CatalogEpisodeGroup[], position: number): Promise<void> {
+      if (this.boot?.key === item.key) return
+      const source = item.api && item.vodId && /^https?:\/\//i.test(item.api)
+        ? { api: item.api, vodId: item.vodId, siteName: item.siteName || '历史片源' }
+        : undefined
+      this.cancelBoot()
+      try {
+        await this.playCatalogSources(item.title, item.key, source ? [source] : [], { item, groups, position })
+      } catch (error) {
+        if (!(error instanceof BootCancelled)) throw error
+      }
+    },
+
+    async playCatalogSources(
+      title: string,
+      uiKey: string,
+      initialSources: PlaySourceRef[],
+      resume?: HistoryPlayback
+    ): Promise<void> {
+      const player = usePlayerStore()
+      if (player.mode !== 'electron') throw new Error('浏览器调试模式不支持')
+      const playerSeq = player.playSeq
+      const playIntent = ++this.playSeq
       const seq = ++this.bootSeq
-      const reasons: string[] = []
+      const failures: string[] = []
+      const resumeFailures: string[] = []
+      const triedUrls = new Set<string>()
       const deadline = Date.now() + BOOT_BUDGET_MS
-      this.playingKey = card.key
+      let sources = initialSources
+      let nextSource = 0
+      let accepting = true
+      let selectCandidate: (candidate: BootCandidate) => void
+      const firstPlayable = new Promise<BootCandidate>((resolve) => { selectCandidate = resolve })
+      const stillCurrent = () => seq === this.bootSeq && playIntent === this.playSeq && playerSeq === player.playSeq
+      const canTry = (until: number) => accepting && stillCurrent() && until - Date.now() >= 600
+      const discard = (task: Task | undefined, reused: boolean): void => {
+        // 只清理本次试播额外创建的任务，其他播放操作已接管时交给任务管理。
+        if (task?.id && !reused && this.playSeq === playIntent && player.sourceTaskId !== task.id) {
+          void this.rpc(RpcMethod.TaskDelete, { taskId: task.id }).catch(() => {})
+        }
+      }
+      this.playingKey = uiKey
       this.boot = {
-        // key 用于界面回链到「哪张卡片在起播」：调用方传视图自己的 key
-        // （首页 HomeCard.key 是 `r-` 前缀，和聚合 key 不同，用 card.key 会永远对不上）
-        key: uiKey || card.key,
-        title: card.name,
+        key: uiKey,
+        title,
         phase: 'detail',
         attempt: 1,
-        attempts,
+        attempts: sources.length,
         startedAt: Date.now()
       }
-      try {
-        for (let i = 0; i < attempts; i++) {
-          if (seq !== this.bootSeq) throw new BootCancelled()
-          const left = deadline - Date.now()
-          if (left < 2_000) {
-            reasons.push(`总等待超过 ${Math.round(BOOT_BUDGET_MS / 1000)}s，已放弃剩余 ${attempts - i} 个片源`)
-            break
-          }
-          const s = sources[i]
-          this.patchBoot({ phase: 'detail', attempt: i + 1 })
+      const tryGroups = async (context: Partial<PlayContext>, groupOrder: number[], until: number): Promise<string> => {
+        const groups = context.groups ?? []
+        const lineFailures = new Set<string>()
+        for (const groupIndex of groupOrder) {
+          if (!canTry(until)) break
+          const group = groups[groupIndex]
+          const episodeIndex = resume ? historyEpisodeIndex(group.episodes, resume.item) : 0
+          const episode = group.episodes[episodeIndex]
+          if (!episode?.url || triedUrls.has(episode.url)) continue
+          triedUrls.add(episode.url)
+          this.patchBoot({ phase: 'task' })
+          const reused = player.tasks.some((task) => task.url === episode.url)
+          const request = this.rpc(RpcMethod.TaskCreate, {
+            url: episode.url,
+            title: episode.name ? `${title} · ${episode.name}` : title,
+            cacheMode: player.newTaskCacheMode
+          }) as Promise<{ task?: Task }>
           try {
-            const d = await withTimeout(
-              this.fetchDetail(s.api, s.vodId, s.sourceId),
-              Math.min(BOOT_DETAIL_MS, left),
-              `${s.siteName}：详情`
-            )
-            const groups = d.groups.filter((g) => g.episodes.length)
-            if (!groups.length) {
-              reasons.push(`${s.siteName}：没有可播放剧集`)
-              continue
+            const { task } = await withTimeout(request, Math.min(BOOT_TASK_MS, until - Date.now()), '创建播放任务')
+            if (!task?.id) throw new Error('任务创建失败')
+            if (!accepting || !stillCurrent() || Date.now() >= until) {
+              discard(task, reused)
+              return ''
             }
-            const ctx = this.contextFromDetail(d, 0, sources)
-            ctx.sourceIndex = i
-            this.patchBoot({ phase: 'task' })
-            // 起播本身也有硬上限：task.create 卡住时页面不能一直挂「正在起播」
-            await withTimeout(
-              this.playFromQueue(groups[0].episodes, 0, d.name || card.name, '', ctx),
-              Math.min(BOOT_TASK_MS, Math.max(2_000, deadline - Date.now())),
-              '创建播放任务'
-            )
-            this.patchBoot({ phase: 'start' })
-            return
-          } catch (e) {
-            if (e instanceof BootCancelled) throw e
-            // 超时/失败后让在飞的那次 playEpisode 作废：
-            // 否则十几秒后任务创建完成，页面会「先报错、再突然跳进播放页」。
-            this.playSeq += 1
-            reasons.push(`${s.siteName}：${(e as Error).message}`)
+            accepting = false
+            selectCandidate({
+              task,
+              title: context.title || title,
+              episodes: group.episodes,
+              episodeIndex,
+              context: { ...context, groupIndex }
+            })
+            return ''
+          } catch (error) {
+            // RPC 超过前端预算后仍可能成功，迟到的任务也需要清理。
+            void request.then(({ task }) => discard(task, reused), () => {})
+            lineFailures.add(bootFailure(error))
           }
         }
-        throw new Error(
-          reasons.length ? `起播失败（试了 ${reasons.length} 个片源）：${reasons[0]}` : '所有片源都不可用'
-        )
+        if (lineFailures.size) return [...lineFailures].join('、')
+        return resume ? '未找到可用的同一集' : '没有新的可用地址'
+      }
+      const trySources = async (): Promise<void> => {
+        while (canTry(deadline) && nextSource < sources.length) {
+          const index = nextSource++
+          const source = sources[index]
+          this.patchBoot({ attempt: nextSource })
+          let detail: CatalogDetail
+          try {
+            detail = await withTimeout(
+              this.fetchDetail(source.api, source.vodId, source.sourceId),
+              Math.min(BOOT_DETAIL_MS, deadline - Date.now()),
+              '片源详情'
+            )
+          } catch (error) {
+            failures[index] = `${source.siteName}：${bootFailure(error)}`
+            continue
+          }
+          const context = this.contextFromDetail(detail, 0, sources)
+          const groups = context.groups ?? []
+          if (!groups.length) {
+            failures[index] = `${source.siteName}：没有可播放剧集`
+            continue
+          }
+          const reason = await tryGroups({ ...context, sourceIndex: index }, groups.map((_, i) => i), deadline)
+          if (accepting && stillCurrent()) {
+            failures[index] = `${source.siteName}：${reason}`
+          }
+        }
+      }
+
+      try {
+        const findCandidate = async (): Promise<void> => {
+          if (resume) {
+            const { item, groups } = resume
+            const original = initialSources[0]
+            // 为换源保留时间，原站的详情和旧地址共用这一段预算。
+            const originalDeadline = Date.now() + (original || groups.length ? 9_000 : BOOT_TASK_MS)
+            const savedGroup = groups[item.groupIndex]?.from
+            const originalContext: Partial<PlayContext> = {
+              title, poster: item.poster, siteName: item.siteName || '历史记录',
+              api: item.api, vodId: item.vodId, sources
+            }
+            let updated: Partial<PlayContext> | undefined
+            if (original) {
+              const detail = await withTimeout(
+                this.fetchDetail(original.api, original.vodId, original.sourceId, true),
+                5_000,
+                '刷新剧集'
+              ).catch(() => null)
+              if (detail && stillCurrent()) {
+                updated = { ...this.contextFromDetail(detail, 0, sources), siteName: original.siteName }
+                const freshGroups = updated.groups ?? []
+                const preferred = freshGroups.findIndex((g) => g.from === savedGroup)
+                const reason = await tryGroups(updated, preferredGroupFirst(freshGroups, preferred), originalDeadline)
+                if (reason) resumeFailures.push(`${original.siteName}：${reason}`)
+              }
+            }
+            if (!accepting || !stillCurrent()) return
+            const currentGroups = updated?.groups?.length ? updated.groups : groups
+            const fallbackGroups = currentGroups.slice()
+            if (item.episodeUrl && !fallbackGroups.some((g) => g.episodes.some((e) => e.url === item.episodeUrl))) {
+              fallbackGroups.push({ from: '历史记录', episodes: [{ name: item.episodeName, url: item.episodeUrl }] })
+            }
+            const reason = await tryGroups(
+              { ...(updated ?? originalContext), groups: fallbackGroups },
+              preferredGroupFirst(fallbackGroups, fallbackGroups.findIndex((g) => g.from === savedGroup)),
+              originalDeadline
+            )
+            if (!accepting || !stillCurrent()) return
+            if (reason && (!resumeFailures.length || reason !== '未找到可用的同一集')) {
+              resumeFailures.push(`${originalContext.siteName}：${reason}`)
+            }
+            // 直链、网盘和本地任务的标题无需发送到采集站。
+            if ((!original && !groups.length) || !canTry(deadline)) return
+            this.patchBoot({ phase: 'detail' })
+            try {
+              sources = await this.findHistorySources(item.title, original, updated?.year, deadline)
+            } catch (error) {
+              resumeFailures.push(`查找备用片源：${bootFailure(error)}`)
+              return
+            }
+            if (!stillCurrent()) return
+            this.patchBoot({ attempt: 1, attempts: sources.length })
+          }
+          await Promise.all(Array.from({ length: Math.min(BOOT_SOURCE_CONCURRENCY, sources.length) }, trySources))
+        }
+        const candidate = await Promise.race([firstPlayable, findCandidate().then(() => null)])
+        if (!stillCurrent()) throw new BootCancelled()
+        if (candidate) {
+          this.patchBoot({ phase: 'start' })
+          // task.create 返回完整任务。直接提交胜出的任务，避免再等待整个任务列表。
+          const { task } = candidate
+          const index = player.tasks.findIndex((row) => row.id === task.id)
+          if (index < 0) player.tasks.unshift(task)
+          else if (player.tasks[index].status === 'probing') player.tasks[index] = task
+          this.pendingSeek = resume?.position ?? 0
+          if (resume && !initialSources.length && !resume.groups.length) {
+            this.setLooseContext(title, candidate.context.siteName)
+          } else {
+            this.setPlaybackQueue(candidate.episodes, candidate.episodeIndex, candidate.title, '', {
+              ...candidate.context,
+              ...(resume && { historyKey: resume.item.key, resumedFromUrl: resume.item.episodeUrl })
+            })
+          }
+          player.playTask(task)
+          void this.syncSeriesPrefetch(String(task.id))
+          return
+        }
+        const reasons = [...new Set([...resumeFailures, ...failures.filter(Boolean)])]
+        const summary = reasons.slice(0, 4).join('；')
+        const more = reasons.length > 4 ? `；另有 ${reasons.length - 4} 个片源不可用` : ''
+        const remaining = nextSource < sources.length ? `；${sources.length - nextSource} 个片源未能在等待时间内检查` : ''
+        const label = resume ? '原集暂时无法播放' : `起播失败（已尝试 ${nextSource}/${sources.length} 个片源）`
+        throw new Error(`${label}${summary ? `：${summary}` : ''}${more}${remaining}`)
       } finally {
+        accepting = false
         // 期间用户又点了别的片（bootSeq 已变）：新的一次起播自己管状态，别在这里清
         if (seq === this.bootSeq) {
           this.boot = null
           this.playingKey = ''
         }
       }
+    },
+
+    async findHistorySources(
+      title: string,
+      original: PlaySourceRef | undefined,
+      year: string | undefined,
+      deadline: number
+    ): Promise<PlaySourceRef[]> {
+      const { cards } = await withTimeout(
+        this.rpc(RpcMethod.CatalogSearch, { q: title }) as Promise<{ cards: CatalogCard[] }>,
+        Math.min(BOOT_DETAIL_MS, deadline - Date.now()),
+        '搜索备用片源'
+      )
+      const sameSource = (source: PlaySourceRef) =>
+        !!original && sameApi(source.api, original.api) && source.vodId === original.vodId
+      const titleKey = normalizedLabel(title)
+      const exact = cards.filter((card) => normalizedLabel(card.name) === titleKey)
+      const knownYear = year || exact.find((card) => cardSources(card).some(sameSource))?.year
+      const years = new Set(exact.map((card) => card.year).filter(Boolean))
+      if (!knownYear && years.size > 1) throw new Error('找到同名影片，无法确认原剧集')
+      return exact
+        .filter((card) => !knownYear || !card.year || card.year === knownYear)
+        .flatMap(cardSources)
+        .filter((source) => !sameSource(source))
     },
 
     /** 起播阶段推进（只改自己那一份状态，避免覆盖新一次起播） */
@@ -1087,6 +1324,7 @@ export const useCatalogStore = defineStore('catalog', {
         return
       }
       await player.refreshTasks()
+      if (seq !== this.playSeq) return
       const t = player.tasks.find((x) => x.url === url) ?? player.tasks.find((x) => x.id === r?.task?.id)
       if (!t) throw new Error('任务创建失败')
       player.playTask(t)

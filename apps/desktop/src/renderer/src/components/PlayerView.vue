@@ -261,10 +261,12 @@ watch(
     const t = store.tasks.find((x) => x.id === lp.taskId)
     const cur = catalog.currentEpisode
     // 起播方没给上下文（媒体库/任务页/网盘）→ 兜一个只有标题的散片上下文
-    if (!(cur && cur.url === lp.url) && catalog.playCtx?.title !== (t?.title || lp.title)) {
+    if (cur?.url !== lp.url && (catalog.playCtx?.historyKey || catalog.playCtx?.title !== (t?.title || lp.title))) {
       catalog.setLooseContext(t?.title || lp.title || '', '本地任务')
     }
     const ctx = catalog.playCtx
+    const resumedFromUrl = ctx?.resumedFromUrl
+    if (ctx && resumedFromUrl) ctx.resumedFromUrl = undefined
     void history.record({
       title: ctx?.title || t?.title || lp.title || '未命名',
       episodeName: ctx?.subtitle ?? '',
@@ -273,6 +275,8 @@ watch(
       siteName: ctx?.siteName ?? '',
       api: ctx?.api,
       vodId: ctx?.vodId,
+      historyKey: ctx?.historyKey,
+      resumedFromUrl,
       poster: ctx?.poster,
       groups: ctx?.groups?.length ? ctx.groups : undefined,
       groupIndex: ctx?.groupIndex ?? 0
@@ -317,7 +321,9 @@ onMounted(() => {
     (v) => {
       if (v && videoEl.value) {
         store.pendingPlay = false
-        void store.play(videoEl.value)
+        const startAt = store.engine === 'mpv' ? catalog.pendingSeek : 0
+        if (startAt > 0) catalog.pendingSeek = 0
+        void store.play(videoEl.value, startAt)
       }
     }
   )
@@ -343,6 +349,7 @@ function onTimeUpdate(ev: Event): void {
   // 侧栏进度条每拍都跟（不节流），进度上报才按 5s 节流
   playPos.value = Number.isFinite(v.currentTime) ? v.currentTime : 0
   playDur.value = Number.isFinite(v.duration) ? v.duration : 0
+  if (catalog.pendingSeek > 0 || v.seeking) return
   const now = Date.now()
   if (now - lastReport < 5000) return
   lastReport = now
@@ -354,8 +361,9 @@ function onCanplay(): void {
   markStall(false)
   stopWatchDog()
   if (catalog.pendingSeek > 0 && videoEl.value) {
-    videoEl.value.currentTime = catalog.pendingSeek
+    const target = catalog.pendingSeek
     catalog.pendingSeek = 0
+    if (target < videoEl.value.duration) videoEl.value.currentTime = target
   }
   // P15：src 变化会重置 playbackRate，媒体就绪后补一次
   if (videoEl.value && store.playbackRate !== 1) {
@@ -385,6 +393,7 @@ let watchDogTimer: number | null = null
 let retryTimer: number | null = null
 /** 每次起播只自动救一次，避免失败源上无限重载 */
 let autoRetried = false
+let audioFallbackSeq = -1
 const stallStuck = ref(false)
 /** 判定一次「在播但没画面」：只对 hls 内核，且 readyState 拿不到可解码帧 */
 function checkNoPicture(): void {
@@ -462,6 +471,45 @@ function retryPlay(): void {
   if (!v) return
   void store.play(v)
   startWatchDog()
+}
+
+/** 原生 video 的音频输出故障可能在 play() 成功返回之后才发生。 */
+async function onVideoError(): Promise<void> {
+  const video = videoEl.value
+  const error = video?.error
+  if (!video || !error || error.code === MediaError.MEDIA_ERR_ABORTED || store.engine !== 'hls') return
+
+  const audioFailed = error.message.includes('AUDIO_RENDERER_ERROR')
+  const message = audioFailed ? '播放器音频输出失败' : '播放器无法读取或解码此媒体'
+  store.pushLog('error', `${message}（${error.code} ${error.message}）`)
+  if (audioFailed || !store.playerError) store.playerError = message
+  store.playing = false
+  markStall(false)
+  stopWatchDog()
+
+  const seq = store.playSeq
+  const taskId = store.sourceTaskId
+  const originalUrl = store.url
+  const task = store.tasks.find((item) => item.id === taskId)
+  const fallbackUrl = task?.masterUrl ?? task?.playUrl
+  if (!audioFailed || !fallbackUrl || audioFallbackSeq === seq) return
+  audioFallbackSeq = seq
+  const position = Math.max(video.currentTime, catalog.pendingSeek)
+  const current = () => seq === store.playSeq && taskId === store.sourceTaskId && originalUrl === store.url
+
+  try {
+    if (!(await store.probeMpv()) || !current() || store.engine !== 'hls') return
+    store.pushLog('warn', '音频输出失败，改用 libmpv 播放当前集')
+    await store.switchEngine('mpv', video)
+    if (!current()) return
+    store.url = fallbackUrl
+    catalog.pendingSeek = 0
+    await store.play(video, position > 3 ? position : 0)
+  } catch (cause) {
+    if (store.playSeq === seq && store.sourceTaskId === taskId) {
+      store.playerError = `${message}，切换内核失败：${(cause as Error).message}`
+    }
+  }
 }
 
 /** P37：把现场压成一段可粘贴文本（同时落盘），省掉「黑屏 → 只能口述现象」的来回 */
@@ -2254,6 +2302,7 @@ function pct(x: number): string {
             @timeupdate="onTimeUpdate"
             @progress="syncBuffered"
             @canplay="onCanplay"
+            @error="onVideoError"
             @durationchange="onDurationChange"
             @seeking="onSeeking"
             @waiting="markStall(true)"

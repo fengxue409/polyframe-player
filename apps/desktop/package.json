@@ -1,6 +1,6 @@
 {
   "name": "@polyframe/desktop",
-  "version": "0.1.4",
+  "version": "0.1.7",
   "private": true,
   "description": "PolyFrame Player 桌面端（Electron + Vue3 + Pinia）",
   "main": "./out/main/index.js",

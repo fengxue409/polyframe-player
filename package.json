@@ -1,17 +1,19 @@
 {
   "name": "polyframe-player",
   "private": true,
-  "version": "0.1.4",
+  "version": "0.1.7",
   "description": "PolyFrame Player —— 多源镜像聚合 + 自动分片 + 多线程加载 + 边下边播的桌面播放器",
   "scripts": {
     "dev": "pnpm --filter @polyframe/desktop dev",
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
+    "dist": "pnpm --filter @polyframe/desktop dist",
+    "dist:dry": "pnpm --filter @polyframe/desktop dist:dry",
     "core:build": "cargo build --release --manifest-path apps/core/Cargo.toml",
     "smoke": "node apps/core/scripts/smoke.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "pnpm": {
     "onlyBuiltDependencies": [

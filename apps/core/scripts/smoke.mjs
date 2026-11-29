@@ -15,10 +15,12 @@
  * 运行：pnpm smoke
  */
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import http from 'node:http'
 import crypto from 'node:crypto'
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import net from 'node:net'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -40,8 +42,10 @@ const check = (name, ok, detail = '') => {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-const TEST_URL =
-  'https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_16x9/bipbop_16x9_variant.m3u8'
+const dataRoot = mkdtempSync(path.join(os.tmpdir(), 'pf-smoke-'))
+const origins = new Set()
+const processes = new Map()
+const sockets = new Set()
 
 const httpGet = (url) =>
   new Promise((resolve, reject) => {
@@ -105,9 +109,10 @@ function startLocalOrigin(opts) {
     res.writeHead(404)
     res.end()
   })
-  return new Promise((resolve) => {
-    origin.listen(0, '127.0.0.1', () => resolve({ server: origin, port: origin.address().port, state }))
-  })
+  origin.once('close', () => origins.delete(origin))
+  origins.add(origin)
+  origin.listen(0, '127.0.0.1')
+  return once(origin, 'listening').then(() => ({ server: origin, port: origin.address().port, state }))
 }
 
 /** 启动内核并等待端口发现（envOverride 用于隔离 LOCALAPPDATA 数据目录） */
@@ -119,23 +124,33 @@ function startCore(envOverride = {}) {
     windowsHide: true,
     env: { ...process.env, ...envOverride, PF_PROXY_ALLOW_PRIVATE: '1' } // M5/L1：本地测试源需放开私网目标
   })
+  proc.stderr.resume()
+  processes.set(proc, new Promise((resolve) => {
+    proc.once('close', () => {
+      processes.delete(proc)
+      resolve()
+    })
+  }))
   const portReady = new Promise((resolve, reject) => {
     let buf = ''
-    const timer = setTimeout(() => reject(new Error('等待 PF_CORE_PORT 超时')), 15000)
+    const timer = setTimeout(() => reject(new Error('等待内核端口或鉴权 token 超时')), 15000)
     const onData = (d) => {
       buf += d.toString()
-      const m = buf.match(/PF_CORE_PORT=(\d+)/)
-      const t = buf.match(/PF_CORE_TOKEN=([0-9a-f]+)/)
-      if (t) rpcToken = t[1]
+      const m = buf.match(/^PF_CORE_PORT=(\d+)\r?\n/m)
+      const t = buf.match(/^PF_CORE_TOKEN=([0-9a-f]+)\r?\n/m)
 
-      if (m) {
+      if (m && t) {
         clearTimeout(timer)
         proc.stdout.off('data', onData)
-        resolve(Number(m[1]))
+        resolve({ port: Number(m[1]), token: t[1] })
       }
     }
     proc.stdout.on('data', onData)
-    proc.on('exit', (code) => {
+    proc.once('error', (error) => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    proc.once('exit', (code) => {
       clearTimeout(timer)
       reject(new Error(`内核提前退出 code=${code}`))
     })
@@ -143,15 +158,24 @@ function startCore(envOverride = {}) {
   return { proc, portReady }
 }
 
+async function stopCore(proc) {
+  if (!proc) return
+  const closed = processes.get(proc)
+  if (!closed) return
+  if (proc.exitCode === null && proc.signalCode === null) proc.kill()
+  await closed
+}
+
 /** 连接 RPC 并返回 { request, notifications, socket } */
-let rpcToken = '' // H2：pf-core stdout 端口发现一并下发的连接鉴权 token
-async function connectRpc(port) {
+async function connectRpc({ port, token }) {
   const socket = net.connect(port, '127.0.0.1')
-  socket.write('PF_AUTH ' + rpcToken + '\n') // H2 连接鉴权（首行）
+  sockets.add(socket)
+  socket.once('close', () => sockets.delete(socket))
   await new Promise((resolve, reject) => {
     socket.once('connect', resolve)
-    socket.once('error', reject)
+    socket.on('error', reject)
   })
+  socket.write('PF_AUTH ' + token + '\n')
   socket.setNoDelay(true)
   const notifications = []
   const pending = new Map()
@@ -197,24 +221,19 @@ async function connectRpc(port) {
   return { socket, request, notifications }
 }
 
-let proc = null
-let socket = null
-let request = null
-let notifications = null
-let segDoneBeforeKill = 0
-const extraProcs = [] // P2 轮次的临时内核实例
-
 try {
   // ================= 第一轮：创建任务 + 代理链路 =================
   // 独立数据目录：冒烟全程 hermetic，不受本机历史任务污染（断点续传依赖同目录持久化）
-  const tmpMain = path.join(process.env.TEMP ?? '.', `pf-smoke-main-${process.pid}`)
+  const tmpMain = path.join(dataRoot, 'main')
+  const firstSegments = Array.from({ length: 6 }, (_, i) => Buffer.alloc(64 * 1024, 0x41 + i))
+  const origin = await startLocalOrigin({ segs: firstSegments })
+  const testUrl = `http://127.0.0.1:${origin.port}/master.m3u8`
   const bin = binCandidates.find((p) => existsSync(p))
   console.log(`${DIM}启动内核: ${bin}${RESET}`)
   const first = startCore({ LOCALAPPDATA: tmpMain })
-  proc = first.proc
-  const port = await first.portReady
-  console.log(`${DIM}RPC 端口: ${port}${RESET}`)
-  ;({ socket, request, notifications } = await connectRpc(port))
+  const endpoint = await first.portReady
+  console.log(`${DIM}RPC 端口: ${endpoint.port}${RESET}`)
+  const { socket, request, notifications } = await connectRpc(endpoint)
 
   // ---------- RPC 基础 ----------
   const ping = await request('core.ping')
@@ -228,7 +247,7 @@ try {
   )
 
   // ---------- task.create 返回 playUrl ----------
-  const create = await request('task.create', { url: TEST_URL, title: '冒烟测试' })
+  const create = await request('task.create', { url: testUrl, title: '冒烟测试', cacheMode: 'stream' })
   const task = create?.task
   check(
     'task.create（playUrl + 状态）',
@@ -254,16 +273,16 @@ try {
     pl.status === 200 &&
       plText.startsWith('#EXTM3U') &&
       !!segPath &&
-      !plText.includes('devstreaming-cdn'),
+      !plText.includes(`127.0.0.1:${origin.port}`),
     `${segPath ?? 'no /seg line'}`
   )
 
   // ---------- 分片回源 + 落盘 ----------
   if (segPath) {
     const seg = await httpGet(`http://127.0.0.1:${new URL(playUrl).port}${segPath}`)
-    check('GET /seg（回源 200 + 非空）', seg.status === 200 && seg.body.length > 0, `${seg.body.length} bytes`)
+    check('GET /seg（回源 200 + 字节一致）', seg.status === 200 && seg.body.equals(firstSegments[0]), `${seg.body.length} bytes`)
   } else {
-    check('GET /seg（回源 200 + 非空）', false, 'playlist 无 /seg 行')
+    check('GET /seg（回源 200 + 字节一致）', false, 'playlist 无 /seg 行')
   }
 
   // ---------- 事件推送 ----------
@@ -289,7 +308,7 @@ try {
     if ((list?.tasks?.[0]?.segDone ?? 0) >= 3) break
     await sleep(500)
   }
-  segDoneBeforeKill = list?.tasks?.[0]?.segDone ?? 0
+  const segDoneBeforeKill = list?.tasks?.[0]?.segDone ?? 0
   const bytes = list?.tasks?.[0]?.bytesDone ?? 0
   check(
     '下载进度推进（segDone >= 3）',
@@ -306,17 +325,14 @@ try {
 
   // ================= 第二轮：kill 内核 → 重启 → 断点续传 =================
   socket.destroy()
-  proc.kill()
-  await sleep(800)
+  await stopCore(first.proc)
 
   console.log(`${DIM}重启内核（验证断点续传）…${RESET}`)
   const r2 = startCore({ LOCALAPPDATA: tmpMain })
-  proc = r2.proc
   const port2 = await r2.portReady
   const rpc2 = await connectRpc(port2)
-  socket = rpc2.socket
   // 同 URL 重建：应复用任务 id 并从缓存续传
-  const create2 = await rpc2.request('task.create', { url: TEST_URL, title: '冒烟测试' })
+  const create2 = await rpc2.request('task.create', { url: testUrl, title: '冒烟测试', cacheMode: 'stream' })
   const t2 = create2?.task
   check(
     '重启后同 URL 复用任务',
@@ -339,14 +355,16 @@ try {
     done2 >= segDoneBeforeKill,
     `重启前 ${segDoneBeforeKill} → 重启后 ${done2}`
   )
+  rpc2.socket.destroy()
+  await stopCore(r2.proc)
+  origin.server.close()
 
   // ================= 第三轮（P2）：双源容错——主源分片 404，镜像兜底 =================
-  const tmp3 = path.join(process.env.TEMP ?? '.', `pf-smoke-p2-${process.pid}-a`)
+  const tmp3 = path.join(dataRoot, 'p2-mirrors')
   const segsPlain = Array.from({ length: 6 }, (_, i) => Buffer.alloc(64 * 1024 + i * 1024, 0x41 + i))
   const originA = await startLocalOrigin({ segs: segsPlain, failSegs: true })
   const originB = await startLocalOrigin({ segs: segsPlain })
   const r3 = startCore({ LOCALAPPDATA: tmp3 })
-  extraProcs.push(r3.proc)
   const port3 = await r3.portReady
   const rpc3 = await connectRpc(port3)
   const create3 = await rpc3.request('task.create', {
@@ -420,13 +438,12 @@ try {
   originB.server.close()
 
   // ================= 第四轮（P2）：AES-128 本地解密 =================
-  const tmp4 = path.join(process.env.TEMP ?? '.', `pf-smoke-p2-${process.pid}-b`)
+  const tmp4 = path.join(dataRoot, 'p2-aes')
   const key4 = crypto.randomBytes(16)
   const iv4 = crypto.randomBytes(16)
   const segs4 = Array.from({ length: 4 }, (_, i) => Buffer.alloc(48 * 1024 + i * 2048, 0x10 + i))
   const originC = await startLocalOrigin({ segs: segs4, key: key4, iv: iv4 })
   const r4 = startCore({ LOCALAPPDATA: tmp4 })
-  extraProcs.push(r4.proc)
   const port4 = await r4.portReady
   const rpc4 = await connectRpc(port4)
   const create4 = await rpc4.request('task.create', {
@@ -456,11 +473,10 @@ try {
   originC.server.close()
 
   // ================= 第五轮（P2.5）：online 纯在线不落盘 + 模式切换 =================
-  const tmp5 = path.join(process.env.TEMP ?? '.', `pf-smoke-p25-${process.pid}-a`)
+  const tmp5 = path.join(dataRoot, 'p25-online')
   const segs5 = Array.from({ length: 6 }, (_, i) => Buffer.alloc(48 * 1024 + i * 1024, 0x50 + i))
   const originD = await startLocalOrigin({ segs: segs5 })
   const r5 = startCore({ LOCALAPPDATA: tmp5 })
-  extraProcs.push(r5.proc)
   const port5 = await r5.portReady
   const rpc5 = await connectRpc(port5)
   const create5 = await rpc5.request('task.create', {
@@ -522,10 +538,9 @@ try {
   originD.server.close()
 
   // ================= 第六轮（P2.5）：precache 全量预取 =================
-  const tmp6 = path.join(process.env.TEMP ?? '.', `pf-smoke-p25-${process.pid}-b`)
+  const tmp6 = path.join(dataRoot, 'p25-precache')
   const originE = await startLocalOrigin({ segs: segs5 })
   const r6 = startCore({ LOCALAPPDATA: tmp6 })
-  extraProcs.push(r6.proc)
   const port6 = await r6.portReady
   const rpc6 = await connectRpc(port6)
   const create6 = await rpc6.request('task.create', {
@@ -556,10 +571,9 @@ try {
   originE.server.close()
 
   // ================= 第七轮（P5）：任务暂停 / 恢复 / 删除 =================
-  const tmp7 = path.join(process.env.TEMP ?? '.', `pf-smoke-p5-${process.pid}`)
+  const tmp7 = path.join(dataRoot, 'p5')
   const originF = await startLocalOrigin({ segs: segs5 })
   const r7 = startCore({ LOCALAPPDATA: tmp7 })
-  extraProcs.push(r7.proc)
   const port7 = await r7.portReady
   const rpc7 = await connectRpc(port7)
   const create7 = await rpc7.request('task.create', {
@@ -602,7 +616,7 @@ try {
       break
     }
     d3 = row.segDone ?? 0
-    if (d3 > d2) break
+    if (d3 > d2 || (row.segTotal > 0 && d3 >= row.segTotal)) break
     await sleep(400)
   }
   // 回归（P2.5 潜伏 bug）：retain_until 曾被写成「时长」→ 1970 过期 → resume 后 2s 内被清理循环误删；
@@ -642,9 +656,8 @@ try {
   }
   await rpc7.request('task.pause', { taskId: t7b.id })
   rpc7.socket.destroy()
-  r7.proc.kill()
+  await stopCore(r7.proc)
   const r7b = startCore({ LOCALAPPDATA: tmp7 })
-  extraProcs.push(r7b.proc)
   const port7b = await r7b.portReady
   const rpc7b = await connectRpc(port7b)
   const list7c = await rpc7b.request('task.list')
@@ -668,10 +681,9 @@ try {
     b[b.length - 1] = i
     return b
   })
-  const tmp8 = path.join(process.env.TEMP ?? '.', `pf-smoke-p6-${process.pid}`)
+  const tmp8 = path.join(dataRoot, 'p6')
   const originG = await startLocalOrigin({ segs: segs8 })
   const r8 = startCore({ LOCALAPPDATA: tmp8 })
-  extraProcs.push(r8.proc)
   const port8 = await r8.portReady
   const rpc8 = await connectRpc(port8)
   const create8 = await rpc8.request('task.create', {
@@ -721,9 +733,10 @@ try {
 } catch (e) {
   check('用例执行', false, e.message)
 } finally {
-  socket?.destroy()
-  proc?.kill()
-  extraProcs.forEach((p) => p.kill())
+  for (const socket of sockets) socket.destroy()
+  await Promise.all([...processes.keys()].map(stopCore))
+  for (const origin of origins) origin.close()
+  rmSync(dataRoot, { recursive: true, force: true, maxRetries: 3 })
 }
 
 const failed = results.filter((r) => !r.ok)

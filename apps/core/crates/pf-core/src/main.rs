@@ -710,7 +710,11 @@ async fn dispatch(line: &str, engine: &Arc<TaskManager>, proxy: &ProxyInfo) -> S
                 return error_response(id, -32602, "invalid params: url required");
             }
             let paused = params.get("paused").and_then(|p| p.as_bool()).unwrap_or(false);
-            match host.load(&url, paused) {
+            let start_at = params
+                .get("startAt")
+                .and_then(|p| p.as_f64())
+                .filter(|p| p.is_finite() && *p > 0.0);
+            match host.load(&url, paused, start_at) {
                 // 显隐已由 `MpvHost::load` 按 surface_visible 决定（切页自动连播不弹窗）
                 Ok(_) => ok_response(id, json!({ "loaded": true })),
                 Err(e) => error_response(id, -32000, &format!("mpv load failed: {e}")),

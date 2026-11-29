@@ -904,6 +904,7 @@ onBeforeUnmount(() => {
           role="button"
           tabindex="0"
           :aria-label="`继续观看 ${it.title}`"
+          :aria-busy="catalog.boot?.key === it.key"
           @click="resumeItem(it)"
           @keydown.enter.prevent="resumeItem(it)"
           @keydown.space.prevent="resumeItem(it)"
@@ -920,7 +921,7 @@ onBeforeUnmount(() => {
             <div class="c-title" :title="it.title">{{ it.title }}</div>
             <div class="c-sub">
               <span class="c-ep">{{ it.episodeName || '上次进度' }}</span>
-              <span class="c-left">{{ leftText(it) }}</span>
+              <span class="c-left">{{ catalog.boot?.key === it.key ? '正在续播…' : leftText(it) }}</span>
             </div>
           </div>
         </article>

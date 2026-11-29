@@ -748,7 +748,7 @@ export const usePlayerStore = defineStore('player', {
     },
 
     /** mpv 播放（attach + loadfile；URL 需为本地代理地址） */
-    async playMpv(url: string): Promise<void> {
+    async playMpv(url: string, startAt = 0): Promise<void> {
       // 起播途中被切回 hls 内核时，这条流程不能再往下走：attach/loadfile 会把
       // 黑子窗口重新亮出来，而此后没有任何人负责藏它（历史黑屏的成因之一）。
       if (this.engine !== 'mpv') return
@@ -759,7 +759,7 @@ export const usePlayerStore = defineStore('player', {
       //  - 在别的页面上自动连播（surfaceWanted=false）不该把窗口弹出来盖住当前页；
       //  - 从「停止」状态再播（surfaceWanted=true）要能重新显示画面。
       await this.mpvPushSurface(this.surfaceWanted)
-      await this.rpc(RpcMethod.MpvLoad, { url })
+      await this.rpc(RpcMethod.MpvLoad, startAt > 0 ? { url, startAt } : { url })
       // P15：新 attach 的 mpv 实例 speed 归 1，载入后补一次倍速
       if (this.playbackRate !== 1) {
         await this.rpc(RpcMethod.MpvSet, { name: 'speed', value: String(this.playbackRate) }).catch(() => {})
@@ -826,7 +826,7 @@ export const usePlayerStore = defineStore('player', {
       this.tasks = res.tasks
     },
 
-    async play(video: HTMLVideoElement) {
+    async play(video: HTMLVideoElement, startAt = 0) {
       this.playerError = ''
       const src = this.url.trim()
       if (!src) {
@@ -841,7 +841,7 @@ export const usePlayerStore = defineStore('player', {
           return
         }
         try {
-          await this.playMpv(src)
+          await this.playMpv(src, startAt)
         } catch (e) {
           this.playerError = `mpv 播放失败：${(e as Error).message}`
           this.playing = false
