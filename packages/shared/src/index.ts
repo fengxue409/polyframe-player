@@ -356,6 +356,8 @@ export interface CatalogCard {
   /** 聚合 key（normalize(name)|year） */
   key: string
   name: string
+  /** 搜索时返回的片名匹配程度 */
+  searchMatch?: 'exact' | 'title' | 'similar' | 'other'
   year?: string
   /** 分类，如「科幻片」 */
   typeName?: string
@@ -1185,10 +1187,10 @@ export interface RpcMethodMap {
     params: { ids?: string[] }
     result: { ok: number; fail: number; results: CatalogProbeAllItem[] }
   }
-  /** 聚合搜索：并发扇出全部启用源站（单源 4.5s 超时），normalize(name)+year 去重聚合 */
+  /** 聚合全部启用源站。相似搜索在结果第一页补充近似片名。 */
   'catalog.search': {
-    params: { q: string }
-    result: { cards: CatalogCard[]; failures: string[]; cache?: CacheSummary }
+    params: { q: string; pg?: number; limit?: number; similar?: boolean }
+    result: { cards: CatalogCard[]; failures: string[]; page: number; hasMore: boolean; cache?: CacheSummary }
   }
   /** 单站详情：ac=detail&ids= 拉取完整元数据与分组剧集 */
   'catalog.detail': {

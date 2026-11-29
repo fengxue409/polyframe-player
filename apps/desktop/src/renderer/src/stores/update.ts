@@ -25,11 +25,17 @@ const EMPTY: UpdateState = {
   progress: null,
   pkg: null,
   backupAvailable: false,
+  replaceOnExit: false,
   channel: '',
   error: ''
 }
 
 let initialized = false
+
+export function formatVersion(tag?: string): string {
+  const version = tag?.trim().replace(/^v+/i, '')
+  return version ? `v${version}` : '—'
+}
 
 export const useUpdateStore = defineStore('update', {
   state: () => ({
@@ -41,7 +47,12 @@ export const useUpdateStore = defineStore('update', {
   }),
   getters: {
     /** 有新版可用 / 可安装（SideNav 红点） */
-    available: (s) => s.st.phase === 'available' || s.st.phase === 'downloaded',
+    available: (s) => s.st.phase === 'available' || s.st.phase === 'downloaded' || s.st.phase === 'restart-required',
+    restartHint: (s): string => {
+      const tag = s.st.pkg?.tag
+      const version = tag ? formatVersion(tag) : '所选版本'
+      return s.st.replaceOnExit ? `${version} 已准备就绪，重启时自动替换。` : `已替换为 ${version}，重启后生效。`
+    },
     downloading: (s) => s.st.phase === 'downloading',
     /** 下载进度 0-1（total 未知时返回 -1） */
     pct: (s): number => {

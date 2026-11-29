@@ -73,6 +73,7 @@ export type UpdatePhase =
   | 'downloading'
   | 'downloaded'
   | 'applying'
+  | 'restart-required'
   | 'error'
 
 export interface UpdateConfig {
@@ -104,6 +105,7 @@ export interface UpdatePkg {
   tag: string
   name: string
   shaVerified: boolean
+  verifiedRepo: string | null
 }
 
 export interface UpdateState {
@@ -116,6 +118,7 @@ export interface UpdateState {
   progress: UpdateProgress | null
   pkg: UpdatePkg | null
   backupAvailable: boolean
+  replaceOnExit: boolean
   channel: string
   error: string
 }

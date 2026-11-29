@@ -159,7 +159,9 @@ function doSearch() {
   store
     .search()
     .then(() => {
-      if (!store.cards.length) notify(`「${kw}」无结果${store.searchFailures.length ? `（${store.searchFailures.length} 个源站失败）` : ''}`)
+      if (store.lastQuery === kw && !store.searching && !store.cards.length) {
+        notify(`「${kw}」无结果${store.searchFailures.length ? `（${store.searchFailures.length} 个源站失败）` : ''}`)
+      }
     })
     .catch((e) => notify(e.message))
 }
@@ -530,6 +532,7 @@ const playingEpisodeUrl = computed(() => player.url)
           <div class="movie-meta">
             <div class="movie-name" :title="`${c.name}（点击看简介与全部片源）`" @click="openCard(c)">{{ c.name }}</div>
             <div class="movie-sub">
+              <span v-if="c.searchMatch === 'similar'">相似片名</span>
               <span v-if="c.year">{{ c.year }}</span>
               <span v-if="c.typeName">{{ c.typeName }}</span>
               <span v-if="c.remarks" class="movie-remarks" :title="c.remarks">{{ c.remarks }}</span>

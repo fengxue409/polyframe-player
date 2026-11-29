@@ -238,6 +238,7 @@ export const useCatalogStore = defineStore('catalog', {
     query: '',
     lastQuery: '',
     searching: false,
+    searchSeq: 0,
     cards: [] as CatalogCard[],
     /** 搜索失败/无结果的站名列表（源站健康提示） */
     searchFailures: [] as string[],
@@ -907,19 +908,23 @@ export const useCatalogStore = defineStore('catalog', {
     async search(q?: string) {
       const kw = (q ?? this.query).trim()
       if (!kw) return
+      const seq = ++this.searchSeq
       this.searching = true
       this.lastQuery = kw
       try {
-        const r = (await this.rpc(RpcMethod.CatalogSearch, { q: kw })) as {
+        const r = (await this.rpc(RpcMethod.CatalogSearch, { q: kw, similar: true })) as {
           cards: CatalogCard[]
           failures: string[]
           cache?: CacheSummary
         }
+        if (seq !== this.searchSeq) return
         this.cards = r.cards
         this.searchFailures = r.failures
         this.searchCache = r.cache ?? null
+      } catch (error) {
+        if (seq === this.searchSeq) throw error
       } finally {
-        this.searching = false
+        if (seq === this.searchSeq) this.searching = false
       }
     },
 

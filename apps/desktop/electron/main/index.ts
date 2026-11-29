@@ -7,6 +7,7 @@ import { closeParseWindows, openParseWindow, sniffMediaUrl } from './sniff'
 import { closeDanmakuOverlay, getDanmakuOverlay, registerOverlayIpc } from './overlay'
 import { MIN_HEIGHT, MIN_WIDTH, loadWindowState, trackWindowState } from './window-state'
 import { updater, bindUpdaterBroadcast, type UpdateConfig } from './updater'
+import { ensurePortableShortcut, portableExecutable } from './portable'
 
 // P10：嗅探窗口要在无用户手势下自动起播（否则播放器不请求 manifest）
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
@@ -218,10 +219,21 @@ function createWindow(): void {
   })
 }
 
-app.whenReady().then(async () => {
+const portableTarget = portableExecutable()
+const primaryInstance = !portableTarget || app.requestSingleInstanceLock()
+if (!primaryInstance) app.quit()
+if (portableTarget && primaryInstance) {
+  app.on('second-instance', () => {
+    if (mainWindow?.isMinimized()) mainWindow.restore()
+    mainWindow?.focus()
+  })
+}
+
+if (primaryInstance) void app.whenReady().then(async () => {
   // P37：先开日志，后续内核拉起的每一行 stderr 都能落盘
   const p = initDiag()
   if (p) console.error(`[diag] log file: ${p}`)
+  if (portableTarget) ensurePortableShortcut(portableTarget)
   registerIpc()
   createWindow()
   // P50：广播目标跟着主窗口走；启动 10s 后首查新版本，此后按配置间隔定期查
@@ -236,9 +248,12 @@ app.on('child-process-gone', (_e, d) =>
 )
 
 app.on('window-all-closed', () => {
+  app.quit()
+})
+
+app.on('will-quit', () => {
   closeParseWindows()
   closeDanmakuOverlay()
   updater.dispose()
   core.stop()
-  app.quit()
 })

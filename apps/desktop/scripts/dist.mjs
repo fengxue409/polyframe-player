@@ -6,16 +6,19 @@
 //
 // 用法：
 //   pnpm dist                 # 完整打包（产物在 release/<version>/）
+//   pnpm dist --portable      # 仅打包绿色版
 //   node scripts/dist.mjs --dry-run   # 只校验版本号并打印将执行的命令
 //
 // 注意：打包前先改 apps/desktop/package.json 的 version（产物命名与目录都取自它）。
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const dryRun = process.argv.includes('--dry-run')
+const portableOnly = process.argv.includes('--portable')
 
 function fail(msg) {
   console.error(`[dist] ${msg}`)
@@ -40,7 +43,10 @@ const releaseDir = path.join(appRoot, 'release')
 const outDir = path.join(releaseDir, version)
 
 const buildApp = ['exec', 'electron-vite', 'build']
-const buildPackage = (output) => ['exec', 'electron-builder', '--win', '--x64', `-c.directories.output=${output}`]
+const buildPackage = (output) => [
+  'exec', 'electron-builder', '--win', ...(portableOnly ? ['portable'] : []), '--x64',
+  `-c.directories.output=${output}`
+]
 
 console.log(`[dist] version=${version} → ${outDir}`)
 if (dryRun) {
@@ -76,6 +82,13 @@ try {
   stagingDir = mkdtempSync(path.join(releaseDir, '.dist-'))
   const stagedBuild = path.join(stagingDir, 'build')
   run(buildPackage(path.relative(appRoot, stagedBuild).split(path.sep).join('/')))
+
+  for (const name of readdirSync(stagedBuild).filter((name) => /\.exe$/i.test(name))) {
+    const file = path.join(stagedBuild, name)
+    const hash = createHash('sha256')
+    for await (const chunk of createReadStream(file)) hash.update(chunk)
+    writeFileSync(`${file}.sha256`, `${hash.digest('hex')}  ${name}\n`, 'ascii')
+  }
 
   const previousBuild = path.join(stagingDir, 'previous')
   if (existsSync(outDir)) renameSync(outDir, previousBuild)
