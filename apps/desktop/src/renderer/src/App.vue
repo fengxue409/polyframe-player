@@ -2,6 +2,7 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { usePlayerStore } from './stores/player'
 import { useDanmakuStore } from './stores/danmaku'
+import { useUpdateStore } from './stores/update'
 import SideNav from './components/SideNav.vue'
 import PlayerView from './components/PlayerView.vue'
 import ParseView from './components/ParseView.vue'
@@ -17,6 +18,7 @@ import SettingsView from './components/SettingsView.vue'
 
 const store = usePlayerStore()
 const dm = useDanmakuStore()
+const upd = useUpdateStore()
 
 /** 播放页弹幕角标点击 → 跳到设置页弹幕区块（避免 DanmakuLayer 直接耦合路由） */
 function onOpenDanmakuSettings(): void {
@@ -47,6 +49,12 @@ function onDetailToast(msg: string) {
   <div class="app">
     <SideNav />
     <div class="main">
+      <div v-if="upd.st.phase === 'restart-required'" class="update-restart">
+        <span role="status">
+          {{ upd.st.error || upd.restartHint }}
+        </span>
+        <button class="btn primary sm" @click="upd.install()">立即重启</button>
+      </div>
       <main class="content">
         <!-- P53：首页/发现同属 route 'home'，按 homeTab 互斥；v-show 保活（轮播进度、搜索结果、弹层状态） -->
         <HomeView v-show="store.route === 'home' && store.homeTab === 'reco'" />
@@ -1129,6 +1137,17 @@ tbody tr:hover td {
   min-width: 0;
   display: flex;
   flex-direction: column;
+}
+.update-restart {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-5);
+  border-bottom: 1px solid var(--line);
+  background: var(--accent-soft);
+  font-size: var(--fs-sm);
 }
 .dot {
   width: 6px;

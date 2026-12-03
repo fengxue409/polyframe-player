@@ -7,12 +7,11 @@
  *   都走「通道列表」：直连优先，失败后逐个尝试 gh-proxy 系镜像前缀（prefix + 完整 URL），
  *   成功的通道记进配置，下次优先用。
  * - 下载用 HTTP Range 断点续传：.part 半成品留在本地，失败重试不从头拉。
- * - SHA256 校验：Release 里若存在 `<安装包名>.sha256` 资产则强校验，不匹配删包报错。
+ * - SHA256 校验：优先使用 GitHub 直连返回的摘要，其他通道使用发布包附带的校验文件。
  * - 双形态（`win.target: nsis + portable`）分开处理：
- *   · 安装版：下载 Setup.exe → 「等待本进程退出 → /S 静默安装 → 拉起新版」的 cmd 脚本接管；
- *     NSIS 记忆注册表里的安装目录，用户数据在 %LOCALAPPDATA%/PolyFrame 与安装目录分离，升级不丢。
+ *   · 安装版：更新助手等本进程退出后在原目录执行 NSIS 静默升级，并拉起新版。
  *   · 便携版：利用 Windows「运行中的 exe 仍可重命名」的特性自替换：
- *     当前 exe → .pfold，新 exe 挪到原位 → 拉起新版。保留一代 .pfold 供还原/回退。
+ *     当前 exe → .pfold，新 exe 挪到原位。用户确认重启后载入新版。
  * - 版本回退：历史 Release 列表里挑旧版下载安装（同一套流程）；便携版另有「还原上一版」。
  */
 
@@ -32,6 +31,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { app, type BrowserWindow } from 'electron'
 import { write as diag } from './diag'
+import { installAfterExit, portableExecutable, portableUpdateErrorPath, swapPortableAfterExit } from './portable'
 
 // ---------- 类型 ----------
 
@@ -44,6 +44,7 @@ export type UpdatePhase =
   | 'downloading' // 下载中
   | 'downloaded' // 包就绪，可一键升级
   | 'applying' // 应用中（即将退出）
+  | 'restart-required'
   | 'error' // 出错（error 字段有原因）
 
 export interface UpdateConfig {
@@ -89,9 +90,10 @@ export interface UpdateState {
   history: ReleaseInfo[]
   progress: UpdateProgress | null
   /** 已就绪的升级包信息 */
-  pkg: { path: string; tag: string; name: string; shaVerified: boolean } | null
+  pkg: UpdatePackage | null
   /** 便携版 .pfold 备份是否可还原 */
   backupAvailable: boolean
+  replaceOnExit: boolean
   /** 本次会话实际使用的通道 */
   channel: string
   error: string
@@ -101,11 +103,22 @@ interface ReleaseAsset {
   name: string
   size: number
   browser_download_url: string
+  digest?: string | null
 }
 
 interface PickedAsset {
   asset: ReleaseAsset
   sha: ReleaseAsset | null
+  official: { repo: string; digest: string } | null
+}
+
+interface UpdatePackage {
+  path: string
+  tag: string
+  name: string
+  shaVerified: boolean
+  sha256: string | null
+  verifiedRepo: string | null
 }
 
 interface GithubRelease {
@@ -132,8 +145,6 @@ const OLD_SUFFIX = '.pfold'
 const STAGE_SUFFIX = '.pfnew'
 /** 更新源配置（userData 下，UI 偏好域） */
 const CONFIG_FILE = 'update-config.json'
-/** 便携版升级成功标记 */
-const APPLIED_FILE = 'applied-version.json'
 
 const DEFAULT_PROXIES: { id: string; prefix: string }[] = [
   { id: 'gh-proxy.com', prefix: 'https://gh-proxy.com/' },
@@ -163,7 +174,7 @@ const DOWNLOAD_IDLE_TIMEOUT_MS = 45_000
 // ---------- 工具 ----------
 
 export function detectForm(): UpdateForm {
-  if (process.env.PORTABLE_EXECUTABLE_FILE) return 'portable'
+  if (portableExecutable()) return 'portable'
   if (app.isPackaged) return 'installer'
   return 'dev'
 }
@@ -218,6 +229,7 @@ export class Updater {
     progress: null,
     pkg: null,
     backupAvailable: false,
+    replaceOnExit: false,
     channel: '',
     error: ''
   }
@@ -226,18 +238,27 @@ export class Updater {
   private checking = false
   private downloading = false
   private applyRequested = false
+  private deferredRestart: string | null = null
 
   bindBroadcast(fn: (st: UpdateState) => void): void {
     this.broadcast = fn
   }
 
-  /** app ready 后调用：载配置、清理便携版备份、调度自动检查 */
+  /** app ready 后调用：载配置并调度自动检查 */
   init(): void {
     this.state.form = detectForm()
     this.config = this.loadConfig()
     this.state.config = { ...this.config }
-    this.cleanupPortableAfterUpgrade()
     this.state.backupAvailable = this.hasPortableBackup()
+    const target = portableExecutable() ?? (this.state.form === 'installer' ? process.execPath : null)
+    if (target) {
+      const failure = portableUpdateErrorPath(target)
+      try {
+        const message = readFileSync(failure, 'utf8').trim().slice(0, 500)
+        rmSync(failure, { force: true })
+        this.setPhase('error', `替换绿色版失败：${message}`)
+      } catch { /* 上次没有待报告的替换错误 */ }
+    }
     this.scheduleAutoCheck(10_000, 'startup')
     diag('update', `init form=${this.state.form} v${this.state.currentVersion} repo=${this.config.repo}`)
   }
@@ -307,14 +328,15 @@ export class Updater {
   // ----- 通道 -----
 
   /** 本次会话的通道列表：记忆的优先，其后直连、内置镜像、自定义 */
-  private channels(): { id: string; prefix: string }[] {
+  private channels(preferDirect = false): { id: string; prefix: string }[] {
     const list = [{ id: 'direct', prefix: '' }, ...DEFAULT_PROXIES]
     const extra = this.config.extraChannels
       .map((s) => s.trim())
       .filter(Boolean)
       .map((prefix, i) => ({ id: `custom-${i + 1}`, prefix: prefix.endsWith('/') ? prefix : `${prefix}/` }))
     const all = [...list, ...extra].filter((c) => !this.config.disabledChannels.includes(c.id))
-    const good = all.find((c) => c.id === this.config.lastGoodChannel)
+    const good = (preferDirect ? all.find((c) => c.id === 'direct') : undefined)
+      ?? all.find((c) => c.id === this.config.lastGoodChannel)
     return good ? [good, ...all.filter((c) => c !== good)] : all
   }
 
@@ -345,10 +367,11 @@ export class Updater {
     timeoutMs: number,
     headers: Record<string, string> = {},
     /** 外部信号（下载用空闲超时控制）；给了它就不内部设 timeout */
-    externalSignal?: AbortSignal
+    externalSignal?: AbortSignal,
+    preferDirect = false
   ): Promise<{ res: Response; channelId: string }> {
     let lastErr: Error | null = null
-    for (const c of this.channels()) {
+    for (const c of this.channels(preferDirect)) {
       try {
         const res = await fetch(c.prefix + url, {
           signal: externalSignal ?? AbortSignal.timeout(timeoutMs),
@@ -375,28 +398,39 @@ export class Updater {
 
   // ----- 检查 -----
 
-  private async fetchRelease(tag?: string): Promise<{ release: GithubRelease; channelId: string }> {
+  private async fetchRelease(tag?: string): Promise<{ release: GithubRelease; channelId: string; officialRepo: string | null }> {
     const releasePath = tag ? `tags/${encodeURIComponent(tag)}` : 'latest'
-    const url = `https://api.github.com/repos/${this.config.repo}/releases/${releasePath}`
+    const repo = this.config.repo
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('更新源未配置（需要 owner/repo）')
+    const url = `https://api.github.com/repos/${repo}/releases/${releasePath}`
     const { res, channelId } = await this.fetchViaChannels(url, METADATA_TIMEOUT_MS, {
       Accept: 'application/vnd.github+json'
-    })
+    }, undefined, this.state.form === 'portable')
     const release = (await res.json()) as GithubRelease
     if (!release.tag_name) throw new Error('元数据缺少 tag_name')
     if (tag && release.tag_name !== tag) throw new Error(`更新源返回的版本与 ${tag} 不一致`)
-    return { release, channelId }
+    const officialRepo = channelId === 'direct' && res.url.startsWith('https://api.github.com/') ? repo : null
+    return { release, channelId, officialRepo }
   }
 
-  private pickAsset(release: GithubRelease): PickedAsset | null {
-    const assets = (release.assets ?? []).filter((a) => a && a.name && !a.name.endsWith('.blockmap'))
+  private pickAsset(release: GithubRelease, officialRepo: string | null): PickedAsset | null {
+    const assets = (release.assets ?? []).filter((a) => a && typeof a.name === 'string'
+      && /^[\w .()+-]+$/.test(a.name) && a.browser_download_url?.startsWith('https://')
+      && Number.isSafeInteger(a.size) && a.size > 0)
     const exe = assets.filter((a) => a.name.toLowerCase().endsWith('.exe'))
+    const version = release.tag_name?.replace(/^v/i, '')
+    const expected = `polyframe.player.${version}.exe`.toLowerCase()
+    const portable = exe.find((a) => a.name.replaceAll(' ', '.').toLowerCase() === expected)
     const target =
       this.state.form === 'portable'
-        ? exe.find((a) => !/setup/i.test(a.name))
+        ? portable ?? exe.find((a) => !/setup/i.test(a.name))
         : exe.find((a) => /setup/i.test(a.name))
     if (!target) return null
     const sha = assets.find((a) => a.name === `${target.name}.sha256`) ?? null
-    return { asset: target, sha }
+    const digest = target.digest?.match(/^sha256:([\da-f]{64})$/i)?.[1].toLowerCase()
+    const official = officialRepo && digest && (this.state.form !== 'portable' || target === portable)
+      && !release.draft && !release.prerelease ? { repo: officialRepo, digest } : null
+    return { asset: target, sha, official }
   }
 
   private toReleaseInfo(r: GithubRelease): ReleaseInfo {
@@ -410,17 +444,13 @@ export class Updater {
   }
 
   async check(reason = 'manual'): Promise<UpdateState> {
-    if (this.checking || this.downloading || this.applyRequested) return this.state
-    if (!this.config.repo.includes('/')) {
-      this.setPhase('error', '更新源未配置（需要 owner/repo）')
-      return this.state
-    }
+    if (this.updateBusy() || this.state.phase === 'restart-required') return this.state
     this.checking = true
     this.state.pkg = null
     this.setPhase('checking')
     diag('update', `check (${reason}) repo=${this.config.repo}`)
     try {
-      const { release, channelId } = await this.fetchRelease()
+      const { release, channelId, officialRepo } = await this.fetchRelease()
       this.state.channel = channelId
       const info = this.toReleaseInfo(release)
       this.state.latest = info
@@ -429,7 +459,7 @@ export class Updater {
         this.setPhase('uptodate')
         diag('update', `uptodate (latest ${info.tag})`)
       } else {
-        const picked = this.pickAsset(release)
+        const picked = this.pickAsset(release, officialRepo)
         if (!picked) {
           this.setPhase('error', `Release ${info.tag} 未提供${this.state.form === 'portable' ? '便携版' : '安装版'}安装包`)
         } else {
@@ -437,8 +467,7 @@ export class Updater {
           // 已缓存过同版本包则直接标记就绪
           const cached = this.findCachedPkg(info.tag, picked.asset)
           if (cached) {
-            this.state.pkg = await this.verifyPackage(info.tag, picked, cached)
-            this.setPhase('downloaded')
+            await this.finishDownload(await this.verifyPackage(info.tag, picked, cached))
           } else {
             this.setPhase('available')
             if (this.config.autoDownload) {
@@ -468,18 +497,21 @@ export class Updater {
     }
   }
 
-  private async verifyPackage(tag: string, { asset, sha }: PickedAsset, file: string): Promise<NonNullable<UpdateState['pkg']>> {
-    if (sha) {
+  private async verifyPackage(tag: string, { asset, sha, official }: PickedAsset, file: string): Promise<UpdatePackage> {
+    let expected = official?.digest ?? null
+    if (!expected && sha) {
       const { res } = await this.fetchViaChannels(sha.browser_download_url, SHA_TIMEOUT_MS)
-      const expect = (await res.text()).match(/\b[0-9a-fA-F]{64}\b/)?.[0]?.toLowerCase()
-      if (!expect) throw new Error('SHA256 校验文件格式无效')
+      expected = (await res.text()).match(/\b[0-9a-fA-F]{64}\b/)?.[0]?.toLowerCase() ?? null
+      if (!expected) throw new Error('SHA256 校验文件格式无效')
+    }
+    if (expected) {
       const actual = await sha256File(file)
-      if (actual !== expect) {
+      if (actual !== expected) {
         rmSync(file, { force: true })
-        throw new Error(`SHA256 校验不匹配（期望 ${expect.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…）`)
+        throw new Error(`SHA256 校验不匹配（期望 ${expected.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…）`)
       }
     }
-    return { path: file, tag, name: asset.name, shaVerified: !!sha }
+    return { path: file, tag, name: asset.name, shaVerified: !!expected, sha256: expected, verifiedRepo: official?.repo ?? null }
   }
 
   private async downloadRelease(tag: string, picked: PickedAsset): Promise<NonNullable<UpdateState['pkg']>> {
@@ -495,7 +527,7 @@ export class Updater {
   // ----- 下载（断点续传） -----
 
   async download(reason = 'manual'): Promise<UpdateState> {
-    if (this.checking || this.downloading || this.applyRequested) return this.state
+    if (this.updateBusy() || this.state.phase === 'restart-required') return this.state
     const latest = this.state.latest
     if (!latest) {
       // 没检查过就点下载：先查再下
@@ -503,20 +535,17 @@ export class Updater {
       if (st.phase !== 'available' && st.phase !== 'downloading') return this.state
       return this.download(reason)
     }
+    if (compareVersion(latest.tag, this.state.currentVersion) <= 0) return this.state
     this.downloading = true
     this.state.pkg = null
     this.state.progress = { received: 0, total: 0, speed: 0 }
     this.setPhase('downloading')
     diag('update', `download (${reason}) version=${latest.tag}`)
     try {
-      const { release } = await this.fetchRelease(latest.tag)
-      const picked = this.pickAsset(release)
+      const { release, officialRepo } = await this.fetchRelease(latest.tag)
+      const picked = this.pickAsset(release, officialRepo)
       if (!picked) throw new Error('Release 资产里找不到对应安装包')
-      this.state.pkg = await this.downloadRelease(latest.tag, picked)
-      this.state.progress = null
-      this.state.error = ''
-      this.setPhase('downloaded')
-      diag('update', `downloaded ${this.state.pkg.path} shaVerified=${this.state.pkg.shaVerified}`)
+      await this.finishDownload(await this.downloadRelease(latest.tag, picked))
     } catch (err) {
       this.state.progress = null
       this.setPhase('error', `下载失败：${(err as Error).message}（保留断点，可重试）`)
@@ -651,8 +680,31 @@ export class Updater {
 
   // ----- 应用升级 -----
 
-  /** 一键升级：两种形态分别处理 */
+  private updateBusy(): boolean {
+    return this.checking || this.downloading || this.applyRequested
+  }
+
+  private canAutoReplace(pkg: UpdatePackage): boolean {
+    return this.state.form === 'portable' && this.config.enabled && this.config.autoDownload
+      && pkg.verifiedRepo === this.config.repo && /^v?\d+\.\d+\.\d+$/i.test(pkg.tag)
+      && compareVersion(pkg.tag, this.state.currentVersion) > 0
+  }
+
+  private async finishDownload(pkg: UpdatePackage): Promise<void> {
+    this.state.pkg = pkg
+    this.state.progress = null
+    diag('update', `downloaded ${pkg.path} shaVerified=${pkg.shaVerified}`)
+    if (this.canAutoReplace(pkg)) await this.applyPackage(pkg, true)
+    else this.setPhase('downloaded')
+  }
+
+  /** 应用已下载的包，或确认重启已经替换的绿色版。 */
   async install(): Promise<UpdateState> {
+    if (this.updateBusy()) return this.state
+    if (this.state.phase === 'restart-required') {
+      this.restartPortable()
+      return this.state
+    }
     const pkg = this.state.pkg
     if (!pkg || !existsSync(pkg.path)) {
       this.setPhase('error', '升级包不存在，请重新下载')
@@ -662,164 +714,134 @@ export class Updater {
       this.setPhase('error', '开发模式下不支持升级')
       return this.state
     }
+    await this.applyPackage(pkg)
+    return this.state
+  }
+
+  private async applyPackage(pkg: UpdatePackage, automatic = false): Promise<void> {
     this.applyRequested = true
     this.setPhase('applying')
     diag('update', `install form=${this.state.form} pkg=${pkg.path}`)
     try {
       if (this.state.form === 'portable') {
-        await this.applyPortable(pkg.path, pkg.tag)
+        const target = portableExecutable()
+        if (!target) throw new Error('找不到绿色版程序路径')
+        const replaced = await this.replacePortableFile(target, pkg.path, pkg.sha256,
+          automatic ? () => this.canAutoReplace(pkg) : undefined)
+        if (!replaced) {
+          this.setPhase('downloaded')
+          return
+        }
+        if (compareVersion(pkg.tag, this.state.currentVersion) < 0) this.pauseAutoDownloadAfterRollback()
+        this.state.backupAvailable = this.hasPortableBackup()
+        this.setPhase('restart-required')
       } else {
-        this.applyInstaller(pkg.path)
+        const digest = pkg.sha256 ?? await sha256File(pkg.path)
+        await installAfterExit(process.execPath, pkg.path, digest, updatesDir())
+        app.quit()
       }
     } catch (err) {
-      this.applyRequested = false
       this.setPhase('error', `升级失败：${(err as Error).message}`)
+    } finally {
+      if (this.state.form === 'portable' || this.state.phase === 'error') this.applyRequested = false
     }
-    return this.state
   }
 
-  /** 安装版：写 cmd 脚本（等退出 → 静默安装 → 拉新版），分离进程接管后续 */
-  private applyInstaller(setupPath: string): void {
-    const pid = process.pid
-    const script = path.join(updatesDir(), 'apply-update.cmd')
-    const installDir = path.dirname(process.execPath)
-    const appExe = path.basename(process.execPath)
-    const body = [
-      '@echo off',
-      'chcp 65001 >nul',
-      `set PID=${pid}`,
-      `set SETUP=${setupPath}`,
-      `set APPDIR=${installDir}`,
-      `set APPNAME=${appExe}`,
-      'rem 等主程序退出（最多 90s）',
-      'set /A N=0',
-      ':wait',
-      'tasklist /FI "PID eq %PID%" 2>nul | find "%PID%" >nul',
-      'if errorlevel 1 goto run',
-      'set /A N+=1',
-      'if %N% GEQ 90 goto run',
-      'timeout /t 1 /nobreak >nul',
-      'goto wait',
-      ':run',
-      'rem NSIS 静默安装（安装目录沿用注册表记忆）',
-      '"%SETUP%" /S',
-      'rem 装完拉起新版',
-      'start "" "%APPDIR%\\%APPNAME%"',
-      ''
-    ].join('\r\n')
-    mkdirSync(path.dirname(script), { recursive: true })
-    writeFileSync(script, body, 'utf8')
-    const child = spawn('cmd.exe', ['/d', '/c', script], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true
-    })
-    child.unref()
-    diag('update', `applyInstaller: script=${script}`)
-    app.quit()
-  }
-
-  /**
-   * 便携版：自替换。当前 exe 即使在运行也可以 rename（Windows 特性），
-   * 失败任一步都会把名字改回去。
-   */
-  private async applyPortable(newPkgPath: string, tag: string): Promise<void> {
-    const target = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
+  private async replacePortableFile(
+    target: string,
+    source: string,
+    sha256: string | null,
+    shouldReplace?: () => boolean
+  ): Promise<boolean> {
     const staged = `${target}${STAGE_SUFFIX}`
     const backup = `${target}${OLD_SUFFIX}`
-    // 1. 把新包复制到 exe 同目录（同卷才能 rename），失败说明目录不可写，就地报错不退出
+    let keepStage = false
     try {
-      fs.copyFileSync(newPkgPath, staged)
-    } catch (err) {
-      try { rmSync(staged, { force: true }) } catch { /* 无所谓 */ }
-      throw new Error(`无法写入程序目录（${(err as Error).message}）；请确认便携目录未被占用/只读`)
+      await fs.promises.copyFile(source, staged)
+      if (sha256 && await sha256File(staged) !== sha256) throw new Error('待替换的程序 SHA256 校验不匹配')
+      if (shouldReplace && !shouldReplace()) return false
+      try {
+        fs.renameSync(target, backup)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (code !== 'EBUSY' && code !== 'EPERM' && code !== 'EACCES') throw error
+        this.deferredRestart = await swapPortableAfterExit(target, sha256 ?? await sha256File(staged), updatesDir())
+        this.state.replaceOnExit = true
+        keepStage = true
+        diag('update', `绿色版执行文件被占用，将在退出后替换：${target}`)
+        return true
+      }
+      try {
+        fs.renameSync(staged, target)
+      } catch (error) {
+        try {
+          fs.renameSync(backup, target)
+        } catch {
+          throw new Error(`替换失败，旧版保存在 ${backup}（${(error as Error).message}）`)
+        }
+        throw error
+      }
+      diag('update', `绿色版程序已替换，等待重启：${target}`)
+      return true
+    } finally {
+      if (!keepStage) {
+        try { rmSync(staged, { force: true }) } catch { /* 可能由系统暂时占用 */ }
+      }
     }
-    // 2. 换名：old ← 当前，当前 ← 新
-    try {
-      fs.renameSync(target, backup)
-    } catch (err) {
-      try { rmSync(staged, { force: true }) } catch { /* 无所谓 */ }
-      throw new Error(`备份旧版失败：${(err as Error).message}`)
-    }
-    try {
-      fs.renameSync(staged, target)
-    } catch (err) {
-      // 回滚：旧版改回原名
-      try { fs.renameSync(backup, target) } catch { /* 尽力而为 */ }
-      try { rmSync(staged, { force: true }) } catch { /* 无所谓 */ }
-      throw new Error(`替换新版失败：${(err as Error).message}（旧版已还原）`)
-    }
-    // 3. 记录升级标记（下次启动新版时清掉 .pfold）
-    try {
-      mkdirSync(updatesDir(), { recursive: true })
-      writeFileSync(
-        path.join(updatesDir(), APPLIED_FILE),
-        JSON.stringify({ version: tag, appliedAt: Date.now() }),
-        'utf8'
-      )
-    } catch { /* 标记失败只影响自动清理 */ }
-    // 4. 拉起新版后退出
-    const child = spawn(target, [], { detached: true, stdio: 'ignore', cwd: path.dirname(target) })
-    child.unref()
-    diag('update', `applyPortable: replaced, relaunch ${target}`)
-    app.exit(0)
   }
 
-  /** 便携版「还原上一版」：用 .pfold 换回当前并重启 */
+  private restartPortable(): void {
+    const cwd = process.cwd()
+    try {
+      const target = portableExecutable()
+      if (!target || !existsSync(target)) throw new Error('找不到替换后的程序')
+      if (this.deferredRestart) {
+        writeFileSync(this.deferredRestart, '', 'utf8')
+      } else {
+        // NSIS 便携版从临时解包目录运行。重启器需要稳定的工作目录。
+        process.chdir(path.dirname(target))
+        app.relaunch({ execPath: target })
+      }
+      this.applyRequested = true
+      app.quit()
+    } catch (error) {
+      process.chdir(cwd)
+      this.applyRequested = false
+      this.setPhase('restart-required', `重启失败：${(error as Error).message}`)
+    }
+  }
+
+  private pauseAutoDownloadAfterRollback(): void {
+    this.config.autoDownload = false
+    this.saveConfig()
+  }
+
+  /** 还原备份后暂停自动下载，避免重启时重新装回刚回退的版本。 */
   async restoreBackup(): Promise<UpdateState> {
-    if (this.state.form !== 'portable' || !this.hasPortableBackup()) {
+    if (this.updateBusy() || this.state.phase === 'restart-required') return this.state
+    const target = portableExecutable()
+    if (!target || !this.hasPortableBackup()) {
       this.setPhase('error', '没有可还原的备份')
       return this.state
     }
-    const target = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
-    const backup = `${target}${OLD_SUFFIX}`
-    const hold = `${target}${STAGE_SUFFIX}`
-    try {
-      fs.renameSync(target, hold)
-    } catch (err) {
-      this.setPhase('error', `还原失败：${(err as Error).message}`)
-      return this.state
-    }
-    try {
-      fs.renameSync(backup, target)
-    } catch (err) {
-      try { fs.renameSync(hold, target) } catch { /* 尽力而为 */ }
-      this.setPhase('error', `还原失败：${(err as Error).message}（当前版本未受影响）`)
-      return this.state
-    }
-    const child = spawn(target, [], { detached: true, stdio: 'ignore', cwd: path.dirname(target) })
-    child.unref()
+    this.applyRequested = true
+    this.state.pkg = null
     this.setPhase('applying')
-    app.exit(0)
+    try {
+      await this.replacePortableFile(target, `${target}${OLD_SUFFIX}`, null)
+      this.pauseAutoDownloadAfterRollback()
+      this.setPhase('restart-required')
+    } catch (error) {
+      this.setPhase('error', `还原失败：${(error as Error).message}`)
+    } finally {
+      this.applyRequested = false
+    }
     return this.state
   }
 
   private hasPortableBackup(): boolean {
-    if (this.state.form !== 'portable') return false
-    const target = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
-    return existsSync(`${target}${OLD_SUFFIX}`)
-  }
-
-  /** 新版启动后清掉上一代备份与升级标记 */
-  private cleanupPortableAfterUpgrade(): void {
-    if (this.state.form !== 'portable') return
-    const target = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
-    const backup = `${target}${OLD_SUFFIX}`
-    const marker = path.join(updatesDir(), APPLIED_FILE)
-    if (!existsSync(backup) || !existsSync(marker)) return
-    try {
-      const applied = JSON.parse(readFileSync(marker, 'utf8')) as { version?: string }
-      if (compareVersion(applied.version ?? '', this.state.currentVersion) === 0) {
-        rmSync(backup, { force: true })
-        rmSync(marker, { force: true })
-        diag('update', '升级成功存活一整个会话，已清理 .pfold 备份')
-      }
-    } catch {
-      // 标记损坏就清掉，备份保留
-      try { rmSync(marker, { force: true }) } catch { /* 无所谓 */ }
-    }
-    // 清理可能残留的半成品
-    try { rmSync(`${target}${STAGE_SUFFIX}`, { force: true }) } catch { /* 无所谓 */ }
+    const target = portableExecutable()
+    return !!target && existsSync(`${target}${OLD_SUFFIX}`)
   }
 
   // ----- 历史版本（回退） -----
@@ -840,7 +862,7 @@ export class Updater {
 
   /** 回退：下载并安装指定历史版本（同一套下载/校验/安装流程） */
   async installVersion(tag: string): Promise<UpdateState> {
-    if (this.checking || this.downloading || this.applyRequested) return this.state
+    if (this.updateBusy() || this.state.phase === 'restart-required') return this.state
     if (!tag) {
       this.setPhase('error', '缺少要安装的版本号')
       return this.state
@@ -850,12 +872,13 @@ export class Updater {
     this.state.progress = { received: 0, total: 0, speed: 0 }
     this.setPhase('downloading')
     try {
-      const { release } = await this.fetchRelease(tag)
-      const picked = this.pickAsset(release)
+      const { release, officialRepo } = await this.fetchRelease(tag)
+      const picked = this.pickAsset(release, officialRepo)
       if (!picked) throw new Error(`${tag} 未提供对应形态的安装包`)
       this.state.pkg = await this.downloadRelease(tag, picked)
       this.state.progress = null
-      return await this.install()
+      await this.applyPackage(this.state.pkg)
+      return this.state
     } catch (err) {
       this.state.progress = null
       this.setPhase('error', `回退到 ${tag} 失败：${(err as Error).message}`)

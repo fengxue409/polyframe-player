@@ -3,6 +3,7 @@ name = "pf-core"
 version.workspace = true
 edition.workspace = true
 description = "PolyFrame Rust 内核主进程（RPC 编排入口）"
+default-run = "pf-core"
 
 [[bin]]
 name = "pf-core"
@@ -23,3 +24,4 @@ tokio = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
 futures-util = { workspace = true }
+pinyin = { version = "0.11.0", default-features = false, features = ["plain"] }

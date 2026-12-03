@@ -5,7 +5,7 @@ import { usePlayerStore } from '../stores/player'
 import { useCatalogStore } from '../stores/catalog'
 import { useDanmakuStore } from '../stores/danmaku'
 import { useThemeStore } from '../stores/theme'
-import { useUpdateStore } from '../stores/update'
+import { formatVersion, useUpdateStore } from '../stores/update'
 import type { UpdatePhase } from '../types'
 
 const store = usePlayerStore()
@@ -65,7 +65,8 @@ const PHASE_TEXT: Record<UpdatePhase, string> = {
   available: '发现新版本',
   downloading: '正在下载升级包…',
   downloaded: '升级包已就绪',
-  applying: '正在应用升级，应用即将重启…',
+  applying: '正在应用升级…',
+  'restart-required': '等待重启',
   error: '更新出错'
 }
 
@@ -759,14 +760,14 @@ async function onProbeAll(): Promise<void> {
       <h3>版本与升级</h3>
       <div class="upd-row">
         <span class="k">当前版本</span>
-        <span class="mono">v{{ upd.st.currentVersion || '—' }}</span>
+        <span class="mono">{{ formatVersion(upd.st.currentVersion) }}</span>
         <span class="badge form-badge">{{ upd.formLabel }}</span>
-        <span v-if="upd.st.latest" class="dim small">最新 v{{ upd.st.latest.tag }} · {{ fmtDate(upd.st.latest.publishedAt) }}</span>
+        <span v-if="upd.st.latest" class="dim small">最新 {{ formatVersion(upd.st.latest.tag) }} · {{ fmtDate(upd.st.latest.publishedAt) }}</span>
         <span v-if="upd.st.channel" class="dim small">通道 {{ upd.st.channel }}</span>
       </div>
 
       <div class="upd-status" :class="{ bad: upd.st.phase === 'error' }">
-        <span class="phase">{{ PHASE_TEXT[upd.st.phase] }}</span>
+        <span class="phase">{{ upd.st.phase === 'restart-required' ? upd.restartHint : PHASE_TEXT[upd.st.phase] }}</span>
         <span v-if="upd.st.error" class="err">{{ upd.st.error }}</span>
       </div>
 
@@ -786,7 +787,7 @@ async function onProbeAll(): Promise<void> {
       </details>
 
       <div class="btn-row">
-        <button class="mini" :disabled="upd.st.phase === 'checking' || upd.downloading" @click="upd.check()">
+        <button class="mini" :disabled="['checking', 'applying', 'restart-required'].includes(upd.st.phase) || upd.downloading" @click="upd.check()">
           {{ upd.st.phase === 'checking' ? '检查中…' : '检查更新' }}
         </button>
         <button v-if="upd.st.phase === 'available'" class="mini" @click="upd.download()">下载升级包</button>
@@ -795,20 +796,24 @@ async function onProbeAll(): Promise<void> {
           class="mini primary"
           @click="upd.install()"
         >
-          一键升级到 v{{ upd.st.pkg?.tag }}
+          一键升级到 {{ formatVersion(upd.st.pkg?.tag) }}
         </button>
-        <button v-if="upd.st.phase === 'error'" class="mini" @click="upd.st.error.includes('下载') ? upd.download() : upd.check()">
+        <button v-if="upd.st.phase === 'restart-required'" class="mini primary" @click="upd.install()">立即重启</button>
+        <button v-if="upd.st.phase === 'error'" class="mini" @click="upd.st.pkg ? upd.install() : upd.st.error.includes('下载') ? upd.download() : upd.check()">
           重试
         </button>
         <button v-if="upd.st.pkg" class="mini" @click="upd.openDir()">打开缓存目录</button>
-        <button v-if="upd.st.backupAvailable" class="mini danger" @click="upd.restoreBackup()">还原上一版</button>
+        <button v-if="upd.st.backupAvailable" class="mini danger" :disabled="['applying', 'restart-required'].includes(upd.st.phase)" @click="upd.restoreBackup()">还原上一版</button>
       </div>
       <p v-if="upd.st.pkg" class="note foot">
         就绪包：{{ upd.st.pkg.name }}<span v-if="upd.st.pkg.shaVerified">（SHA256 已校验）</span>
+        <span v-if="upd.st.form === 'portable' && upd.st.phase === 'downloaded' && upd.st.config.enabled && upd.st.config.autoDownload && upd.st.pkg.verifiedRepo !== upd.st.config.repo">
+          。自动替换需要 GitHub 官方摘要，可在这里手动升级。
+        </span>
       </p>
       <p v-else class="note foot">
         {{ upd.formLabel === '便携版'
-          ? '便携版升级 = 替换 exe 本体并自动重启，旧版保留为 *.pfold 可一键还原；配置与缓存在 %LOCALAPPDATA%/PolyFrame，升级不丢。'
+          ? '绿色版校验通过后自动更新，重启后生效。上一版可从备份还原，回退后暂停自动下载。'
           : '安装版升级 = 静默重装（沿用原安装目录）后自动拉起新版；用户数据在 %LOCALAPPDATA%/PolyFrame，升级不丢。' }}
       </p>
 
@@ -820,7 +825,7 @@ async function onProbeAll(): Promise<void> {
         </label>
         <label class="dm-switch">
           <input type="checkbox" :checked="upd.st.config.autoDownload" @change="onUpdBool('autoDownload', $event)" />
-          <span>发现新版后自动下载升级包</span>
+          <span>{{ upd.st.form === 'portable' ? '自动下载并替换校验通过的新版' : '发现新版后自动下载升级包' }}</span>
         </label>
         <div class="kv">
           <span class="k">检查间隔</span>
@@ -893,10 +898,10 @@ async function onProbeAll(): Promise<void> {
           </thead>
           <tbody>
             <tr v-for="r in upd.st.history" :key="r.tag">
-              <td class="mono">{{ r.tag }}<span v-if="r.tag === `v${upd.st.currentVersion}`" class="badge builtin-tag">当前</span></td>
+                <td class="mono">{{ formatVersion(r.tag) }}<span v-if="formatVersion(r.tag) === formatVersion(upd.st.currentVersion)" class="badge builtin-tag">当前</span></td>
               <td class="mono">{{ fmtDate(r.publishedAt) }}</td>
               <td class="col-ops">
-                <button class="mini danger" @click="upd.installVersion(r.tag)">下载并安装</button>
+                  <button class="mini danger" :disabled="['applying', 'restart-required'].includes(upd.st.phase)" @click="upd.installVersion(r.tag)">下载并安装</button>
               </td>
             </tr>
             <tr v-if="!upd.st.history.length">

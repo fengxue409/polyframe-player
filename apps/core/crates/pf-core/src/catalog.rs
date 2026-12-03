@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures_util::future::join_all;
-use pf_engine::{CacheStore, PlayHistoryRecord, ProxyInfo, SrcCachePolicy, TaskManager};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use pf_engine::{CacheStore, CatalogSourceRow, PlayHistoryRecord, ProxyInfo, SrcCachePolicy, TaskManager};
 use pf_parser::cms::{self, CmsVodItem};
 use pf_parser::sourcelist;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ use crate::srccache::{
     fetch_text_cached, peek_fresh, peek_stale, remember, CacheSummary, Mark, KIND_CATEGORY,
     KIND_DETAIL, KIND_SEARCH, KIND_TMDB,
 };
+use crate::title_search::{SearchMatch, TitleSearch};
 use crate::{error_response, ok_response};
 
 /// 单源单请求超时（搜索最坏 = detail+videolist 两连发 ≈ 18s，RPC 客户端需放宽到 25s）
@@ -30,6 +32,10 @@ use crate::{error_response, ok_response};
 /// 0.6–2.0s 属常态，冷启动（DNS+TLS+50 条）能到 4.8s —— 4s 会把「慢但能用」的
 /// 源站整页判失败，用户看到的就是「源站少、结果少」。
 const SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(9);
+
+// 相似片名补查最多 6 个已启用源，每个源查两段关键词，收到的结果按片名再过滤。
+const SIMILAR_SOURCE_LIMIT: usize = 6;
+const SIMILAR_SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 一次 `catalog.category` 调用内最多往后翻几页（P43 填页循环上限）。
 /// 常见情况（无筛/宽筛选）第一页就够，只有窄条件才会用满。
@@ -104,6 +110,8 @@ struct EntryRef {
 struct Card {
     key: String,
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    search_match: Option<SearchMatch>,
     #[serde(default)]
     year: Option<String>,
     #[serde(default)]
@@ -616,6 +624,7 @@ fn acc_to_card(key: String, a: Acc) -> Card {
     Card {
         key,
         name: a.name,
+        search_match: None,
         year: a.year,
         type_name: a.type_name,
         remarks: a.remarks,
@@ -628,6 +637,43 @@ fn acc_to_card(key: String, a: Acc) -> Card {
         hits: a.hits,
         source_count: a.entries.len() as u32,
         entries: a.entries,
+    }
+}
+
+async fn add_similar_titles(
+    store: &CacheStore,
+    policy: &SrcCachePolicy,
+    sources: &[CatalogSourceRow],
+    matcher: &TitleSearch,
+    map: &mut std::collections::BTreeMap<String, Acc>,
+) {
+    if map.values().any(|a| matcher.rank(&a.name) == SearchMatch::Exact) {
+        return;
+    }
+    let fragments = matcher.fragments();
+    let mut pending = FuturesUnordered::new();
+    for source in sources.iter().take(SIMILAR_SOURCE_LIMIT) {
+        for fragment in &fragments {
+            pending.push(async move {
+                (source, search_one(store, policy, &source.api, fragment, 1).await)
+            });
+        }
+    }
+    let deadline = tokio::time::Instant::now() + SIMILAR_SEARCH_BUDGET;
+    while let Ok(Some((source, result))) = tokio::time::timeout_at(deadline, pending.next()).await {
+        let Ok((mut page, _)) = result else { continue };
+        page.items.retain(|item| {
+            if item.vod_id.is_empty() || matcher.rank(&item.vod_name) == SearchMatch::Other {
+                return false;
+            }
+            let key = cms::aggregate_key(&item.vod_name, item.vod_year.trim());
+            !map.get(&key).is_some_and(|acc| {
+                acc.entries.iter().any(|e| {
+                    e.source_id.as_deref() == Some(source.id.as_str()) && e.vod_id == item.vod_id
+                })
+            })
+        });
+        accumulate(map, &source.id, &source.name, &source.api, page.items, &Filters::default());
     }
 }
 
@@ -893,6 +939,8 @@ pub async fn handle(
             let Some(q) = str_param(params, "q").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
                 return Some(error_response(id, -32602, "invalid params: q required"));
             };
+            let matcher = (params.get("similar").and_then(Value::as_bool) == Some(true))
+                .then(|| TitleSearch::new(&q));
             let sources = match store.list_catalog_sources() {
                 Ok(v) => v.into_iter().filter(|s| s.enabled).collect::<Vec<_>>(),
                 Err(e) => return Some(error_response(id, -32000, &e)),
@@ -939,10 +987,21 @@ pub async fn handle(
                     _ => failures.push(s.name.clone()),
                 }
             }
-            let mut cards: Vec<Card> =
-                map.into_iter().map(|(key, a)| acc_to_card(key, a)).collect();
-            // 热度排序：收录站数多者优先，其次名称
-            cards.sort_by(|a, b| b.source_count.cmp(&a.source_count).then(a.name.cmp(&b.name)));
+            if let Some(matcher) = &matcher {
+                if pg == 1 {
+                    add_similar_titles(store, &policy, &sources, matcher, &mut map).await;
+                }
+            }
+            let mut cards: Vec<Card> = map.into_iter().map(|(key, a)| {
+                let mut card = acc_to_card(key, a);
+                card.search_match = matcher.as_ref().map(|m| m.rank(&card.name));
+                card
+            }).collect();
+            cards.sort_by(|a, b| {
+                a.search_match.cmp(&b.search_match)
+                    .then_with(|| b.source_count.cmp(&a.source_count))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
             cards.truncate(limit);
             let failed = failures.len();
             Ok(json!({

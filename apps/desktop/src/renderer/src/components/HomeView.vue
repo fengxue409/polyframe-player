@@ -40,6 +40,7 @@ import {
 const player = usePlayerStore()
 const catalog = useCatalogStore()
 const history = useHistoryStore()
+const searchMatchOrder = { exact: 0, title: 1, similar: 2, other: 3 }
 
 // ---------- toast（与发现页同款轻反馈） ----------
 const toast = ref('')
@@ -288,7 +289,8 @@ async function loadMore() {
     if (searchCards.value) {
       const r = (await catalog.rpc(RpcMethod.CatalogSearch, {
         q: query.value,
-        pg: nextPg
+        pg: nextPg,
+        similar: true
       })) as { cards: CatalogCard[]; failures: string[]; hasMore?: boolean; page?: number }
       if (token !== loadToken) return
       searchCards.value = mergeCards(searchCards.value, r.cards)
@@ -325,7 +327,7 @@ async function doSearch() {
   loading.value = true
   if (player.mode === 'electron') {
     try {
-      const r = (await catalog.rpc(RpcMethod.CatalogSearch, { q, pg: 1 })) as {
+      const r = (await catalog.rpc(RpcMethod.CatalogSearch, { q, pg: 1, similar: true })) as {
         cards: CatalogCard[]
         failures: string[]
         hasMore?: boolean
@@ -371,7 +373,13 @@ const list = computed<HomeCard[]>(() => {
     // 浏览态服务端已过滤，这里只负责排序（≤60 条，开销可忽略）
     const src = searchCards.value ?? realCards.value
     const hit = searchCards.value ? src.filter((c) => matchesFilters(c, filters)) : src
-    return sortCards(hit, filters.sort).map(mapReal)
+    const ordered = sortCards(hit, filters.sort)
+    if (searchCards.value) {
+      ordered.sort((a, b) =>
+        searchMatchOrder[a.searchMatch ?? 'other'] - searchMatchOrder[b.searchMatch ?? 'other']
+      )
+    }
+    return ordered.map(mapReal)
   }
   if (view.value === 'favorites') return []
   return demoResult.value.items.map(mapDemo)
@@ -1014,7 +1022,9 @@ onBeforeUnmount(() => {
         </div>
         <div class="p-meta">
           <div class="p-title">{{ v.title }}</div>
-          <div class="p-sub">{{ v.channel }}</div>
+          <div class="p-sub">
+            <span v-if="v.raw?.searchMatch === 'similar'">相似片名 · </span>{{ v.channel }}
+          </div>
         </div>
       </article>
     </div>
@@ -1126,6 +1136,7 @@ onBeforeUnmount(() => {
 .search-clear {
   width: 24px;
   height: 24px;
+  min-height: 24px;
   padding: 0;
   display: grid;
   place-items: center;

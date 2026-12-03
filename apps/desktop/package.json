@@ -1,6 +1,6 @@
 {
   "name": "@polyframe/desktop",
-  "version": "0.1.7",
+  "version": "0.1.11",
   "private": true,
   "description": "PolyFrame Player 桌面端（Electron + Vue3 + Pinia）",
   "main": "./out/main/index.js",
@@ -27,6 +27,10 @@
       {
         "from": "../core/target/release/pf-core.exe",
         "to": "pf-core/pf-core.exe"
+      },
+      {
+        "from": "../core/target/release/pf-update-helper.exe",
+        "to": "pf-core/pf-update-helper.exe"
       },
       {
         "from": "../core/vendor/mpv/libmpv-2.dll",

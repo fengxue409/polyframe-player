@@ -32,6 +32,7 @@ mod parse;
 mod parse_presets;
 mod presets;
 mod srccache;
+mod title_search;
 
 /// P3：libmpv 托管句柄（全局唯一；None = 未 attach 或 DLL 不可用）
 static MPV: OnceLock<Mutex<Option<Arc<pf_mpv::MpvHost>>>> = OnceLock::new();
