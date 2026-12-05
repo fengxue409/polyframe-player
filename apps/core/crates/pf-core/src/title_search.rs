@@ -1,4 +1,5 @@
 use pinyin::ToPinyin;
+use pf_parser::cms::normalize_name;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -15,17 +16,9 @@ pub(crate) struct TitleSearch {
     chars: Vec<char>,
 }
 
-fn normalize(title: &str) -> String {
-    title
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
 impl TitleSearch {
     pub(crate) fn new(query: &str) -> Self {
-        let text = normalize(query);
+        let text = normalize_name(query);
         let chars = text.chars().collect();
         Self { text, chars }
     }
@@ -53,7 +46,7 @@ impl TitleSearch {
     }
 
     pub(crate) fn rank(&self, title: &str) -> SearchMatch {
-        let text = normalize(title);
+        let text = normalize_name(title);
         if self.text.is_empty() {
             return SearchMatch::Other;
         }

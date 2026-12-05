@@ -294,7 +294,7 @@ function onPickHistory(u: string): void {
             {{ ps.result.kind === 'direct' ? '直链' : '播放页' }}
           </span>
           <span v-if="ps.result?.via" class="badge ghost">{{ ps.result.via }}</span>
-          <span v-if="ps.result?.serviceName" class="badge ghost">{{ ps.result.serviceName }}</span>
+          <span v-if="ps.result?.serviceName" class="badge ghost service-label" :title="ps.result.serviceName">{{ ps.result.serviceName }}</span>
           <span v-if="ps.result" class="badge ghost">{{ ps.result.latencyMs }}ms</span>
         </div>
       </div>
@@ -580,7 +580,10 @@ function onPickHistory(u: string): void {
   display: flex;
   gap: 5px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
+.service-label { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .badge {
   padding: 1px 8px;
   border-radius: var(--r-pill);
@@ -630,7 +633,10 @@ function onPickHistory(u: string): void {
   background: #000;
 }
 .ph {
-  max-width: 56ch;
+  min-width: 0;
+  max-width: min(100%, 56ch);
+  max-height: 100%;
+  overflow-y: auto;
   padding: var(--sp-5);
   text-align: center;
 }
@@ -655,6 +661,7 @@ function onPickHistory(u: string): void {
   font-size: var(--fs-xs);
   line-height: 1.75;
   color: var(--text-faint);
+  overflow-wrap: anywhere;
 }
 .ph.err .ph-title {
   color: var(--danger);

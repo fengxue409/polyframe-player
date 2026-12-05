@@ -256,18 +256,82 @@ fn is_non_media_page(url: &str) -> bool {
         || path.ends_with(".shtml")
 }
 
-/// 片名规范化（聚合去重用）：去首尾 + 去全部空白 + 小写（中文不受影响）。
-/// 「复仇者 联盟」「复仇者联盟」「复仇者联盟 4K」→ 同键前缀（4K 无年份兜底）
-pub fn normalize_name(name: &str) -> String {
-    name.chars()
-        .filter(|c| !c.is_whitespace() && *c != '\u{3000}')
-        .flat_map(|c| c.to_lowercase())
-        .collect()
+fn fold_width(value: &str) -> String {
+    value.chars().map(|ch| match ch {
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
+        '\u{3000}' => ' ',
+        _ => ch,
+    }).collect()
 }
 
-/// 聚合键：`normalize(name)|year`（year 空则仅名称）
+fn variant_tag(value: &str) -> bool {
+    matches!(value.trim(),
+        "hd" | "fhd" | "uhd" | "4k" | "8k" | "2160p" | "1080p" | "720p" | "480p" |
+        "hdr" | "bluray" | "web-dl" | "hdtv" | "国语" | "国语版" | "粤语" | "粤语版" |
+        "普通话" | "普通话版" | "国粤双语" | "中字" | "高清" | "繁中" | "简中")
+}
+
+fn season_number(value: &str) -> Option<u32> {
+    fn digit(value: &str) -> Option<u32> {
+        let value = if value == "两" { "二" } else { value };
+        let mut chars = value.chars();
+        let ch = chars.next()?;
+        if chars.next().is_some() { return None; }
+        "零一二三四五六七八九".chars().position(|digit| digit == ch).map(|n| n as u32)
+    }
+    value.parse::<u32>().ok().or_else(|| {
+        if let Some((tens, ones)) = value.split_once('十') {
+            Some((if tens.is_empty() { 1 } else { digit(tens)? }) * 10
+                + if ones.is_empty() { 0 } else { digit(ones)? })
+        } else {
+            digit(value)
+        }
+    }).filter(|n| (1..=99).contains(n))
+}
+
+/// 保留季数、续作数字及副标题，统一全半角、标点和同一季的常见写法。
+pub fn normalize_name(name: &str) -> String {
+    let folded = fold_width(name).to_lowercase();
+    let mut title = folded.trim();
+    loop {
+        let bracket = [('(', ')'), ('[', ']'), ('【', '】')].into_iter()
+            .find_map(|(open, close)| title.strip_suffix(close).and_then(|prefix| prefix.rsplit_once(open)));
+        let split = bracket.or_else(|| title.rsplit_once(|ch: char| ch.is_whitespace() || "·:—_-".contains(ch)));
+        match split {
+            Some((base, tag)) if variant_tag(tag) => title = base.trim_end(),
+            _ => break,
+        }
+    }
+    let compact: String = title.chars().filter(|ch| ch.is_alphanumeric()).collect();
+    if let Some((base, number)) = compact.strip_suffix('季').and_then(|body| body.rsplit_once('第')) {
+        if let Some(number) = season_number(number) {
+            return format!("{base}第{number}季");
+        }
+    }
+    if let Some((base, number)) = title.rsplit_once("season").or_else(|| title.rsplit_once('s')) {
+        if base.chars().last().is_some_and(|ch| !ch.is_ascii_alphanumeric()) {
+            if let Some(number) = season_number(number.trim()) {
+                let base: String = base.chars().filter(|ch| ch.is_alphanumeric()).collect();
+                return format!("{base}第{number}季");
+            }
+        }
+    }
+    compact
+}
+
+pub fn normalize_year(year: &str) -> String {
+    let year = fold_width(year);
+    let year = year.trim().trim_end_matches('年').trim_end();
+    if year.len() == 4 && year.parse::<u32>().is_ok_and(|n| (1800..=2199).contains(&n)) {
+        year.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// 聚合键：规范片名与发行年份。
 pub fn aggregate_key(name: &str, year: &str) -> String {
-    format!("{}|{}", normalize_name(name), year.trim())
+    format!("{}|{}", normalize_name(name), normalize_year(year))
 }
 
 /// 在 api base 上追加查询参数（容忍 base 已带 ?）
@@ -512,6 +576,10 @@ mod tests {
             format!("{}|2023", normalize_name("流浪地球"))
         );
         assert_ne!(aggregate_key("流浪地球", "2023"), aggregate_key("流浪地球", "2019"));
+        assert_eq!(aggregate_key("动画：篇章 第二季（国语版）", "２０２６年"),
+            aggregate_key("动画·篇章 S02", "2026"));
+        assert_ne!(normalize_name("作品 第二季"), normalize_name("作品 第三季"));
+        assert_ne!(normalize_name("作品（剧场版）"), normalize_name("作品"));
     }
 
     #[test]

@@ -188,7 +188,7 @@ function providerHint(kind: string): string {
           <template v-if="nd.target">
             <template v-for="(c, i) in nd.pathList" :key="`${c.id}-${i}`">
               <span v-if="i > 0" class="crumb-sep">/</span>
-              <button class="crumb" :class="{ cur: i === nd.pathList.length - 1 }" @click="nd.goPath(i)">
+              <button class="crumb" :class="{ cur: i === nd.pathList.length - 1 }" :title="c.name" @click="nd.goPath(i)">
                 {{ c.name }}
               </button>
             </template>
@@ -228,7 +228,7 @@ function providerHint(kind: string): string {
                   <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
                     <path :d="itemIcon(it)" />
                   </svg>
-                  <button v-if="it.isDir" class="link-name" @click="nd.enterDir(it)">{{ it.name }}</button>
+                  <button v-if="it.isDir" class="link-name" :title="it.name" @click="nd.enterDir(it)">{{ it.name }}</button>
                   <span v-else class="file-name" :title="it.name">{{ it.name }}</span>
                   <span v-if="!it.isDir && it.kind === 'video'" class="badge ok">视频</span>
                 </span>
@@ -427,9 +427,16 @@ function providerHint(kind: string): string {
   flex-wrap: wrap;
   gap: 3px;
   min-width: 0;
+  max-width: 100%;
   font-size: var(--fs-sm);
 }
 .crumb {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   min-height: 24px;
   padding: 0 6px;
   border: none;
@@ -461,6 +468,7 @@ function providerHint(kind: string): string {
   color: var(--ok);
   font-size: var(--fs-2xs);
   line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 /* ---- 文件表 ---- */
@@ -503,11 +511,14 @@ tr.dir .name-cell > svg {
 }
 .file-name,
 .link-name {
+  min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .link-name {
+  display: block;
   min-height: 0;
   padding: 0;
   border: none;

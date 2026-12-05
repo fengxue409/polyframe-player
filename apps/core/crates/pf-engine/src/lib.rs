@@ -22,6 +22,7 @@ mod netdisk_store;
 mod parse_store;
 pub mod series;
 mod srccache;
+mod watch_progress;
 
 pub use catalog_store::{
     CatalogSourceRow, FavoriteRow, FavoriteSourceRow, PlayHistoryRecord, PlayHistoryRow,
@@ -40,14 +41,14 @@ pub use srccache::{
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pf_parser::{KeyInfo, MediaIR, Protocol, Segment};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, Mutex as TokioMutex};
+use tokio::sync::{broadcast, watch, Mutex as TokioMutex};
 
 pub use health::SourceStat;
 
@@ -137,6 +138,8 @@ pub struct Task {
     pub protocol: Protocol,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series: Option<TaskSeries>,
     pub status: TaskStatus,
     /// ISO8601 时间戳
     pub created_at: String,
@@ -148,7 +151,7 @@ pub struct Task {
     pub master_url: Option<String>,
     /// 缓存三档模式（P2.5）
     pub cache_mode: CacheMode,
-    /// 缓存保留截止（播完 TTL，ISO8601；None = 未完结或永久保留）
+    /// 按当前任务清理策略计算的保留截止时间（ISO8601）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retain_until: Option<String>,
     // ---- 进度（由 segments 表实时聚合，不在库中存列） ----
@@ -163,6 +166,18 @@ pub struct Task {
     /// 播放头所在分片（proxy /seg 请求驱动，水位调度锚点）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playhead_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskSeries {
+    pub id: String,
+    pub title: Option<String>,
+    pub year: Option<String>,
+    pub type_name: Option<String>,
+    pub poster: Option<String>,
+    pub episode_name: Option<String>,
+    pub episode_index: i64,
 }
 
 /// 任务状态（与 packages/shared 的 TaskStatus 同构）
@@ -248,6 +263,7 @@ pub struct CachePolicy {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineEvent {
     TaskUpdated { task: Task },
+    TasksRemoved { task_ids: Vec<String> },
     Log { level: String, message: String },
     /// 源健康度快照（调试面板，下载/播放过程周期推送）
     SourcesUpdated { task_id: String, sources: Vec<SourceStat> },
@@ -263,6 +279,7 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS series(
   id TEXT PRIMARY KEY,
   title TEXT,
+  playback_origin TEXT,
   created_at INTEGER NOT NULL
 );
 -- P46 剧集集序表：前端起播时把整组剧集的 url/集名同步进来，
@@ -296,7 +313,11 @@ CREATE TABLE IF NOT EXISTS tasks(
   created_at TEXT NOT NULL,
   retain_until INTEGER,
   finished_at INTEGER,
+  watched_at INTEGER,
+  watch_coverage TEXT,
   last_played_at INTEGER,
+  prefetch_managed INTEGER NOT NULL DEFAULT 0,
+  cached_media TEXT,
   series_id TEXT,
   episode_index INTEGER
 );
@@ -323,9 +344,14 @@ CREATE INDEX IF NOT EXISTS idx_segments_task ON segments(task_id, state);
 
 /// 旧库兼容迁移：缺列补列（重复执行报 duplicate column，忽略）
 const MIGRATIONS: &[&str] = &[
+    "ALTER TABLE series ADD COLUMN playback_origin TEXT",
     "ALTER TABLE tasks ADD COLUMN retain_until INTEGER",
     "ALTER TABLE tasks ADD COLUMN finished_at INTEGER",
+    "ALTER TABLE tasks ADD COLUMN watched_at INTEGER",
+    "ALTER TABLE tasks ADD COLUMN watch_coverage TEXT",
     "ALTER TABLE tasks ADD COLUMN last_played_at INTEGER",
+    "ALTER TABLE tasks ADD COLUMN prefetch_managed INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE tasks ADD COLUMN cached_media TEXT",
     "ALTER TABLE tasks ADD COLUMN series_id TEXT",
     "ALTER TABLE tasks ADD COLUMN episode_index INTEGER",
     // P17 弹幕特效：'glow' | 'gradient' | NULL（NULL = 普通样式）
@@ -453,9 +479,9 @@ impl CacheStore {
 
     /// 全量任务行（P5 启动恢复/媒体库用）：(id, url, cache_mode, status, title)
     /// 已完结（ready）与已暂停（paused）任务也恢复到内存任务表，媒体库跨重启保留
-    pub fn all_tasks(&self) -> Vec<(String, String, String, String, Option<String>)> {
+    pub fn all_tasks(&self) -> Vec<(String, String, String, String, Option<String>, String)> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let mut stmt = match conn.prepare("SELECT id,url,cache_mode,status,title FROM tasks") {
+        let mut stmt = match conn.prepare("SELECT id,url,cache_mode,status,title,created_at FROM tasks") {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
@@ -466,6 +492,7 @@ impl CacheStore {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })
         .map(|rows| rows.filter_map(|r| r.ok()).collect())
@@ -477,6 +504,25 @@ impl CacheStore {
         let _ = conn.execute(
             "UPDATE tasks SET status=?2 WHERE id=?1",
             rusqlite::params![id, status],
+        );
+    }
+
+    fn set_prefetch_managed(&self, id: &str, managed: bool) {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = conn.execute("UPDATE tasks SET prefetch_managed=?2 WHERE id=?1", rusqlite::params![id, managed]);
+    }
+
+    fn is_prefetch_managed(&self, id: &str) -> bool {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.query_row("SELECT prefetch_managed FROM tasks WHERE id=?1", [id], |row| row.get(0))
+            .unwrap_or(false)
+    }
+
+    fn allow_paused_prefetch(&self, id: &str) {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = conn.execute(
+            "UPDATE tasks SET prefetch_managed=1 WHERE id=?1 AND status='paused' AND cache_mode!='online'",
+            [id],
         );
     }
 
@@ -510,14 +556,24 @@ impl CacheStore {
         }
     }
 
-    /// 播完 TTL 起点与保留截止（finished_at = now；retain_until = now + N 天；
-    /// N < 0 或 INFINITY 视为永久 → retain_until 置 NULL）
-    pub fn mark_finished(&self, id: &str, now_ms: i64, retain_ms: Option<i64>) {
-        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+    /// 记录缓存完成时间，供容量清理的活动排序使用。
+    fn mark_cache_finished(&self, id: &str, now_ms: i64) {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let _ = conn.execute(
-            "UPDATE tasks SET finished_at=?2, retain_until=?3 WHERE id=?1",
-            rusqlite::params![id, now_ms, retain_ms],
+            "UPDATE tasks SET finished_at=?2 WHERE id=?1",
+            rusqlite::params![id, now_ms],
         );
+    }
+
+    #[cfg(test)]
+    fn mark_watched(&self, id: &str, now_ms: i64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.execute(
+            "UPDATE tasks SET watched_at=?2, last_played_at=?2 WHERE id=?1",
+            rusqlite::params![id, now_ms],
+        )
+        .map(|_| ())
+        .map_err(|err| err.to_string())
     }
 
     /// 播放活跃记账（容量 LRU 的「最久未播放」依据；note_playhead 节流调用）
@@ -545,37 +601,25 @@ impl CacheStore {
             .is_ok()
     }
 
-    /// 保留截止（epoch ms）；None = 未完结或永久
-    pub fn retain_until_of(&self, id: &str) -> Option<i64> {
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        conn.query_row(
-            "SELECT retain_until FROM tasks WHERE id=?1",
-            rusqlite::params![id],
-            |r| r.get::<_, Option<i64>>(0),
-        )
-        .ok()
-        .flatten()
-    }
-
-    /// 播完 TTL 过期任务：retain_until 非空且已到期，且不在播放保护窗口内
-    pub fn expired_finished_tasks(
-        &self,
-        now_ms: i64,
-        playing_window_ms: i64,
-    ) -> Vec<String> {
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let mut stmt = match conn.prepare(
-            "SELECT id FROM tasks
-             WHERE retain_until IS NOT NULL AND retain_until <= ?1
-               AND (last_played_at IS NULL OR last_played_at < ?2)",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let cutoff_played = now_ms - playing_window_ms;
-        stmt.query_map(rusqlite::params![now_ms, cutoff_played], |r| r.get::<_, String>(0))
-            .map(|rows| rows.filter_map(|r| r.ok()).collect())
-            .unwrap_or_default()
+    fn cached_playback_media(&self, id: &str) -> Option<MediaIR> {
+        let (done, total, _) = self.progress(id);
+        if total == 0 || done != total {
+            return None;
+        }
+        let raw: String = self.conn.lock().unwrap_or_else(|p| p.into_inner())
+            .query_row("SELECT cached_media FROM tasks WHERE id=?1", [id], |row| row.get(0))
+            .ok()?;
+        let media: MediaIR = serde_json::from_str(&raw).ok()?;
+        let segments = &media.tracks.first()?.segments;
+        if segments.len() as u64 != total || !segments.iter().all(|seg| {
+            self.segment_path(id, seg.seq).metadata().is_ok_and(|file| {
+                file.is_file() && file.len() > 0
+                    && seg.byterange.is_none_or(|(_, len)| file.len() == len)
+            })
+        }) {
+            return None;
+        }
+        Some(media)
     }
 
     /// 未播完 LRU：长期未动的半截任务（DESIGN §4.6：14 天）
@@ -650,11 +694,21 @@ impl CacheStore {
     // ---------- series 剧集（P2.5 落库骨架；队列调度 P3） ----------
 
     pub fn upsert_series(&self, id: &str, title: Option<&str>) -> Result<(), String> {
-        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        self.upsert_series_origin(id, title, None)
+    }
+
+    fn upsert_series_origin(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        origin: Option<&serde_json::Value>,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         conn.execute(
-            "INSERT INTO series(id,title,created_at) VALUES(?1,?2,?3)
-             ON CONFLICT(id) DO UPDATE SET title=COALESCE(excluded.title, title)",
-            rusqlite::params![id, title, now_ms() as i64],
+            "INSERT INTO series(id,title,created_at,playback_origin) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(id) DO UPDATE SET title=COALESCE(excluded.title, title),
+                 playback_origin=COALESCE(excluded.playback_origin, playback_origin)",
+            rusqlite::params![id, title, now_ms() as i64, origin.map(ToString::to_string)],
         )
         .map_err(|e| format!("upsert series 失败: {e}"))?;
         Ok(())
@@ -685,6 +739,65 @@ impl CacheStore {
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
         )
         .ok()
+    }
+
+    pub fn series_title(&self, series_id: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.query_row("SELECT title FROM series WHERE id=?1", [series_id], |row| row.get(0))
+            .ok()
+            .flatten()
+    }
+
+    fn task_series(&self, task_id: Option<&str>) -> HashMap<String, TaskSeries> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut statement) = conn.prepare_cached(
+            "SELECT t.id, s.id, s.title, t.episode_index, e.name,
+                    CASE WHEN json_valid(s.playback_origin) THEN CAST(json_extract(s.playback_origin, '$.metadata.year') AS TEXT) END,
+                    CASE WHEN json_valid(s.playback_origin) THEN json_extract(s.playback_origin, '$.metadata.typeName') END,
+                    CASE WHEN json_valid(s.playback_origin) THEN json_extract(s.playback_origin, '$.metadata.poster') END
+             FROM tasks t JOIN series s ON s.id=t.series_id
+             LEFT JOIN series_episodes e ON e.series_id=t.series_id AND e.idx=t.episode_index
+             WHERE t.episode_index IS NOT NULL AND (?1 IS NULL OR t.id=?1)",
+        ) else { return HashMap::new() };
+        statement.query_map([task_id], |row| Ok((row.get(0)?, TaskSeries {
+            id: row.get(1)?,
+            title: row.get(2)?,
+            episode_index: row.get(3)?,
+            episode_name: row.get(4)?,
+            year: row.get(5)?,
+            type_name: row.get(6)?,
+            poster: row.get(7)?,
+        }))).map(|rows| rows.filter_map(Result::ok).collect()).unwrap_or_default()
+    }
+
+    pub fn series_playback_origin(&self, series_id: &str) -> Option<serde_json::Value> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let raw: Option<String> = conn
+            .query_row("SELECT playback_origin FROM series WHERE id=?1", [series_id], |row| row.get(0))
+            .ok()
+            .flatten();
+        serde_json::from_str(raw.as_deref()?).ok()
+    }
+
+    fn restore_task_title(&self, task_id: &str, title: Option<String>) -> Option<String> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok((series, episode, index)) = conn.query_row(
+            "SELECT s.title, e.name, t.episode_index FROM tasks t
+             JOIN series s ON s.id=t.series_id
+             LEFT JOIN series_episodes e ON e.series_id=t.series_id AND e.idx=t.episode_index
+             WHERE t.id=?1",
+            [task_id],
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, i64>(2)?)),
+        ) else { return title };
+        let fallback = format!("第{}集", index + 1);
+        let episode = episode.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&fallback);
+        match title.as_deref().map(str::trim) {
+            None | Some("") => Some(series::episode_task_title(series.as_deref(), episode)),
+            Some(name) if name == episode.trim() || name == fallback => {
+                Some(series::episode_task_title(series.as_deref(), name))
+            }
+            _ => title,
+        }
     }
 
     // ---------- series 队列 RPC 入口（TaskManager 透传） ----------
@@ -977,6 +1090,50 @@ pub struct PrefetchStatus {
     pub items: Vec<PrefetchItem>,
 }
 
+#[derive(Default)]
+struct PlaybackSelection {
+    /// None leaves series scheduling driven by proxy traffic for standalone clients.
+    /// An empty selection means the desktop player has stopped.
+    task_id: Option<String>,
+    started: bool,
+    resume_prefetch: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DownloadState {
+    Running,
+    Stopping,
+    Finished,
+}
+
+struct DownloadJob(watch::Sender<DownloadState>);
+
+impl DownloadJob {
+    fn new() -> Self {
+        Self(watch::channel(DownloadState::Running).0)
+    }
+
+    fn running(&self) -> bool {
+        *self.0.borrow() == DownloadState::Running
+    }
+
+    fn stop(&self) {
+        self.0.send_if_modified(|state| {
+            if *state != DownloadState::Running { return false; }
+            *state = DownloadState::Stopping;
+            true
+        });
+    }
+
+    async fn cancelled(&self) {
+        let _ = self.0.subscribe().wait_for(|state| *state != DownloadState::Running).await;
+    }
+
+    async fn finished(&self) {
+        let _ = self.0.subscribe().wait_for(|state| *state == DownloadState::Finished).await;
+    }
+}
+
 pub struct TaskManager {
     store: CacheStore,
     tasks: TokioMutex<BTreeMap<String, Task>>,
@@ -990,12 +1147,13 @@ pub struct TaskManager {
     /// proxy 实时统计
     pstats: Mutex<HashMap<String, ProxyStat>>,
     /// 探测/解析中的任务 id（并发去重）
-    probing: TokioMutex<HashSet<String>>,
+    probing: Mutex<HashSet<String>>,
     /// 探测/解析最终失败的错误（id → 错误消息）。探测被去重时，
     /// create_task 的等待循环凭此立即拿到真实失败原因，而非空转至超时
     probe_errors: TokioMutex<HashMap<String, String>>,
+    playback: TokioMutex<PlaybackSelection>,
     /// 在途下载任务停止标志（P2.5：转 online 时协同停止预取）
-    job_stops: TokioMutex<HashMap<String, Arc<AtomicBool>>>,
+    job_stops: TokioMutex<HashMap<String, Arc<DownloadJob>>>,
     /// 播放活跃节流（last_played_at 落库限频）
     last_touch: Mutex<HashMap<String, Instant>>,
     events: broadcast::Sender<EngineEvent>,
@@ -1006,6 +1164,7 @@ pub struct TaskManager {
     links: pf_netdisk::LinkCache,
     /// P46 预缓存窗口的在途集（同一时刻只推进一集：抢播放带宽比「多存几集」代价高）
     prefetch_inflight: TokioMutex<HashSet<String>>,
+    prefetch_schedule: TokioMutex<()>,
     /// P46 预缓存是定时循环驱动的，没有 RPC 的 proxy 入参 —— 启动时注入一份
     proxy_slot: Mutex<Option<ProxyInfo>>,
 }
@@ -1187,8 +1346,17 @@ impl TaskManager {
         self.store.upsert_series(id, None)
     }
 
-    pub fn attach_series(&self, task_id: &str, series_id: &str, episode_index: i64) -> Result<(), String> {
-        self.store.attach_task_series(task_id, series_id, episode_index)
+    pub async fn attach_series(&self, task_id: &str, series_id: &str, episode_index: i64) -> Result<(), String> {
+        let mut tasks = self.tasks.lock().await;
+        self.store.attach_task_series(task_id, series_id, episode_index)?;
+        if let Some(task) = tasks.get_mut(task_id) {
+            let series = self.store.task_series(Some(task_id)).remove(task_id);
+            if task.series != series {
+                task.series = series;
+                let _ = self.events.send(EngineEvent::TaskUpdated { task: task.clone() });
+            }
+        }
+        Ok(())
     }
 
     // ---------- P46 剧集预缓存（窗口化） ----------
@@ -1240,16 +1408,17 @@ impl TaskManager {
         task_id: Option<&str>,
         current: i64,
         episodes: &[(i64, Option<String>, String)],
+        origin: Option<&serde_json::Value>,
     ) -> Result<PrefetchStatus, String> {
         if series_id.trim().is_empty() {
             return Err("seriesId 不能为空".into());
         }
-        self.store.upsert_series(series_id, title)?;
+        self.store.upsert_series_origin(series_id, title, origin)?;
         if !episodes.is_empty() {
             self.store.series_upsert_episodes(series_id, episodes)?;
         }
         if let Some(tid) = task_id {
-            self.store.attach_task_series(tid, series_id, current)?;
+            self.attach_series(tid, series_id, current).await?;
         }
         // 立即调度一次（不等 5s 轮询）；探测/下载在后台跑，不阻塞 RPC
         let this = self.clone();
@@ -1317,17 +1486,19 @@ impl TaskManager {
         if self.job_running(task_id).await {
             return "caching";
         }
+        let (done, total, _) = self.store.progress(task_id);
+        if total > 0 && done == total {
+            return "ready";
+        }
         let status = self.tasks.lock().await.get(task_id).map(|t| t.status);
         match status {
-            Some(TaskStatus::Ready) => "ready",
             Some(TaskStatus::Paused) => "paused",
             Some(TaskStatus::Failed) => "failed",
             Some(TaskStatus::Downloading) | Some(TaskStatus::Probing) => "caching",
-            Some(TaskStatus::Pending) => "queued",
+            Some(TaskStatus::Pending | TaskStatus::Ready) => "queued",
             None => match self.store.task_brief(task_id).map(|b| b.status) {
                 Some(s) if s == "paused" => "paused",
                 Some(s) if s == "failed" => "failed",
-                Some(s) if s == "ready" => "ready",
                 Some(s) if s == "downloading" || s == "probing" => "caching",
                 _ => "queued",
             },
@@ -1339,6 +1510,8 @@ impl TaskManager {
     /// 串行而不是一次拉起 N 集，是因为下载 job 与播放共用同一条出网带宽：
     /// 并发预取会把正在播的那一集拖成卡顿，而这恰恰是本功能最该避免的事。
     async fn dispatch_window(self: &Arc<Self>, series_id: &str, current: i64) {
+        let _schedule = self.prefetch_schedule.lock().await;
+        if !self.prefetch_matches_playback(series_id, current).await { return; }
         let cfg = self.prefetch_config();
         if cfg.mode == series::PrefetchMode::Off {
             return;
@@ -1354,6 +1527,14 @@ impl TaskManager {
             return;
         }
 
+        if std::mem::take(&mut self.playback.lock().await.resume_prefetch) {
+            for ep in eps.iter().filter(|ep| window.contains(&ep.idx)) {
+                if let Ok(Some(id)) = self.store.find_task_id_by_url(&ep.url) {
+                    self.store.allow_paused_prefetch(&id);
+                }
+            }
+        }
+
         let now = now_ms() as i64;
         for idx in &window {
             let Some(ep) = eps.iter().find(|e| e.idx == *idx) else { continue };
@@ -1366,31 +1547,35 @@ impl TaskManager {
                     }
                     // 串行：这一集还在解析/下载，后面的排队等着
                     "caching" => return,
-                    // 用户手动暂停的集不自动拉起（尊重明确意图）
-                    "paused" => continue,
+                    // 本轮起播后手动暂停的任务等下一次起播，期间后续剧集保持排队。
+                    "paused" if !self.store.is_prefetch_managed(&tid) => return,
                     _ => {}
                 }
-                if self.prefetch_inflight.lock().await.contains(&tid) {
+                if self.prefetch_inflight.lock().await.contains(&tid)
+                    || self.job_stops.lock().await.contains_key(&tid)
+                    || self.cache_mode_of(&tid).await == CacheMode::Online {
                     return;
                 }
             }
-            // 失败封顶/退避未到：跳过这一集，但允许后面的集继续推进，
-            // 否则一部剧里有一集死链会堵死整个窗口
+            // 当前集在等待重试或需要手动处理时，后续剧集继续排队。
             if ep.attempts >= PREFETCH_MAX_ATTEMPTS || ep.next_try_at > now {
-                continue;
+                return;
             }
-            self.start_prefetch(series_id.to_string(), ep.clone()).await;
+            self.start_prefetch(series_id.to_string(), current, ep.clone()).await;
             return;
         }
     }
 
     /// 窗口滑动后，已滑出窗口的在途预取一律停掉（别继续抢带宽）
-    async fn drop_out_of_window(&self, window: &[i64], eps: &[SeriesEpisode]) {
-        let keep: HashSet<String> = eps
+    async fn drop_out_of_window(self: &Arc<Self>, window: &[i64], eps: &[SeriesEpisode]) {
+        let mut keep: HashSet<String> = eps
             .iter()
             .filter(|e| window.contains(&e.idx))
             .filter_map(|e| self.store.find_task_id_by_url(&e.url).ok().flatten())
             .collect();
+        if let Some(active) = self.playback.lock().await.task_id.as_ref() {
+            keep.insert(active.clone());
+        }
         let stale: Vec<String> = self
             .prefetch_inflight
             .lock()
@@ -1400,15 +1585,13 @@ impl TaskManager {
             .cloned()
             .collect();
         for tid in stale {
-            self.stop_download_job(&tid).await;
             self.prefetch_inflight.lock().await.remove(&tid);
-            self.log("info", format!("剧集预缓存：{tid} 已滑出窗口，停止预取"))
-                .await;
+            let _ = self.pause_task(&tid, true).await;
         }
     }
 
     /// 起一集预缓存：建任务（不探测）→ 后台探测+下载 → 失败记退避
-    async fn start_prefetch(self: &Arc<Self>, series_id: String, ep: SeriesEpisode) {
+    async fn start_prefetch(self: &Arc<Self>, series_id: String, current: i64, ep: SeriesEpisode) {
         let tid = match self.ensure_episode_task(&series_id, &ep).await {
             Ok(t) => t,
             Err(e) => {
@@ -1416,6 +1599,17 @@ impl TaskManager {
                 return;
             }
         };
+        {
+            let mut tasks = self.tasks.lock().await;
+            let Some(task) = tasks.get_mut(&tid) else { return };
+            if task.cache_mode == CacheMode::Online { return; }
+            if task.status == TaskStatus::Paused {
+                if !self.store.is_prefetch_managed(&tid) { return; }
+                task.status = TaskStatus::Pending;
+                self.store.set_task_status(&tid, TaskStatus::Pending.as_str());
+            }
+            self.store.set_prefetch_managed(&tid, true);
+        }
         self.prefetch_inflight.lock().await.insert(tid.clone());
         let this = self.clone();
         let sid = series_id.clone();
@@ -1427,14 +1621,18 @@ impl TaskManager {
             .map(|n| format!(" · {n}"))
             .unwrap_or_default();
         tokio::spawn(async move {
+            if !this.prefetch_matches_playback(&sid, current).await {
+                this.prefetch_inflight.lock().await.remove(&tid);
+                return;
+            }
             match this.activate_task(&tid).await {
                 Ok(true) => {
-                    this.store.series_episode_clear_error(&sid, idx);
                     this.log(
                         "info",
                         format!("剧集预缓存：开始缓存第 {} 集{label}（{tid}）", idx + 1),
                     )
                     .await;
+                    if this.job_running(&tid).await { return; }
                 }
                 Ok(false) => {}
                 Err(e) => this.note_prefetch_error(&sid, idx, &url, &e).await,
@@ -1451,7 +1649,7 @@ impl TaskManager {
         ep: &SeriesEpisode,
     ) -> Result<String, String> {
         if let Ok(Some(tid)) = self.store.find_task_id_by_url(&ep.url) {
-            self.store.attach_task_series(&tid, series_id, ep.idx)?;
+            self.attach_series(&tid, series_id, ep.idx).await?;
             // 库里有、内存没有（重启后未恢复 / 被清理过）：补建内存 Task，否则 activate_task 报不存在
             let known = self.tasks.lock().await.contains_key(&tid);
             if !known {
@@ -1466,7 +1664,8 @@ impl TaskManager {
                     };
                     let mode = CacheMode::from_str(&b.cache_mode).unwrap_or_default();
                     let proto = pf_parser::detect(&ep.url);
-                    self.upsert_task_row(&tid, &ep.url, b.title, mode, &iso_now(), proto, status, &proxy)
+                    let title = self.store.restore_task_title(&tid, b.title);
+                    self.upsert_task_row(&tid, &ep.url, title, mode, &iso_now(), proto, status, &proxy)
                         .await?;
                 }
             }
@@ -1481,10 +1680,14 @@ impl TaskManager {
         let proto = pf_parser::detect(&ep.url);
         // 预缓存任务固定按 precache 建（否则「预缓存」与 online/stream 语义冲突）；
         // 用户之后亲自播放这一集时，仍按他自己的默认档覆盖（P29 规则不变）
+        let series_title = self.store.series_title(series_id);
+        let fallback = format!("第{}集", ep.idx + 1);
+        let name = ep.name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&fallback);
+        let title = series::episode_task_title(series_title.as_deref(), name);
         self.upsert_task_row(
             &id,
             &ep.url,
-            ep.name.clone(),
+            Some(title),
             CacheMode::Precache,
             &iso_now(),
             proto,
@@ -1492,7 +1695,7 @@ impl TaskManager {
             &proxy,
         )
         .await?;
-        self.store.attach_task_series(&id, series_id, ep.idx)?;
+        self.attach_series(&id, series_id, ep.idx).await?;
         Ok(id)
     }
 
@@ -1503,6 +1706,10 @@ impl TaskManager {
     /// 不这么做的话，探测失败只留在 `probe_errors` 里，任务行永远停在 pending，
     /// 侧栏会一直显示「排队中」而窗口其实已经放弃。
     async fn note_prefetch_error(&self, series_id: &str, idx: i64, url: &str, err: &str) {
+        let tid = self.store.find_task_id_by_url(url).ok().flatten();
+        let mut tasks = self.tasks.lock().await;
+        let task = tid.as_ref().and_then(|id| tasks.get_mut(id));
+        if task.as_ref().is_some_and(|task| task.status == TaskStatus::Paused) { return; }
         let attempts = self
             .store
             .series_episode_list(series_id)
@@ -1516,16 +1723,15 @@ impl TaskManager {
             .store
             .series_episode_error(series_id, idx, err, now_ms() as i64 + secs * 1000);
         let exhausted = attempts >= PREFETCH_MAX_ATTEMPTS;
-        if let Ok(Some(tid)) = self.store.find_task_id_by_url(url) {
-            let next = if exhausted {
-                TaskStatus::Failed
-            } else {
-                TaskStatus::Pending
-            };
+        let next = if exhausted { TaskStatus::Failed } else { TaskStatus::Pending };
+        if let Some(task) = task {
+            task.status = next;
+        }
+        if let Some(tid) = &tid {
             let _ = self.store.set_task_status(&tid, next.as_str());
-            if let Some(t) = self.tasks.lock().await.get_mut(&tid) {
-                t.status = next;
-            }
+        }
+        drop(tasks);
+        if let Some(tid) = tid {
             self.emit(&tid, next, None).await;
         }
         let tail = if exhausted {
@@ -1615,8 +1821,9 @@ impl TaskManager {
             playheads: TokioMutex::new(BTreeMap::new()),
             keys_cache: TokioMutex::new(HashMap::new()),
             pstats: Mutex::new(HashMap::new()),
-            probing: TokioMutex::new(HashSet::new()),
+            probing: Mutex::new(HashSet::new()),
             probe_errors: TokioMutex::new(HashMap::new()),
+            playback: TokioMutex::new(PlaybackSelection::default()),
             job_stops: TokioMutex::new(HashMap::new()),
             last_touch: Mutex::new(HashMap::new()),
             events,
@@ -1625,6 +1832,7 @@ impl TaskManager {
             max_concurrency: 4,
             links: pf_netdisk::LinkCache::new(),
             prefetch_inflight: TokioMutex::new(HashSet::new()),
+            prefetch_schedule: TokioMutex::new(()),
             proxy_slot: Mutex::new(None),
         }
     }
@@ -1657,22 +1865,59 @@ impl TaskManager {
     }
 
     async fn emit(&self, task_id: &str, status: TaskStatus, speed_bps: Option<u64>) {
+        self.emit_task(task_id, Some(status), speed_bps, None).await;
+    }
+
+    async fn emit_task(
+        &self,
+        task_id: &str,
+        status: Option<TaskStatus>,
+        speed_bps: Option<u64>,
+        job: Option<&DownloadJob>,
+    ) {
         let mut tasks = self.tasks.lock().await;
+        if job.is_some_and(|job| !job.running()) { return; }
         let Some(t) = tasks.get_mut(task_id) else { return };
-        t.status = status;
+        if let Some(status) = status {
+            if matches!(status, TaskStatus::Downloading | TaskStatus::Probing | TaskStatus::Failed)
+                && t.status == TaskStatus::Paused {
+                return;
+            }
+            if status == TaskStatus::Downloading && t.cache_mode == CacheMode::Online { return; }
+            if t.status != status { self.store.set_task_status(task_id, status.as_str()); }
+            t.status = status;
+        }
         let (d, tot, b) = self.store.progress(task_id);
         t.seg_done = Some(d);
         t.seg_total = Some(tot);
         t.bytes_done = Some(b);
         t.speed_bps = speed_bps;
         t.playhead_seq = self.playheads.lock().await.get(task_id).copied();
-        t.retain_until = self
-            .store
-            .retain_until_of(task_id)
-            .map(iso_from_ms);
+        t.retain_until = self.task_deadline(task_id);
         let snap = t.clone();
         drop(tasks);
         let _ = self.events.send(EngineEvent::TaskUpdated { task: snap });
+    }
+
+    fn task_deadline(&self, task_id: &str) -> Option<String> {
+        let policy = self.cache_policy();
+        self.store
+            .cleanup_deadlines(Some(task_id), policy.retain_days, policy.unfinished_days)
+            .first()
+            .map(|(_, deadline, _)| iso_from_ms(*deadline))
+    }
+
+    pub async fn record_playback_progress(&self, task_id: &str, duration: f64, ranges: &[[f64; 2]]) -> Result<bool, String> {
+        let mut tasks = self.tasks.lock().await;
+        let task = tasks.get_mut(task_id).ok_or("任务不存在")?;
+        if !self.store.record_watch_progress(task_id, duration, ranges, now_ms() as i64)? {
+            return Ok(false);
+        }
+        task.retain_until = self.task_deadline(task_id);
+        let snapshot = task.clone();
+        drop(tasks);
+        let _ = self.events.send(EngineEvent::TaskUpdated { task: snapshot });
+        Ok(true)
     }
 
     async fn log(&self, level: &str, message: impl Into<String>) {
@@ -1713,11 +1958,12 @@ impl TaskManager {
             build_play_url(proxy, id)
         };
         let master_url = (proto == pf_parser::Protocol::Hls).then(|| build_master_url(proxy, id));
-        let task = Task {
+        let mut task = Task {
             id: id.to_string(),
             url: url.to_string(),
             protocol: proto,
             title,
+            series: None,
             status,
             created_at: created_at.to_string(),
             play_url: Some(play_url),
@@ -1741,7 +1987,10 @@ impl TaskManager {
             task.cache_mode.as_str(),
             &task.created_at,
         )?;
-        self.tasks.lock().await.insert(id.to_string(), task.clone());
+        task.retain_until = self.task_deadline(id);
+        let mut tasks = self.tasks.lock().await;
+        task.series = self.store.task_series(Some(id)).remove(id);
+        tasks.insert(id.to_string(), task.clone());
         let _ = self.events.send(EngineEvent::TaskUpdated { task: task.clone() });
         Ok(task)
     }
@@ -1820,32 +2069,18 @@ impl TaskManager {
                     .await;
             }
 
-            if let Err(e) = self.probe_and_start(inner_id.clone(), urls).await {
-                // 标记失败：任务列表不再停留在 probing，重启恢复也不会误续传
-                let _ = self.store.set_task_status(&inner_id, TaskStatus::Failed.as_str());
-                if let Some(t) = self.tasks.lock().await.get_mut(&inner_id) {
-                    t.status = TaskStatus::Failed;
-                }
-                self.probe_errors.lock().await.remove(&inner_id);
-                self.log("error", format!("任务创建失败：{inner_id} ({e})")).await;
-                return Err(e);
-            }
+            self.probe_and_start(inner_id.clone(), urls).await?;
             // 等 playlist 就绪再返回（若探测被去重，等待在途解析完成），
             // 保证 RPC 返回的 playUrl 立即可播。去重期间在途解析若失败，
             // 凭 probe_errors 立即返回真实错误，而非空转到超时。
             // deadline 覆盖 fetch_text 最坏重试链（3×10s + 退避 ≈ 32s）。
-            let deadline = Instant::now() + Duration::from_secs(35);
+            let deadline = Instant::now() + Duration::from_secs(65);
             loop {
                 if self.media.lock().await.contains_key(&inner_id) {
                     self.probe_errors.lock().await.remove(&inner_id);
                     break;
                 }
-                if let Some(e) = self.probe_errors.lock().await.remove(&inner_id) {
-                    let _ = self.store.set_task_status(&inner_id, TaskStatus::Failed.as_str());
-                    if let Some(t) = self.tasks.lock().await.get_mut(&inner_id) {
-                        t.status = TaskStatus::Failed;
-                    }
-                    self.log("error", format!("任务创建失败（在途解析）：{inner_id} ({e})")).await;
+                if let Some(e) = self.probe_errors.lock().await.get(&inner_id).cloned() {
                     return Err(e);
                 }
                 if Instant::now() > deadline {
@@ -1864,11 +2099,9 @@ impl TaskManager {
             Ok(r) => r,
             Err(_) => {
                 // 标记失败：任务列表不再停留在 probing，重启恢复也不会误续传
-                let _ = self.store.set_task_status(&id, TaskStatus::Failed.as_str());
-                if let Some(t) = self.tasks.lock().await.get_mut(&id) {
-                    t.status = TaskStatus::Failed;
+                if !self.probing.lock().unwrap_or_else(|p| p.into_inner()).contains(&id) {
+                    self.fail_probe(&id, "源站无响应（探测超时）").await;
                 }
-                self.probe_errors.lock().await.remove(&id);
                 self.log("error", format!("任务创建失败（探测超时）：{id}")).await;
                 Err("源站无响应（探测超时）".into())
             }
@@ -1879,48 +2112,90 @@ impl TaskManager {
     pub async fn list_tasks(&self) -> Vec<Task> {
         let mut tasks = self.tasks.lock().await;
         let playheads = self.playheads.lock().await;
+        let policy = self.cache_policy();
+        let deadlines: HashMap<_, _> = self.store.cleanup_deadlines(None, policy.retain_days, policy.unfinished_days)
+            .into_iter().map(|(id, deadline, _)| (id, deadline)).collect();
+        let mut series = self.store.task_series(None);
         for t in tasks.values_mut() {
             let (d, tot, b) = self.store.progress(&t.id);
             t.seg_done = Some(d);
             t.seg_total = Some(tot);
             t.bytes_done = Some(b);
             t.playhead_seq = playheads.get(&t.id).copied();
-            t.retain_until = self.store.retain_until_of(&t.id).map(iso_from_ms);
+            t.retain_until = deadlines.get(&t.id).copied().map(iso_from_ms);
+            t.series = series.remove(&t.id);
         }
         tasks.values().cloned().collect()
     }
 
+    pub async fn prepare_task_playback(self: &Arc<Self>, id: &str, proxy: &ProxyInfo) -> Result<Task, String> {
+        let task = self.tasks.lock().await.get(id).cloned().ok_or("任务不存在")?;
+        if self.media.lock().await.contains_key(id) { return Ok(task); }
+        if task.cache_mode != CacheMode::Online {
+            if let Some(primary) = self.store.cached_playback_media(id) {
+                self.healths.lock().await.entry(id.to_string())
+                    .or_insert_with(|| vec![health::SourceHealth::new(0, &task.url)]);
+                self.media.lock().await.entry(id.to_string())
+                    .or_insert_with(|| SourceSet { primary, mirrors: Vec::new() });
+                {
+                    let mut tasks = self.tasks.lock().await;
+                    tasks.get_mut(id).ok_or("任务不存在")?.master_url = None;
+                }
+                self.emit(id, TaskStatus::Ready, None).await;
+                return self.tasks.lock().await.get(id).cloned().ok_or_else(|| "任务不存在".to_string());
+            }
+        }
+        let sources = self.store.sources_of(id);
+        self.create_task(&task.url, task.title, sources, task.cache_mode, proxy).await
+    }
+
     /// 启动恢复（P5 起全量恢复）：扫描 DB 全部任务行——
-    /// 未完结（pending/probing/downloading）重新解析续传；paused 保持暂停；
-    /// ready（已完结）仅重建内存任务表供媒体库/复播，不起 job。
+    /// 恢复下载中的任务并保留其他状态。进程退出时中断的解析转为失败。
     pub async fn restore_from_db(self: Arc<Self>, proxy: ProxyInfo) {
         // P46：预缓存是定时循环驱动的，proxy 在这里注入一次供后续建任务用
         self.set_proxy(proxy.clone());
         let rows = self.store.all_tasks();
-        for (id, url, mode, status, title) in rows {
+        let mut series = self.store.task_series(None);
+        let now = now_ms() as i64;
+        let policy = self.cache_policy();
+        let deadlines: HashMap<_, _> = self.store.cleanup_deadlines(None, policy.retain_days, policy.unfinished_days)
+            .into_iter().map(|(id, deadline, _)| (id, deadline)).collect();
+        for (id, url, mode, status, title, created_at) in rows {
             let proto = pf_parser::detect(&url);
             let play_url = if proto == pf_parser::Protocol::Mp4 {
                 build_file_url(&proxy, &id)
             } else {
                 build_play_url(&proxy, &id)
             };
+            let deadline = deadlines.get(&id).copied();
+            let resume = status == "downloading" && deadline.is_none_or(|at| at > now)
+                && !self.store.is_prefetch_managed(&id);
             let st = match status.as_str() {
                 "ready" => TaskStatus::Ready,
                 "paused" => TaskStatus::Paused,
-                _ => TaskStatus::Probing,
+                "pending" => TaskStatus::Pending,
+                "downloading" if resume => TaskStatus::Probing,
+                "downloading" => TaskStatus::Paused,
+                _ => TaskStatus::Failed,
             };
+            if status == "probing" {
+                self.store.set_task_status(&id, TaskStatus::Failed.as_str());
+            } else if status == "downloading" && !resume {
+                self.store.set_task_status(&id, TaskStatus::Paused.as_str());
+            }
             let task = Task {
                 id: id.clone(),
                 url: url.clone(),
                 protocol: proto,
-                title,
+                title: self.store.restore_task_title(&id, title),
+                series: series.remove(&id),
                 status: st,
-                created_at: iso_now(),
+                created_at,
                 play_url: Some(play_url),
                 master_url: (proto == pf_parser::Protocol::Hls)
                     .then(|| build_master_url(&proxy, &id)),
                 cache_mode: CacheMode::from_str(&mode).unwrap_or_default(),
-                retain_until: None,
+                retain_until: deadline.map(iso_from_ms),
                 seg_done: None,
                 seg_total: None,
                 bytes_done: None,
@@ -1929,7 +2204,6 @@ impl TaskManager {
             };
             // 保持 DB 中原 created_at：upsert 不覆盖该列
             self.tasks.lock().await.insert(id.clone(), task);
-            let resume = matches!(status.as_str(), "pending" | "probing" | "downloading");
             self.log("info", format!("恢复任务：{id}（{status}）")).await;
             if resume {
                 let this = self.clone();
@@ -1991,21 +2265,33 @@ impl TaskManager {
 
     /// 解析 playlist → 登记分片 → 启动下载循环（create 与 resume 共用）
     async fn probe_and_start(self: &Arc<Self>, id: String, urls: Vec<String>) -> Result<(), String> {
-        // 在途去重：启动恢复与 task.create 并发进入时只解析一次
-        {
-            let mut probing = self.probing.lock().await;
-            if probing.contains(&id) {
-                return Ok(());
-            }
-            probing.insert(id.clone());
+        struct ProbeGuard<'a>(&'a Mutex<HashSet<String>>, &'a str);
+        impl Drop for ProbeGuard<'_> {
+            fn drop(&mut self) { self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(self.1); }
         }
-        let r = self.probe_and_start_inner(id.clone(), urls).await;
-        self.probing.lock().await.remove(&id);
+        if !self.probing.lock().unwrap_or_else(|p| p.into_inner()).insert(id.clone()) {
+            return Ok(());
+        }
+        let _probe = ProbeGuard(&self.probing, &id);
+        self.probe_errors.lock().await.remove(&id);
+        if self.tasks.lock().await.get(&id).is_some_and(|task| task.status != TaskStatus::Paused) {
+            self.emit(&id, TaskStatus::Probing, None).await;
+        }
+        let r = tokio::time::timeout(Duration::from_secs(65), self.probe_and_start_inner(id.clone(), urls))
+            .await.unwrap_or_else(|_| Err("源站无响应（探测超时）".into()));
         if let Err(e) = &r {
-            // 留痕供等待方（去重复用的 create_task）立即取到真实失败原因
-            self.probe_errors.lock().await.insert(id, e.clone());
+            self.fail_probe(&id, e).await;
         }
         r
+    }
+
+    async fn fail_probe(&self, id: &str, error: &str) {
+        let status = self.tasks.lock().await.get(id).map(|task| task.status);
+        let Some(status) = status else { return; };
+        self.probe_errors.lock().await.insert(id.to_string(), error.to_string());
+        if status != TaskStatus::Paused {
+            self.emit(id, TaskStatus::Failed, None).await;
+        }
     }
 
     async fn probe_and_start_inner(self: &Arc<Self>, id: String, urls: Vec<String>) -> Result<(), String> {
@@ -2104,6 +2390,9 @@ impl TaskManager {
             }
         }
 
+        // 用户可能在网络探测期间删除任务。已删除的行不应被重新写回。
+        if !self.store.task_exists(&id) { return Err("任务已删除".into()); }
+
         // 健康度注册：index 0 = 主源
         let hs: Vec<health::SourceHealth> = std::iter::once(health::SourceHealth::new(0, url.as_str()))
             .chain(
@@ -2128,22 +2417,22 @@ impl TaskManager {
             .get(&id)
             .map(|t| t.cache_mode)
             .unwrap_or_default();
-        // P5：title 透传（restore 重建的内存任务带库中原标题，避免 upsert 置空）
-        let title = self.tasks.lock().await.get(&id).and_then(|t| t.title.clone());
+        {
+            // Plain on-demand media can start straight from its local fragments after a restart.
+            // A master playlist can still need alternate tracks, and fMP4 needs a separate init segment.
+            let cached_media = (!primary.live && primary.map_uri.is_none() && primary.tracks.first().is_some_and(|track| {
+                track.bandwidth.is_none() && track.resolution.is_none() && track.codecs.is_none()
+                    && track.segments.iter().all(|segment| segment.key.as_ref()
+                        .is_none_or(|key| key.method.eq_ignore_ascii_case("AES-128")))
+            })).then(|| serde_json::to_string(&primary).ok()).flatten();
+            let conn = self.store.conn.lock().unwrap_or_else(|p| p.into_inner());
+            let updated = conn.execute(
+                "UPDATE tasks SET protocol=?2, live=?3, total_duration=?4, cached_media=?5 WHERE id=?1",
+                rusqlite::params![id, protocol_str(pf_parser::detect(url)), primary.live, primary.total_duration, cached_media],
+            ).map_err(|error| error.to_string())?;
+            if updated == 0 { return Err("任务已删除".into()); }
+        }
         self.store.set_sources(&id, &ok_urls)?;
-        self.store
-            .upsert_task(
-                &id,
-                url,
-                title.as_deref(),
-                protocol_str(pf_parser::detect(url)),
-                TaskStatus::Downloading.as_str(),
-                primary.live,
-                primary.total_duration,
-                cache_mode.as_str(),
-                &iso_now(),
-            )
-            .ok();
         let seg_count = primary.tracks.first().map(|t| t.segments.len()).unwrap_or(0);
         self.log(
             "info",
@@ -2160,12 +2449,8 @@ impl TaskManager {
         .await;
 
         // P2.5 online：不登记分片、不启动预取；proxy 请求时纯实时回源。
-        // 任务行按播完 TTL 保留（默认 1 天后随清理器回收元数据）。
         if cache_mode == CacheMode::Online {
-            let now = now_ms() as i64;
-            let retain = retain_ms(self.cache_policy().retain_days).map(|ms| now + ms);
             self.store.set_task_status(&id, TaskStatus::Ready.as_str());
-            self.store.mark_finished(&id, now, retain);
             self.emit(&id, TaskStatus::Ready, None).await;
             return Ok(());
         }
@@ -2186,7 +2471,6 @@ impl TaskManager {
             self.emit(&id, TaskStatus::Paused, None).await;
             return Ok(());
         }
-        self.emit(&id, TaskStatus::Downloading, None).await;
         self.spawn_download_job(id).await;
         Ok(())
     }
@@ -2196,7 +2480,7 @@ impl TaskManager {
     /// P2.5：stream 只调度播放头窗口（前向 ≤14 片 + 回看 ≤7 片，无锚点按 0 起
     /// 跑起播缓冲），窗口外不预取；precache 全量低优预取（priority 分级天然让路）。
     /// P6：MP4 任务走 IDM 动态分段（对半分认领 + 在途窃取），HLS 照旧逐片取件。
-    async fn download_job(self: Arc<Self>, task_id: String, stop: Arc<AtomicBool>) {
+    async fn download_job(self: Arc<Self>, task_id: String, stop: Arc<DownloadJob>) {
         let job_start = Instant::now();
         // 分片表（seq → Segment）+ 待下载集合。
         // R2：media 缺失 / 无 track 的早退也必须摘掉自己的 job_stops 条目
@@ -2221,6 +2505,7 @@ impl TaskManager {
                 None => {
                     drop(media);
                     self.log("warn", format!("任务 {task_id} 无可下载分片（media 缺失或无轨道），job 退出")).await;
+                    self.prefetch_inflight.lock().await.remove(&task_id);
                     self.job_stops
                         .lock()
                         .await
@@ -2269,6 +2554,8 @@ impl TaskManager {
         }
 
         let bytes_delta = Arc::new(AtomicU64::new(0));
+        let prefetch = self.prefetch_inflight.lock().await.contains(&task_id)
+            && self.prefetch_config().mode != series::PrefetchMode::Off;
         let mut workers = Vec::new();
         for _ in 0..self.max_concurrency {
             let this = self.clone();
@@ -2278,10 +2565,19 @@ impl TaskManager {
             let bytes_delta = bytes_delta.clone();
             let stop = stop.clone();
             workers.push(tokio::spawn(async move {
-                loop {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
+                let mode_for_job = |mode| match mode {
+                    CacheMode::Stream if prefetch => CacheMode::Precache,
+                    mode => mode,
+                };
+                let fetch = async |segment: &Segment| {
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => None,
+                        result = this.fetch_on_sources(&task_id, segment, "eng") => Some(result),
                     }
+                };
+                loop {
+                    if !stop.running() { break; }
                     enum Pick {
                         Seg(u64),
                         /// IDM 认领块（MP4）：逐片下载 [next, stop_at)
@@ -2294,13 +2590,7 @@ impl TaskManager {
                     // 取下一个最高优先级分片（播放头锚点实时读取，seek 即时生效）
                     let pick = {
                         let anchor = this.playheads.lock().await.get(&task_id).copied();
-                        let mode = this
-                            .tasks
-                            .lock()
-                            .await
-                            .get(&task_id)
-                            .map(|t| t.cache_mode)
-                            .unwrap_or_default();
+                        let mode = mode_for_job(this.cache_mode_of(&task_id).await);
                         let mut todo = sched.todo.lock().unwrap_or_else(|p| p.into_inner());
                         let mut inflight = sched.inflight.lock().unwrap_or_else(|p| p.into_inner());
                         if is_mp4 {
@@ -2361,13 +2651,14 @@ impl TaskManager {
                     match pick {
                         Pick::Seg(seq) => {
                             if let Some(seg) = segs_map.get(&seq) {
-                                match this.fetch_on_sources(&task_id, seg, "eng").await {
-                                    Ok(n) => {
+                                match fetch(seg).await {
+                                    Some(Ok(n)) => {
                                         bytes_delta.fetch_add(n as u64, Ordering::Relaxed);
                                     }
-                                    Err(e) => {
+                                    Some(Err(e)) => {
                                         this.log("warn", format!("分片 {seq} 失败：{e}")).await;
                                     }
+                                    None => break,
                                 }
                             }
                             sched
@@ -2380,18 +2671,10 @@ impl TaskManager {
                             // 逐片处理认领块：窗口随播放头实时校验，出窗剩余片归还 todo
                             loop {
                                 let Some(seq) = c.take_next() else { break };
-                                if stop.load(Ordering::Relaxed) {
-                                    break;
-                                }
+                                if !stop.running() { break; }
                                 let (anchor, mode) = {
                                     let a = this.playheads.lock().await.get(&task_id).copied();
-                                    let m = this
-                                        .tasks
-                                        .lock()
-                                        .await
-                                        .get(&task_id)
-                                        .map(|t| t.cache_mode)
-                                        .unwrap_or_default();
+                                    let m = mode_for_job(this.cache_mode_of(&task_id).await);
                                     (a, m)
                                 };
                                 if !in_schedule_window(seq, anchor, mode, live) {
@@ -2408,13 +2691,14 @@ impl TaskManager {
                                     break;
                                 }
                                 if let Some(seg) = segs_map.get(&seq) {
-                                    match this.fetch_on_sources(&task_id, seg, "eng").await {
-                                        Ok(n) => {
+                                    match fetch(seg).await {
+                                        Some(Ok(n)) => {
                                             bytes_delta.fetch_add(n as u64, Ordering::Relaxed);
                                         }
-                                        Err(e) => {
+                                        Some(Err(e)) => {
                                             this.log("warn", format!("分片 {seq} 失败：{e}")).await;
                                         }
+                                        None => break,
                                     }
                                 }
                                 sched
@@ -2448,13 +2732,13 @@ impl TaskManager {
                 let mut last_bytes: u64 = 0;
                 loop {
                     tokio::time::sleep(Duration::from_millis(PROGRESS_TICK_MS)).await;
-                    if stop.load(Ordering::Relaxed) {
+                    if !stop.running() {
                         break;
                     }
                     let cur = bytes_delta.load(Ordering::Relaxed);
                     let speed = (cur.saturating_sub(last_bytes)) * 1000 / PROGRESS_TICK_MS;
                     last_bytes = cur;
-                    this.emit(&task_id, TaskStatus::Downloading, Some(speed))
+                    this.emit_task(&task_id, Some(TaskStatus::Downloading), Some(speed), Some(&stop))
                         .await;
                     this.push_source_stats(&task_id).await;
                     this.push_proxy_stats(&task_id);
@@ -2468,62 +2752,42 @@ impl TaskManager {
         self.finish_job(&task_id, job_start, stop.clone()).await;
     }
 
-    /// 任务收尾：有失败分片 → 记录告警；终态 ready；
-    /// 全量完成 → 记 finished_at 并起算播完 TTL（DESIGN §4.6）。
-    /// `stop` 是本 job 自己的停止标志：摘除 job_stops 必须按值（Arc::ptr_eq）
-    /// 而非按 key——pause 700ms 窗口内用户 resume 会插入新条目并起新 job，
-    /// 旧 job 滞后数秒收尾时按 key remove 会把新 job 的停止位一起摘掉。
-    async fn finish_job(&self, task_id: &str, job_start: Instant, stop: Arc<AtomicBool>) {
+    /// Record the result and release the download slot after every worker exits.
+    async fn finish_job(&self, task_id: &str, job_start: Instant, stop: Arc<DownloadJob>) {
+        if !self.job_stops.lock().await.get(task_id).is_some_and(|active| Arc::ptr_eq(active, &stop)) {
+            return;
+        }
         let (done, total, bytes) = self.store.progress(task_id);
         let failed = self.store.count_failed(task_id);
         let all_done = total > 0 && done == total;
-        // P40：job 收尾不许把「已暂停」改回 ready。
-        // pause_task 只等 700ms 让进度心跳落地，而 worker 手上那批分片可能还要几秒才退出；
-        // finish_job 晚到就会覆盖成 ready —— 界面徽章从「已暂停」变「未下完」，
-        // 「自动」标记也消失（它要求 status==paused），用户以为暂停没生效。
-        let paused = self
-            .tasks
-            .lock()
-            .await
-            .get(task_id)
-            .map(|t| t.status == TaskStatus::Paused)
-            .unwrap_or(false);
-        let status = if failed > 0 && done == 0 {
+        let status = if !all_done && failed > 0 && done == 0 {
             TaskStatus::Failed
-        } else if all_done {
-            TaskStatus::Ready
-        } else if paused {
-            TaskStatus::Paused
         } else {
             TaskStatus::Ready
         };
-        self.store.set_task_status(task_id, status.as_str());
-        let mut retain_note = String::new();
-        if status == TaskStatus::Ready && total > 0 && done == total {
-            let now = now_ms() as i64;
-            // retain_ms() 返回时长，mark_finished 第三参是绝对截止时刻（cleanup 单测语义）
-            let retain_until = retain_ms(self.cache_policy().retain_days).map(|ms| now + ms);
-            self.store.mark_finished(task_id, now, retain_until);
-            retain_note = match retain_until {
-                Some(ms) => format!(" / 缓存保留至 {}", iso_from_ms(ms)),
-                None => " / 缓存永久保留".into(),
-            };
+        if all_done {
+            self.store.mark_cache_finished(task_id, now_ms() as i64);
         }
         let secs = job_start.elapsed().as_secs_f64().max(0.001);
         self.log(
             "info",
             format!(
-                "下载结束：{done}/{total} 分片 / {:.2} MB / 平均 {:.2} MB/s / 失败 {failed}{retain_note}",
+                "下载结束：{done}/{total} 分片 / {:.2} MB / 平均 {:.2} MB/s / 失败 {failed}",
                 bytes as f64 / 1048576.0,
                 bytes as f64 / 1048576.0 / secs
             ),
         )
         .await;
-        self.emit(task_id, status, None).await;
-        // F3：job 收尾即摘除 job_stops 条目——否则 job_running() 对该任务永真：
-        // 清理器把跑过 job 的任务永久保护（容量 LRU 失效），resume/activate
-        // 也会误判「job 已在途」而假成功（界面停在「下载中」却永无下载）。
-        // 按值摘除（只删自己的标志），不动窗口内 resume 新插入的条目。
+        self.emit_task(task_id, Some(status), None, Some(&stop)).await;
+        if failed > 0 && !all_done && stop.running()
+            && self.prefetch_inflight.lock().await.contains(task_id) {
+            if let Some((series_id, index)) = self.store.series_episode_of(task_id) {
+                if let Some(task) = self.store.task_brief(task_id) {
+                    self.note_prefetch_error(&series_id, index, &task.url, "仍有分片下载失败").await;
+                }
+            }
+        }
+        self.prefetch_inflight.lock().await.remove(task_id);
         self.job_stops
             .lock()
             .await
@@ -2633,17 +2897,8 @@ impl TaskManager {
             let map_uri = ir
                 .map_uri
                 .ok_or("playlist 无 EXT-X-MAP（非 fMP4，无法确定 init 段）")?;
-            let init = self
-                .client
-                .get(&map_uri)
-                .send()
-                .await
-                .map_err(|e| format!("拉取 init 段失败: {e}"))?
-                .error_for_status()
-                .map_err(|e| format!("拉取 init 段失败: {e}"))?
-                .bytes()
-                .await
-                .map_err(|e| format!("读取 init 段失败: {e}"))?;
+            let init = fetch_range(&self.client, &map_uri, ir.map_range)
+                .await.map_err(|error| format!("拉取 init 段失败: {error}"))?;
             out.write_all(&init)
                 .await
                 .map_err(|e| format!("写入 init 段失败: {e}"))?;
@@ -2690,27 +2945,41 @@ impl TaskManager {
     /// 返回是否真的起了 job：已有在途 job 时去重早退返回 false，
     /// 调用方（activate/resume）据此不改写状态为「下载中」。
     async fn spawn_download_job(self: &Arc<Self>, task_id: String) -> bool {
+        let stop = Arc::new(DownloadJob::new());
         {
-            let stops = self.job_stops.lock().await;
-            if let Some(f) = stops.get(&task_id) {
-                if !f.load(Ordering::Relaxed) {
-                    return false; // 已有在途 job
-                }
-            }
+            let mut tasks = self.tasks.lock().await;
+            let Some(task) = tasks.get_mut(&task_id) else { return false };
+            if task.status == TaskStatus::Paused || task.cache_mode == CacheMode::Online { return false; }
+            let mut stops = self.job_stops.lock().await;
+            if stops.contains_key(&task_id) { return false; }
+            stops.insert(task_id.clone(), stop.clone());
+            task.status = TaskStatus::Downloading;
+            self.store.set_task_status(&task_id, TaskStatus::Downloading.as_str());
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        self.job_stops
-            .lock()
-            .await
-            .insert(task_id.clone(), stop.clone());
-        tokio::spawn(TaskManager::download_job(self.clone(), task_id, stop));
+        self.emit(&task_id, TaskStatus::Downloading, None).await;
+        let this = self.clone();
+        tokio::spawn(async move {
+            this.download_job(task_id, stop.clone()).await;
+            stop.0.send_replace(DownloadState::Finished);
+        });
         true
     }
 
-    /// 协同停止下载 job（worker/ticker 每轮检查标志，自然收尾）
-    async fn stop_download_job(&self, task_id: &str) {
-        if let Some(f) = self.job_stops.lock().await.get(task_id) {
-            f.store(true, Ordering::Relaxed);
+    async fn stop_download_job(&self, task_id: &str) -> Option<Arc<DownloadJob>> {
+        let job = self.job_stops.lock().await.get(task_id).cloned()?;
+        job.stop();
+        Some(job)
+    }
+
+    async fn stop_download_jobs(&self, task_ids: &[String]) {
+        let mut jobs = Vec::new();
+        for id in task_ids {
+            if let Some(job) = self.stop_download_job(id).await {
+                jobs.push(job);
+            }
+        }
+        for job in jobs {
+            job.finished().await;
         }
     }
 
@@ -2759,10 +3028,11 @@ impl TaskManager {
             .map(|t| t.status == TaskStatus::Paused)
             .unwrap_or(false);
 
-        let mut next = TaskStatus::Downloading;
-        if mode == CacheMode::Online {
+        let next = if mode == CacheMode::Online {
             if old != CacheMode::Online {
-                self.stop_download_job(task_id).await;
+                if let Some(job) = self.stop_download_job(task_id).await {
+                    job.finished().await;
+                }
                 let freed = self.purge_task_cache(task_id);
                 self.log(
                     "info",
@@ -2771,18 +3041,16 @@ impl TaskManager {
                 .await;
             }
             // online 不下载，终态就是 ready
-            next = TaskStatus::Ready;
+            TaskStatus::Ready
         } else if paused {
             self.log("info", format!("任务 {task_id} → {}：保持暂停，需手动启动", mode.as_str())).await;
-            next = TaskStatus::Paused;
-        } else if old == CacheMode::Online || !self.job_running(task_id).await {
-            // online→下载档，或 job 已收尾（ready 但没下完）→ 必须真的把 job 起起来，
-            // 否则「切了预缓存却不动」。job 在跑时不要去重起（会丢在途分片）。
-            self.log("info", format!("任务 {task_id} → {}：启动调度", mode.as_str())).await;
-            self.spawn_download_job(task_id.to_string()).await;
+            TaskStatus::Paused
         } else {
-            self.log("info", format!("任务 {task_id} → {}（job 在跑，继续）", mode.as_str())).await;
-        }
+            if old == CacheMode::Online || !self.job_running(task_id).await {
+                self.activate_task(task_id).await?;
+            }
+            self.tasks.lock().await.get(task_id).ok_or("任务不存在")?.status
+        };
         self.emit(task_id, next, None).await;
         self.tasks
             .lock()
@@ -2792,30 +3060,33 @@ impl TaskManager {
             .ok_or_else(|| "任务不存在".to_string())
     }
 
-    /// 某任务是否有下载 job 在跑（`job_stops` 里 stop=false 即未收尾）
+    /// 某任务是否仍在下载
     async fn job_running(&self, task_id: &str) -> bool {
         let stops = self.job_stops.lock().await;
         stops
             .get(task_id)
-            .map(|f| !f.load(Ordering::Relaxed))
-            .unwrap_or(false)
+            .is_some_and(|job| job.running())
     }
 
     /// 暂停任务下载（P5 RPC task.pause）：协同停 job + 状态 paused。
     /// 播放不受影响（proxy 未命中仍实时回源）；重启后保持暂停（unfinished_tasks 不含 paused）。
-    pub async fn pause_task(self: &Arc<Self>, task_id: &str) -> Result<Task, String> {
-        {
-            let tasks = self.tasks.lock().await;
-            if !tasks.contains_key(task_id) {
-                return Err("任务不存在".into());
+    pub async fn pause_task(self: &Arc<Self>, task_id: &str, automatic: bool) -> Result<Task, String> {
+        let stopping = {
+            let mut tasks = self.tasks.lock().await;
+            let task = tasks.get_mut(task_id).ok_or("任务不存在")?;
+            if automatic && task.status == TaskStatus::Paused {
+                return Ok(task.clone());
             }
-        }
-        self.stop_download_job(task_id).await;
-        // worker 协同收尾窗口（等最后一次进度心跳落地，避免 Paused 被 Downloading 覆盖）
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        self.store.set_task_status(task_id, TaskStatus::Paused.as_str());
+            task.status = TaskStatus::Paused;
+            self.store.set_task_status(task_id, TaskStatus::Paused.as_str());
+            self.store.set_prefetch_managed(task_id, automatic);
+            self.stop_download_job(task_id).await
+        };
         self.log("info", format!("任务 {task_id} 已暂停下载")).await;
-        self.emit(task_id, TaskStatus::Paused, None).await;
+        if let Some(job) = stopping {
+            job.finished().await;
+        }
+        self.emit_task(task_id, None, None, None).await;
         self.tasks
             .lock()
             .await
@@ -2827,29 +3098,25 @@ impl TaskManager {
     /// 恢复任务下载（P5 RPC task.resume）：复用剧集队列激活管线——
     /// media 在内存直接起 job（会话内暂停）；缺失则重新解析（core 重启后恢复）。
     pub async fn resume_task(self: &Arc<Self>, task_id: &str) -> Result<Task, String> {
+        let stopping = self.job_stops.lock().await.get(task_id)
+            .filter(|job| !job.running()).cloned();
+        if let Some(job) = stopping {
+            job.finished().await;
+        }
         {
-            let tasks = self.tasks.lock().await;
-            let t = tasks.get(task_id).ok_or("任务不存在")?;
+            let mut tasks = self.tasks.lock().await;
+            let t = tasks.get_mut(task_id).ok_or("任务不存在")?;
             if t.cache_mode == CacheMode::Online {
                 return Err("online 模式无预取可恢复".into());
             }
+            self.store.set_prefetch_managed(task_id, false);
+            if t.status == TaskStatus::Paused {
+                t.status = TaskStatus::Pending;
+                self.store.set_task_status(task_id, TaskStatus::Pending.as_str());
+            }
         }
-        let activated = self.activate_task(task_id).await?;
-        if activated {
-            self.store.set_task_status(task_id, TaskStatus::Downloading.as_str());
+        if self.activate_task(task_id).await? {
             self.log("info", format!("任务 {task_id} 已恢复下载")).await;
-            self.emit(task_id, TaskStatus::Downloading, None).await;
-        } else {
-            // 没真启动（online 档 / job 已在途）：不要把状态改写成「下载中」，
-            // 否则界面显示在下载、进度却永远不动（P40 的状态一致性要求）
-            let status = self
-                .tasks
-                .lock()
-                .await
-                .get(task_id)
-                .map(|t| t.status)
-                .unwrap_or(TaskStatus::Ready);
-            self.emit(task_id, status, None).await;
         }
         self.tasks
             .lock()
@@ -2886,23 +3153,18 @@ impl TaskManager {
         self: &Arc<Self>,
         ids: &[String],
     ) -> (usize, u64, Vec<(String, String)>) {
-        let (targets, mut failed, any_running) = self.cleanup_targets(ids).await;
+        let (targets, failed) = self.cleanup_targets(ids).await;
         if targets.is_empty() {
             return (0, 0, failed);
         }
-        for id in &targets {
-            self.stop_download_job(id).await;
-        }
-        if any_running {
-            // worker 协同收尾窗口（没有在跑的任务就不必等）
-            tokio::time::sleep(Duration::from_millis(400)).await;
-        }
+        self.stop_download_jobs(&targets).await;
         let mut freed_total = 0u64;
         for id in &targets {
             freed_total += self.purge_task_cache(id);
             self.store.delete_task_cascade(id);
             self.forget_task(id).await;
         }
+        let _ = self.events.send(EngineEvent::TasksRemoved { task_ids: targets.clone() });
         self.log(
             "info",
             format!(
@@ -2912,22 +3174,17 @@ impl TaskManager {
             ),
         )
         .await;
-        (targets.len(), freed_total, failed.drain(..).collect())
+        (targets.len(), freed_total, failed)
     }
 
     /// 批量清缓存（保留任务记录）：与 `delete_tasks` 同一套收尾折叠策略，
     /// 清完把状态打回 ready（缓存没了就不再是「已下完」）。
     pub async fn purge_tasks(&self, ids: &[String]) -> (usize, u64, Vec<(String, String)>) {
-        let (targets, mut failed, any_running) = self.cleanup_targets(ids).await;
+        let (targets, failed) = self.cleanup_targets(ids).await;
         if targets.is_empty() {
             return (0, 0, failed);
         }
-        for id in &targets {
-            self.stop_download_job(id).await;
-        }
-        if any_running {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-        }
+        self.stop_download_jobs(&targets).await;
         let mut freed_total = 0u64;
         for id in &targets {
             freed_total += self.purge_task_cache(id);
@@ -2943,31 +3200,27 @@ impl TaskManager {
             ),
         )
         .await;
-        (targets.len(), freed_total, failed.drain(..).collect())
+        (targets.len(), freed_total, failed)
     }
 
-    /// 清理前的目标筛选：把 id 拆成「存在 / 不存在」，并报告是否有在跑的下载。
+    /// 清理前对任务去重，并报告已不存在的任务。
     /// 单独抽出来是因为删除与清缓存两条路径的判定完全相同，避免两处漂移。
     async fn cleanup_targets(
         &self,
         ids: &[String],
-    ) -> (Vec<String>, Vec<(String, String)>, bool) {
+    ) -> (Vec<String>, Vec<(String, String)>) {
         let tasks = self.tasks.lock().await;
         let mut targets = Vec::with_capacity(ids.len());
         let mut failed = Vec::new();
-        let mut any_running = false;
-        for id in ids {
-            match tasks.get(id) {
-                Some(t) => {
-                    if t.status == TaskStatus::Downloading {
-                        any_running = true;
-                    }
-                    targets.push(id.clone());
-                }
-                None => failed.push((id.clone(), "任务不存在".to_string())),
+        let mut seen = HashSet::new();
+        for id in ids.iter().filter(|id| seen.insert(*id)) {
+            if tasks.contains_key(id) {
+                targets.push(id.clone());
+            } else {
+                failed.push((id.clone(), "任务不存在".to_string()));
             }
         }
-        (targets, failed, any_running)
+        (targets, failed)
     }
 
     /// 移除任务在内存里的全部痕迹（表、媒体信息、健康度、播放头、job 停止位、活跃时间）
@@ -2977,6 +3230,9 @@ impl TaskManager {
         self.healths.lock().await.remove(task_id);
         self.playheads.lock().await.remove(task_id);
         self.job_stops.lock().await.remove(task_id);
+        self.prefetch_inflight.lock().await.remove(task_id);
+        self.probe_errors.lock().await.remove(task_id);
+        self.pstats.lock().unwrap_or_else(|p| p.into_inner()).remove(task_id);
         self.last_touch
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2985,7 +3241,7 @@ impl TaskManager {
 
     /// 清理器主循环（pf-core 启动）：启动清扫 + 每 60s 一轮
     pub async fn cleanup_loop(self: Arc<Self>) {
-        tokio::time::sleep(Duration::from_secs(5)).await; // 等启动恢复就绪
+        tokio::time::sleep(Duration::from_secs(2)).await;
         loop {
             self.run_cleanup_once().await;
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -3007,7 +3263,10 @@ impl TaskManager {
     ///
     /// 「当前集」= 最近 2min 有播放头活动的任务；没有活跃播放直接返回（不做无人观看的预取）。
     pub async fn series_queue_tick(self: &Arc<Self>) {
-        let cur_id = {
+        let selected = self.playback.lock().await.task_id.clone();
+        let cur_id = if let Some(id) = selected {
+            (!id.is_empty()).then_some(id)
+        } else {
             let ph = self.playheads.lock().await;
             let lt = self.last_touch.lock().unwrap_or_else(|p| p.into_inner());
             lt.iter()
@@ -3020,7 +3279,7 @@ impl TaskManager {
             return;
         };
         self.dispatch_window(&series_id, cur_idx).await;
-        if self.prefetch_config().mode == series::PrefetchMode::Off {
+        if self.prefetch_matches_playback(&series_id, cur_idx).await && self.prefetch_config().mode == series::PrefetchMode::Off {
             self.activate_next_after_finish(&series_id, &cur_id).await;
         }
     }
@@ -3046,6 +3305,7 @@ impl TaskManager {
         };
         match self.activate_task(&next).await {
             Ok(true) => {
+                self.prefetch_inflight.lock().await.insert(next.clone());
                 let idx = eps.iter().find(|(id, ..)| *id == next).map(|(_, i, ..)| *i);
                 self.log(
                     "info",
@@ -3069,6 +3329,7 @@ impl TaskManager {
         let (url, mode) = {
             let tasks = self.tasks.lock().await;
             let t = tasks.get(task_id).ok_or("任务不存在")?;
+            if t.status == TaskStatus::Paused { return Ok(false); }
             (t.url.clone(), t.cache_mode)
         };
         if mode == CacheMode::Online {
@@ -3077,14 +3338,27 @@ impl TaskManager {
         // media 已在内存（会话内暂停/恢复）：跳过重新解析直接起 job。
         // F3：job 已在途时 spawn 去重早退返回 false → 上层按「无需激活」处理，
         // 不改写状态（否则 resume 假成功，界面「下载中」却永无下载）。
-        if self.media.lock().await.contains_key(task_id) {
+        let has_media = {
+            let media = self.media.lock().await;
+            if let Some(sources) = media.get(task_id) {
+                if self.store.progress(task_id).1 == 0 {
+                    if let Some(track) = sources.primary.tracks.first() {
+                        self.store.upsert_segments(task_id, &track.segments)?;
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if has_media {
             let started = self.spawn_download_job(task_id.to_string()).await;
             return Ok(started);
         }
         {
             let stops = self.job_stops.lock().await;
             if let Some(f) = stops.get(task_id) {
-                if !f.load(Ordering::Relaxed) {
+                if f.running() {
                     return Ok(false); // 已在途
                 }
             }
@@ -3092,7 +3366,49 @@ impl TaskManager {
         let mirrors = self.store.sources_of(task_id);
         self.probe_and_start(task_id.to_string(), std::iter::once(url).chain(mirrors).collect())
             .await?;
-        Ok(true)
+        Ok(self.job_running(task_id).await)
+    }
+
+    async fn prefetch_matches_playback(&self, series_id: &str, episode_index: i64) -> bool {
+        let playback = self.playback.lock().await;
+        playback.task_id.as_deref().is_none_or(|id| {
+            playback.started && self.store.series_episode_of(id)
+                .is_some_and(|(series, index)| series == series_id && index == episode_index)
+        })
+    }
+
+    pub async fn set_playback_task(self: &Arc<Self>, task_id: &str) {
+        let _schedule = self.prefetch_schedule.lock().await;
+        let prior = {
+            let mut playback = self.playback.lock().await;
+            if playback.task_id.as_deref() == Some(task_id) { return; }
+            playback.started = false;
+            playback.resume_prefetch = false;
+            playback.task_id.replace(task_id.to_string())
+        };
+        if !task_id.is_empty() {
+            self.store.touch_played(task_id, now_ms() as i64);
+        }
+        self.drop_out_of_window(&[], &[]).await;
+        if let Some(id) = prior.filter(|id| !id.is_empty()) {
+            let downloading = self.tasks.lock().await.get(&id).is_some_and(|task| matches!(task.status,
+                TaskStatus::Pending | TaskStatus::Probing | TaskStatus::Downloading));
+            if downloading { let _ = self.pause_task(&id, true).await; }
+        }
+    }
+
+    pub async fn record_playback_started(self: &Arc<Self>, task_id: &str) {
+        {
+            let _schedule = self.prefetch_schedule.lock().await;
+            let mut playback = self.playback.lock().await;
+            if playback.task_id.as_deref() != Some(task_id) { return; }
+            playback.started = true;
+            playback.resume_prefetch = true;
+        }
+        // If the series arrives later, series.attach will consume the pending request.
+        if let Some((series_id, index)) = self.store.series_episode_of(task_id) {
+            self.dispatch_window(&series_id, index).await;
+        }
     }
 
     /// 单轮清理：播完 TTL / 未播完 LRU / 容量 LRU / 孤儿分片（cleanup::sweep）
@@ -3103,22 +3419,24 @@ impl TaskManager {
             .lock()
             .await
             .iter()
-            .filter(|(_, f)| !f.load(Ordering::Relaxed))
             .map(|(id, _)| id.clone())
             .collect();
         {
-            let ph = self.playheads.lock().await;
-            for id in ph.keys() {
-                protected.insert(id.clone());
-            }
+            let last_touch = self.last_touch.lock().unwrap_or_else(|p| p.into_inner());
+            let window = Duration::from_millis(PLAYING_WINDOW_MS as u64);
+            protected.extend(last_touch.iter().filter(|(_, at)| at.elapsed() < window).map(|(id, _)| id.clone()));
         }
         {
             // F2：正在起播解析中的任务（probing 去重集）同样不许被清理，
             // 否则复用任务在探测窗口内会被 stale sweep 连根删掉。
-            let probing = self.probing.lock().await;
+            let probing = self.probing.lock().unwrap_or_else(|p| p.into_inner());
             for id in probing.iter() {
                 protected.insert(id.clone());
             }
+        }
+        let playback = self.playback.lock().await;
+        if let Some(active) = playback.task_id.as_ref() {
+            protected.insert(active.clone());
         }
         let policy = self.cache_policy();
         let report = cleanup::sweep(
@@ -3133,6 +3451,7 @@ impl TaskManager {
             &protected,
             now_ms() as i64,
         );
+        drop(playback);
         if report.deleted_tasks > 0 || report.orphan_files > 0 {
             self.log(
                 "info",
@@ -3162,6 +3481,7 @@ impl TaskManager {
             for id in &removed {
                 self.forget_task(id).await;
             }
+            let _ = self.events.send(EngineEvent::TasksRemoved { task_ids: removed });
         }
         report
     }
@@ -3515,6 +3835,10 @@ impl TaskManager {
         self.media.lock().await.get(task_id).map(|ss| ss.primary.clone())
     }
 
+    pub async fn media_init_uri(&self, task_id: &str) -> Option<String> {
+        self.media.lock().await.get(task_id)?.primary.map_uri.clone()
+    }
+
     /// 任务源 URL（master playlist 透传重取用）
     pub async fn task_url(&self, task_id: &str) -> Option<String> {
         self.tasks.lock().await.get(task_id).map(|t| t.url.clone())
@@ -3587,13 +3911,23 @@ async fn fetch_range(
 ) -> Result<Vec<u8>, String> {
     let mut req = client.get(url);
     if let Some((off, len)) = byterange {
-        req = req.header("Range", format!("bytes={off}-{}", off + len - 1));
+        let end = len.checked_sub(1).and_then(|n| off.checked_add(n)).ok_or("字节范围无效")?;
+        req = req.header("Range", format!("bytes={off}-{end}"));
     }
     let resp = req.send().await.map_err(|e| format!("请求失败: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
+    if let Some((off, len)) = byterange {
+        let partial = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        if !partial && (off != 0 || resp.content_length() != Some(len)) {
+            return Err("源站未返回请求的字节范围".into());
+        }
+    }
     let bytes = resp.bytes().await.map_err(|e| format!("读取失败: {e}"))?;
+    if byterange.is_some_and(|(_, len)| bytes.len() as u64 != len) {
+        return Err("源站返回的分片长度与请求范围不符".into());
+    }
     Ok(bytes.to_vec())
 }
 
@@ -3759,6 +4093,7 @@ mod tests {
             live: false,
             total_duration: Some(dur),
             map_uri: None,
+            map_range: None,
         }
     }
 
@@ -3971,16 +4306,16 @@ mod tests {
         store
             .upsert_task("t1", "u1", None, "hls", "ready", false, None, "stream", &iso_now())
             .unwrap();
-        // 播完 + 1 天保留：未到期不删、到期删除
-        store.mark_finished("t1", now - 86_400_000, Some(now - 1000));
-        assert_eq!(store.expired_finished_tasks(now, PLAYING_WINDOW_MS), vec!["t1".to_string()]);
-        // 未到期
-        store.mark_finished("t1", now, Some(now + 86_400_000));
-        assert!(store.expired_finished_tasks(now, PLAYING_WINDOW_MS).is_empty());
-        // 刚播放过（保护窗口内）→ 不删
-        store.mark_finished("t1", now - 86_400_000, Some(now - 1000));
+        // 旧版落库的短保留期来自下载完成。
+        store.conn.lock().unwrap().execute(
+            "UPDATE tasks SET finished_at=?1, retain_until=?2 WHERE id='t1'",
+            rusqlite::params![now - 86_400_000, now - 1000],
+        ).unwrap();
         store.touch_played("t1", now - 1000);
-        assert!(store.expired_finished_tasks(now, PLAYING_WINDOW_MS).is_empty());
+        assert_eq!(store.cleanup_deadlines(Some("t1"), 1.0, 14.0)[0].1, now - 1000 + 14 * 86_400_000);
+        store.mark_watched("t1", now - 1000).unwrap();
+        assert_eq!(store.cleanup_deadlines(Some("t1"), 1.0, 14.0)[0].1, now - 1000 + 86_400_000);
+        assert!(store.cleanup_deadlines(Some("t1"), -1.0, 14.0).is_empty());
 
         // 未播完 LRU：14 天未动
         store

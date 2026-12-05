@@ -11,7 +11,8 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgnBox, SetWindowRgn};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW, RegisterClassW,
@@ -92,17 +93,32 @@ pub fn close_child_window(hwnd: isize, handle: std::thread::JoinHandle<()>) {
     }
     let _ = handle.join();
 }
-pub fn move_window(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
+pub fn move_window(hwnd: isize, x: i32, y: i32, w: i32, h: i32, clip_bottom: i32) {
+    let hwnd = hwnd as HWND;
+    let (width, height) = (w.max(1), h.max(1));
+    let visible_height = (height - clip_bottom.clamp(0, height - 1)).max(1);
     unsafe {
+        let mut current = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let clipped = GetWindowRgnBox(hwnd, &mut current) != 0;
+        // Keep mpv's render surface at full size while exposing the web controls below it.
+        if visible_height < height && (!clipped || current.right != width || current.bottom != visible_height) {
+            let region = CreateRectRgn(0, 0, width, visible_height);
+            if !region.is_null() && SetWindowRgn(hwnd, region, 1) == 0 {
+                DeleteObject(region);
+            }
+        }
         SetWindowPos(
-            hwnd as HWND,
+            hwnd,
             std::ptr::null_mut(),
             x,
             y,
-            w.max(1),
-            h.max(1),
+            width,
+            height,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
+        if clipped && visible_height == height {
+            SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+        }
     }
 }
 

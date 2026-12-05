@@ -78,6 +78,7 @@ export interface Task {
   url: string
   protocol: Protocol
   title?: string
+  series?: TaskSeries
   status: TaskStatus
   /** ISO8601 时间戳 */
   createdAt: string
@@ -87,7 +88,7 @@ export interface Task {
   masterUrl?: string
   /** 缓存三档模式（P2.5） */
   cacheMode: CacheMode
-  /** 缓存保留截止（播完 TTL 起算后提供；ISO8601） */
+  /** 按任务清理策略计算的保留截止时间（ISO8601） */
   retainUntil?: string
   /** 下载进度：已完成分片数（segments 表实时聚合） */
   segDone?: number
@@ -99,6 +100,16 @@ export interface Task {
   speedBps?: number
   /** 播放头所在分片（proxy /seg 请求驱动，P2 水位调度锚点） */
   playheadSeq?: number
+}
+
+export interface TaskSeries {
+  id: string
+  title?: string | null
+  year?: string | null
+  typeName?: string | null
+  poster?: string | null
+  episodeName?: string | null
+  episodeIndex: number
 }
 
 /** 源健康度快照（与 Rust pf_engine::SourceStat 同构，P2 调试面板） */
@@ -156,6 +167,10 @@ export interface MpvState {
   timePos?: number
   duration?: number
   mediaTitle?: string
+  mediaPath?: string
+  loadId: number
+  seekId: number
+  seeking: boolean
   eof: boolean
   /** mpv 实例存活（SHUTDOWN 后 false） */
   alive: boolean
@@ -440,6 +455,24 @@ export interface CatalogEpisodeGroup {
   /** 播放源名（vod_play_from 组名，如 m3u8） */
   from: string
   episodes: CatalogEpisode[]
+}
+
+export interface SavedSeriesOrigin {
+  source: { api: string; vodId: string; siteName: string; sourceId?: string }
+  line?: string
+  groupIndex?: number
+  metadata?: Pick<CatalogDetail, 'poster' | 'content' | 'year' | 'typeName' | 'remarks' | 'actor' | 'director'>
+}
+
+export interface PreparedTaskPlayback {
+  task: Task
+  series?: {
+    title: string | null
+    index: number
+    episodes: { index: number; name: string | null; url: string }[]
+    origin: SavedSeriesOrigin | null
+  } | null
+  history?: PlayHistoryItem | null
 }
 
 /** 单集 */
@@ -859,6 +892,10 @@ export const RpcMethod = {
   CorePing: 'core.ping',
   TaskCreate: 'task.create',
   TaskList: 'task.list',
+  TaskSetPlayback: 'task.set_playback',
+  TaskPlaybackStarted: 'task.playback_started',
+  TaskPlaybackProgress: 'task.playback_progress',
+  TaskPreparePlayback: 'task.prepare_playback',
   TaskSetCacheMode: 'task.set_cache_mode',
   TaskAttachSeries: 'task.attach_series',
   TaskPurgeCache: 'task.purge_cache',
@@ -992,6 +1029,7 @@ export type RpcMethodName = (typeof RpcMethod)[keyof typeof RpcMethod]
 
 export const RpcEvent = {
   TaskUpdated: 'task.updated',
+  TasksRemoved: 'task.removed',
   CoreLog: 'core.log',
   SourcesUpdated: 'sources.updated',
   ProxyStats: 'proxy.stats',
@@ -1062,6 +1100,10 @@ export interface RpcMethodMap {
     result: { task: Task }
   }
   'task.list': { params: undefined; result: { tasks: Task[] } }
+  'task.set_playback': { params: { taskId: string | null }; result: { ok: boolean } }
+  'task.playback_started': { params: { taskId: string }; result: { ok: boolean } }
+  'task.playback_progress': { params: { taskId: string; durationSec: number; ranges: [number, number][] }; result: { ok: boolean; completed: boolean } }
+  'task.prepare_playback': { params: { taskId: string }; result: PreparedTaskPlayback }
   /** P2.5：切换缓存模式（→ online 停预取清缓存；→ stream/precache 恢复调度） */
   'task.set_cache_mode': {
     params: { taskId: string; cacheMode: CacheMode }
@@ -1077,7 +1119,7 @@ export interface RpcMethodMap {
   'task.purge_cache': { params: { taskId: string }; result: { freedBytes: number } }
   // ---------- P5 任务管理 ----------
   /** 暂停任务下载（播放不受影响，proxy 未命中仍实时回源；重启后保持暂停） */
-  'task.pause': { params: { taskId: string }; result: { task: Task } }
+  'task.pause': { params: { taskId: string; automatic?: boolean }; result: { task: Task } }
   /** 恢复任务下载（online 模式无预取可恢复，返回错误） */
   'task.resume': { params: { taskId: string }; result: { task: Task } }
   /** 删除任务：清缓存（文件+分片索引）+ 级联删库行 + 移除内存态，返回释放字节 */
@@ -1117,7 +1159,7 @@ export interface RpcMethodMap {
   'mpv.stop': { params: undefined; result: { stopped: boolean } }
   'mpv.seek': { params: { seconds: number; absolute?: boolean }; result: { seeked: boolean } }
   /** 子窗口移动（父窗口客户区物理像素，renderer 侧完成 DPI 换算） */
-  'mpv.move': { params: { x: number; y: number; w: number; h: number }; result: { moved: boolean } }
+  'mpv.move': { params: { x: number; y: number; w: number; h: number; clipBottom?: number }; result: { moved: boolean } }
   /** 视频表面显隐：false = 藏画面（切到别的页面），播放继续；attached=false 表示 mpv 尚未挂接 */
   'mpv.visible': { params: { visible: boolean }; result: { visible: boolean; attached: boolean } }
   'mpv.set': { params: { name: string; value: string }; result: { set: boolean } }
@@ -1606,6 +1648,7 @@ export interface RpcMethodMap {
 
 export interface RpcEventMap {
   'task.updated': { task: Task }
+  'task.removed': { taskIds: string[] }
   'core.log': { level: 'debug' | 'info' | 'warn' | 'error'; message: string; ts: number }
   'sources.updated': { taskId: string; sources: SourceStat[] }
   'proxy.stats': { taskId: string; stats: ProxyStat }

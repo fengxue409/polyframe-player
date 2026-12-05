@@ -9,12 +9,14 @@ import {
   type CoreInfo,
   type MpvState,
   type MpvTrack,
+  type PreparedTaskPlayback,
   type ProxyStat,
   type RpcNotification,
   type SourceStat,
   type Task
 } from '@polyframe/shared'
 import type { CoreStatusPayload } from '@/types'
+import { useCatalogStore } from './catalog'
 
 /** P1 默认测试源（Apple bipbop：CORS 开放、大陆可达，见 DESIGN.md §6） */
 export const DEFAULT_TEST_URL =
@@ -118,6 +120,27 @@ function looksLikeDirectMedia(src: string): boolean {
 let hlsInstance: Hls | null = null
 /** P40：停播后的延迟收敛定时器（切内核是 stop→立刻重播，见 stop 注释） */
 let stopReconcileTimer: number | null = null
+let playbackSync = Promise.resolve()
+let removedTasksRevision = 0
+let mediaAttempt = 0
+let mpvLoadAttempt = -1
+let mpvPreviousLoadId = 0
+let mpvPlaybackUrl = ''
+let playbackStartAttempt = -1
+let savedPlaybackRequest = 0
+
+const WATCH_REPORT_MS = 5000
+type WatchSession = {
+  taskId: string
+  attempt: number
+  video?: HTMLVideoElement
+  duration: number
+  ranges: [number, number][]
+  anchor?: { position: number; at: number; seekId: number }
+  sentAt: number
+  sentRanges: string
+}
+let watchSession: WatchSession | undefined
 
 function destroyHls(): void {
   if (hlsInstance) {
@@ -143,8 +166,8 @@ function describeHlsError(type: string, details: string): string {
 
 export const usePlayerStore = defineStore('player', {
   state: () => ({
-    /** electron：preload API 可用；browser：纯浏览器调试 */
-    mode: window.polyframe ? 'electron' : 'browser',
+    /** desktop：Tauri 桌面桥接可用；browser：纯浏览器调试 */
+    mode: window.polyframe ? 'desktop' : 'browser',
     status: window.polyframe ? 'idle' : 'browser',
     statusError: '',
     coreInfo: null as CoreInfo | null,
@@ -208,6 +231,7 @@ export const usePlayerStore = defineStore('player', {
      * 因此起播时这里会被清空，让位给播放任务；停播后不会自动回到它身上。
      */
     manualDownloadId: '' as string,
+    playbackDownloadId: '' as string,
     /**
      * 本轮会话里被**自动**暂停的任务（界面标「自动」，说明不是用户按的）。
      * 只活在内存：重启后它们就是普通暂停，语义一致（都要手动启动）。
@@ -218,10 +242,10 @@ export const usePlayerStore = defineStore('player', {
   getters: {
     online: (s) => s.status === 'online',
     /** 正在播放的任务 id（播放页当前承载的那个）；空串 = 没有在播的东西 */
-    playingTaskId: (s) => (s.playing && s.sourceTaskId ? s.sourceTaskId : ''),
+    playingTaskId: (s) => (s.playing ? s.playbackDownloadId : ''),
     /** 当前允许下载的任务 id：播放中优先，其次手动启动的那个 */
     downloadSlotId(): string {
-      return this.playingTaskId || this.manualDownloadId
+      return this.playbackDownloadId || this.manualDownloadId
     },
     statusText: (s) => {
       if (s.mode === 'browser') return '浏览器调试模式'
@@ -301,6 +325,15 @@ export const usePlayerStore = defineStore('player', {
           if (prevStatus !== t.status) {
             this.pushLog('info', `任务更新：${t.id} → ${t.status}`)
           }
+          break
+        }
+        case RpcEvent.TasksRemoved: {
+          const removed = new Set((ev.params as { taskIds: string[] }).taskIds)
+          removedTasksRevision += 1
+          this.tasks = this.tasks.filter((task) => !removed.has(task.id))
+          for (const id of removed) this.markAutoPaused(id, false)
+          if (removed.has(this.manualDownloadId)) this.manualDownloadId = ''
+          if (removed.has(this.playbackDownloadId)) this.endPlayback()
           break
         }
         case RpcEvent.CoreLog: {
@@ -398,22 +431,16 @@ export const usePlayerStore = defineStore('player', {
       }
     },
 
-    /**
-     * 收敛到「只有 `keepId` 在下载」。
-     *
-     * `keepId` 不传时按 `downloadSlotId`（播放中 → 手动启动）判定。
-     * 显式传参是给起播用的：那一刻 `playing` 还没置真（要等 video 真的播起来），
-     * 靠 getter 会算出空槽，把正要播的任务自己停掉。
-     */
-    async enforceSingleDownload(keepId?: string): Promise<void> {
-      if (this.mode !== 'electron' || this.status !== 'online') return
-      const keep = keepId ?? this.downloadSlotId
-      const victims = this.tasks.filter((t) => t.status === 'downloading' && t.id !== keep)
+    /** 根据当前播放或手动下载的选择，暂停其他在跑的任务。 */
+    async enforceSingleDownload(): Promise<void> {
+      if (this.mode !== 'desktop' || this.status !== 'online') return
+      const victims = this.tasks.filter((t) => t.status === 'downloading' && t.id !== this.downloadSlotId)
       if (!victims.length) return
       let paused = 0
       for (const t of victims) {
+        if (t.id === this.downloadSlotId || this.tasks.find((task) => task.id === t.id)?.status !== 'downloading') continue
         try {
-          await this.rpc(RpcMethod.TaskPause, { taskId: t.id })
+          await this.rpc(RpcMethod.TaskPause, { taskId: t.id, automatic: true })
           this.markAutoPaused(t.id, true)
           paused += 1
         } catch (e) {
@@ -439,7 +466,16 @@ export const usePlayerStore = defineStore('player', {
         window.clearTimeout(stopReconcileTimer)
         stopReconcileTimer = null
       }
+      const previous = this.playbackDownloadId
+      this.playbackDownloadId = taskId
       this.manualDownloadId = ''
+      if (previous && previous !== taskId && this.tasks.some((task) => task.id === previous && task.status === 'downloading')) {
+        this.markAutoPaused(previous, true)
+      }
+      await this.publishPlaybackTask()
+      if (taskId !== this.playbackDownloadId) return
+      await this.enforceSingleDownload()
+      if (taskId !== this.playbackDownloadId) return
       const t = this.tasks.find((x) => x.id === taskId)
       if (t && (t.status === 'paused' || t.status === 'failed') && t.cacheMode !== 'online') {
         try {
@@ -450,7 +486,17 @@ export const usePlayerStore = defineStore('player', {
           this.pushLog('warn', `起播时未能启动任务下载：${cleanRpcMessage((e as Error).message)}`)
         }
       }
-      await this.enforceSingleDownload(taskId)
+      if (taskId !== this.playbackDownloadId) await this.enforceSingleDownload()
+    },
+
+    publishPlaybackTask(): Promise<void> {
+      playbackSync = playbackSync.then(async () => {
+        if (this.mode !== 'desktop' || !this.online) return
+        await this.rpc(RpcMethod.TaskSetPlayback, { taskId: this.playbackDownloadId || null })
+      }).catch((error: Error) => {
+        if (!error.message.includes('method not found')) this.pushLog('warn', `播放任务同步失败：${error.message}`)
+      })
+      return playbackSync
     },
 
     /** 用户手动「启动」：占住下载槽，其他下载中的任务让位（自动暂停） */
@@ -461,7 +507,7 @@ export const usePlayerStore = defineStore('player', {
       }
       // 播放优先：别的任务正在播时不吃掉它的下载槽 —— 否则画面缺分片卡住，
       // 而用户只会看到「点启动后视频卡了」。UI 上这颗按钮此刻也是禁用的。
-      const playing = this.playingTaskId
+      const playing = this.playbackDownloadId
       if (playing && playing !== taskId) {
         throw new Error('正在播放其他任务，播放结束后再启动该下载')
       }
@@ -480,6 +526,7 @@ export const usePlayerStore = defineStore('player', {
 
     /** 内核上线 / 播放状态变化后的对齐：刷新列表再收敛下载槽 */
     async reconcileDownloads(): Promise<void> {
+      await this.publishPlaybackTask()
       await this.refreshTasks().catch(() => {})
       await this.enforceSingleDownload()
     },
@@ -575,6 +622,24 @@ export const usePlayerStore = defineStore('player', {
       this.markPlayStart(t)
     },
 
+    async playSavedTask(t: Task): Promise<void> {
+      const request = ++savedPlaybackRequest
+      const sequence = this.playSeq
+      const attempt = mediaAttempt
+      const result = (await this.rpc(RpcMethod.TaskPreparePlayback, { taskId: t.id }).catch((error: Error) => {
+        if (error.message.includes('method not found')) return { task: t }
+        throw error
+      })) as PreparedTaskPlayback
+      if (request !== savedPlaybackRequest || sequence !== this.playSeq || attempt !== mediaAttempt) {
+        await this.reconcileDownloads()
+        return
+      }
+      const catalog = useCatalogStore()
+      const origin = catalog.restoreSavedTaskContext(result)
+      this.playTask(result.task)
+      void catalog.loadSavedTaskDetail(result.task, origin)
+    },
+
     /**
      * 起播打点：只做一件事——把「这一次起播」变成一个可观测事件。
      * 调用点必须是所有「真的开始播」的汇合处（playTask / createTask），
@@ -589,7 +654,7 @@ export const usePlayerStore = defineStore('player', {
 
     /** 任意公开 URL 直接起播（首页等跨页入口复用；与 catalog.playEpisode 同管线） */
     async playDirect(url: string, title: string) {
-      if (this.mode !== 'electron') {
+      if (this.mode !== 'desktop') {
         throw new Error('浏览器调试模式无内核，无法起播（请用 pnpm dev 启动桌面端）')
       }
       await this.rpc(RpcMethod.TaskCreate, {
@@ -680,7 +745,7 @@ export const usePlayerStore = defineStore('player', {
         this.markAutoPaused(taskId, false)
         return
       }
-      const playing = this.playingTaskId
+      const playing = this.playbackDownloadId
       if (playing && playing !== taskId) {
         await this.enforceSingleDownload()
         this.markAutoPaused(taskId, true)
@@ -749,17 +814,23 @@ export const usePlayerStore = defineStore('player', {
 
     /** mpv 播放（attach + loadfile；URL 需为本地代理地址） */
     async playMpv(url: string, startAt = 0): Promise<void> {
+      const attempt = mediaAttempt
       // 起播途中被切回 hls 内核时，这条流程不能再往下走：attach/loadfile 会把
       // 黑子窗口重新亮出来，而此后没有任何人负责藏它（历史黑屏的成因之一）。
       if (this.engine !== 'mpv') return
       this.playerError = ''
       await this.attachMpv()
-      if (this.engine !== 'mpv') return
+      if (this.engine !== 'mpv' || attempt !== mediaAttempt) return
       // loadfile 会把子窗口 show 出来 → 必须先把当前意图校准给内核：
       //  - 在别的页面上自动连播（surfaceWanted=false）不该把窗口弹出来盖住当前页；
       //  - 从「停止」状态再播（surfaceWanted=true）要能重新显示画面。
       await this.mpvPushSurface(this.surfaceWanted)
+      if (attempt !== mediaAttempt) return
+      mpvPreviousLoadId = this.mpvState?.loadId ?? 0
+      mpvPlaybackUrl = url
       await this.rpc(RpcMethod.MpvLoad, startAt > 0 ? { url, startAt } : { url })
+      if (attempt !== mediaAttempt) return
+      mpvLoadAttempt = attempt
       // P15：新 attach 的 mpv 实例 speed 归 1，载入后补一次倍速
       if (this.playbackRate !== 1) {
         await this.rpc(RpcMethod.MpvSet, { name: 'speed', value: String(this.playbackRate) }).catch(() => {})
@@ -767,19 +838,21 @@ export const usePlayerStore = defineStore('player', {
       const [tracks] = await Promise.all([
         this.rpc(RpcMethod.MpvTracklist) as Promise<{ tracks: MpvTrack[] }>
       ])
+      if (attempt !== mediaAttempt) return
       this.mpvTracks = tracks?.tracks ?? []
       this.playing = true
     },
 
     /** mpv 子窗口移动（CSS px × dpr = 物理像素） */
-    async mpvMoveRect(css: { left: number; top: number; width: number; height: number }) {
+    async mpvMoveRect(css: { left: number; top: number; width: number; height: number; clipBottom: number }) {
       if (!this.mpvReady) return
       const dpr = window.devicePixelRatio || 1
       await this.rpc(RpcMethod.MpvMove, {
         x: Math.round(css.left * dpr),
         y: Math.round(css.top * dpr),
         w: Math.round(css.width * dpr),
-        h: Math.round(css.height * dpr)
+        h: Math.round(css.height * dpr),
+        clipBottom: Math.round(css.clipBottom * dpr)
       })
     },
 
@@ -821,30 +894,48 @@ export const usePlayerStore = defineStore('player', {
       await this.rpc(RpcMethod.MpvSet, { name: prop, value: String(id) })
     },
 
-    async refreshTasks() {
+    async refreshTasks(): Promise<void> {
+      const revision = removedTasksRevision
       const res = (await this.rpc(RpcMethod.TaskList)) as { tasks: Task[] }
+      if (revision !== removedTasksRevision) return this.refreshTasks()
       this.tasks = res.tasks
     },
 
     async play(video: HTMLVideoElement, startAt = 0) {
+      this.flushWatchProgress()
+      watchSession = undefined
+      const attempt = ++mediaAttempt
       this.playerError = ''
       const src = this.url.trim()
       if (!src) {
         this.playerError = '请输入播放地址'
         return
       }
+      if (this.sourceTaskId && this.mode === 'desktop') {
+        watchSession = {
+          taskId: this.sourceTaskId, attempt, video: this.engine === 'hls' ? video : undefined,
+          duration: 0, ranges: [], sentAt: -Infinity, sentRanges: ''
+        }
+      }
+      if (this.sourceTaskId && (this.playbackDownloadId !== this.sourceTaskId || stopReconcileTimer !== null)) {
+        void this.syncDownloadSlotForPlayback(this.sourceTaskId)
+      }
       // P3：libmpv 内核（URL 已是本地代理地址，mpv 直连即可，MP4 /file 同样支持 Range）
       if (this.engine === 'mpv') {
+        this.playing = false
         const ok = await this.probeMpv()
+        if (attempt !== mediaAttempt) return
         if (!ok) {
           this.playerError = 'libmpv 不可用（未找到 libmpv-2.dll），请切回 hls.js 内核'
+          this.endPlayback()
           return
         }
         try {
           await this.playMpv(src, startAt)
         } catch (e) {
+          if (attempt !== mediaAttempt) return
           this.playerError = `mpv 播放失败：${(e as Error).message}`
-          this.playing = false
+          this.endPlayback()
         }
         return
       }
@@ -857,14 +948,15 @@ export const usePlayerStore = defineStore('player', {
         // 网页 URL），浏览器只会静默失败，而下面又把 playing 置真 ——
         // 表现为「黑屏、没有画面、也没有任何报错」，最容易被当成播放器坏了。
         if (!looksLikeDirectMedia(src)) {
-          this.playing = false
+          this.endPlayback()
           this.playerError = '该地址不是可直接播放的媒体直链（需要 m3u8 / mp4，或先经解析拿到直链）'
           return
         }
         video.src = src
         this.playing = true
         void video.play().catch((e: unknown) => {
-          this.playing = false
+          if (attempt !== mediaAttempt) return
+          this.endPlayback()
           this.playerError = `播放失败：${(e as Error)?.message || '该地址无法解码'}`
         })
         return
@@ -875,7 +967,12 @@ export const usePlayerStore = defineStore('player', {
         hls.loadSource(src)
         hls.attachMedia(video)
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          void video.play().catch(() => {})
+          if (attempt !== mediaAttempt) return
+          void video.play().catch((error: Error) => {
+            if (attempt !== mediaAttempt || error.name === 'AbortError') return
+            this.playerError = `播放失败：${error.message}`
+            this.endPlayback()
+          })
           this.playing = true
         })
         // fatal 错误 hls.js 自己不会恢复，必须显式 startLoad / recoverMediaError，
@@ -884,7 +981,7 @@ export const usePlayerStore = defineStore('player', {
         let netRetry = 0
         let mediaRetry = 0
         hls.on(Hls.Events.ERROR, (_evt, data) => {
-          if (!data.fatal) return
+          if (!data.fatal || attempt !== mediaAttempt) return
           if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetry < 2) {
             netRetry++
             this.pushLog('warn', `播放清单/分片拉取失败（${data.details}），${netRetry}s 后重试 ${netRetry}/2`)
@@ -899,7 +996,7 @@ export const usePlayerStore = defineStore('player', {
             hls.recoverMediaError()
             return
           }
-          this.playing = false
+          this.endPlayback()
           this.playerError = describeHlsError(data.type, data.details)
         })
       } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
@@ -909,6 +1006,7 @@ export const usePlayerStore = defineStore('player', {
         this.playing = true
       } else {
         this.playerError = '当前环境不支持 HLS 播放'
+        this.endPlayback()
       }
     },
 
@@ -933,6 +1031,8 @@ export const usePlayerStore = defineStore('player', {
     },
 
     stop(video?: HTMLVideoElement) {
+      this.pendingPlay = false
+      this.flushWatchProgress()
       destroyHls()
       if (video) {
         video.pause()
@@ -945,6 +1045,90 @@ export const usePlayerStore = defineStore('player', {
         this.mpvState = null
         this.mpvTracks = []
       }
+      this.endPlayback()
+    },
+
+    notifyPlaybackStarted(): void {
+      const attempt = mediaAttempt
+      const taskId = this.playingTaskId
+      if (this.mode !== 'desktop' || !this.online || !taskId || taskId !== this.sourceTaskId) return
+      if (this.engine === 'mpv' && mpvLoadAttempt !== attempt) return
+      if (playbackStartAttempt === attempt) return
+      playbackStartAttempt = attempt
+      void playbackSync.then(async () => {
+        if (attempt !== mediaAttempt || this.playingTaskId !== taskId) return
+        await this.rpc(RpcMethod.TaskPlaybackStarted, { taskId })
+      }).catch((error: Error) => {
+        this.pushLog('warn', `预缓存恢复失败：${error.message}`)
+      })
+    },
+
+    isCurrentMpvPlayback(state: MpvState): boolean {
+      return this.engine === 'mpv' && mpvLoadAttempt === mediaAttempt &&
+        state.loadId !== mpvPreviousLoadId && state.mediaPath === mpvPlaybackUrl
+    },
+
+    observeMpvWatchProgress(state: MpvState): void {
+      const session = watchSession
+      if (!session || session.attempt !== mediaAttempt || session.taskId !== this.sourceTaskId ||
+          !this.isCurrentMpvPlayback(state)) return
+      const duration = state.duration ?? 0
+      const position = state.timePos
+      if (position == null || !Number.isFinite(position) || !Number.isFinite(duration) || duration <= 0 || state.lastError || state.seeking) {
+        session.anchor = undefined
+        return
+      }
+      const at = performance.now()
+      const prev = session.anchor
+      session.duration = duration
+      session.anchor = state.playing && !state.pause && !state.eof ? { position, at, seekId: state.seekId } : undefined
+      if (!prev || prev.seekId !== state.seekId) {
+        if (state.eof || state.pause) this.flushWatchProgress()
+        return
+      }
+
+      // A seek changes seekId even when its jump would fit within the sample interval.
+      const advanceLimit = (at - prev.at) / 1000 * this.playbackRate + 0.4
+      const end = state.eof && duration - prev.position <= advanceLimit ? duration : position
+      if (end > prev.position && end - prev.position <= advanceLimit) {
+        const last = session.ranges.at(-1)
+        if (last && last[1] === prev.position) last[1] = end
+        else session.ranges.push([prev.position, end])
+        if (session.ranges.length > 512) session.ranges.shift()
+      }
+      this.flushWatchProgress(state.eof || state.pause)
+    },
+
+    flushWatchProgress(force = true): void {
+      const session = watchSession
+      if (!session || session.attempt !== mediaAttempt || !this.online) return
+      const at = performance.now()
+      if (!force && at - session.sentAt < WATCH_REPORT_MS) return
+      const video = session.video
+      if (video && playbackStartAttempt === session.attempt && Number.isFinite(video.duration) && video.duration > 0) {
+        session.duration = video.duration
+        session.ranges = []
+        const played = video.played
+        for (let i = Math.max(0, played.length - 512); i < played.length; i += 1) {
+          session.ranges.push([played.start(i), played.end(i)])
+        }
+      }
+      if (!session.ranges.length || session.duration <= 0) return
+      const signature = JSON.stringify([session.duration, session.ranges])
+      if (signature === session.sentRanges) return
+      session.sentRanges = signature
+      session.sentAt = at
+      const ranges = session.ranges.map(([start, end]): [number, number] => [start, end])
+      void this.rpc(RpcMethod.TaskPlaybackProgress, { taskId: session.taskId, durationSec: session.duration, ranges }).catch((error: Error) => {
+        if (session.sentRanges === signature) session.sentRanges = ''
+        this.pushLog('warn', `观看区间保存失败：${error.message}`)
+      })
+    },
+
+    endPlayback(): void {
+      this.flushWatchProgress()
+      watchSession = undefined
+      mediaAttempt += 1
       this.playing = false
       // P40：停播 → 它不再是「播放中」，按策略自动暂停。
       // 但 switchEngine 是 stop→立刻重播，中间必然经过这里：延迟一拍再判定，
@@ -958,7 +1142,12 @@ export const usePlayerStore = defineStore('player', {
       stopReconcileTimer = window.setTimeout(() => {
         stopReconcileTimer = null
         if (this.playing) return
-        void this.enforceSingleDownload('')
+        const previous = this.playbackDownloadId
+        this.playbackDownloadId = ''
+        if (previous && this.tasks.some((task) => task.id === previous && task.status === 'downloading')) {
+          this.markAutoPaused(previous, true)
+        }
+        void this.publishPlaybackTask().then(() => this.enforceSingleDownload())
       }, 1500)
     }
   }

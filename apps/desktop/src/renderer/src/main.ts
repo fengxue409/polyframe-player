@@ -1,18 +1,24 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
+import '@arco-design/web-vue/es/button/style/css.js'
+import '@arco-design/web-vue/es/input/style/css.js'
+import '@arco-design/web-vue/es/progress/style/css.js'
+import '@arco-design/web-vue/es/spin/style/css.js'
+import '@arco-design/web-vue/es/tooltip/style/css.js'
+import { connectDesktop } from './lib/desktop'
 import App from './App.vue'
 import { useCatalogStore } from './stores/catalog'
 import { useHistoryStore } from './stores/history'
 import { useMagnetStore } from './stores/magnet'
 import { usePlayerStore } from './stores/player'
 
+connectDesktop()
 const pinia = createPinia()
 createApp(App).use(pinia).mount('#app')
 
 // 仅用于 UI 快照脚本（ui-snapshot.mjs + PF_UITEST=1）：详情弹层、磁力任务行、调试抽屉、
 // 播放历史都依赖内核数据，浏览器调试模式下列表永远是空的，只能把 store 暴露出去喂假数据。
-// 桌面端加载的是 file://.../index.html，不带 ?uitest，这段不会执行。
-if (location.search.includes('uitest')) {
+if (import.meta.env.DEV && location.search.includes('uitest')) {
   const w = window as unknown as Record<string, unknown>
   w.__pfCatalog = useCatalogStore(pinia)
   w.__pfMagnet = useMagnetStore(pinia)

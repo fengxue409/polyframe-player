@@ -71,14 +71,41 @@ fn nonempty(s: &str) -> Option<String> {
     if t.is_empty() { None } else { Some(t.to_string()) }
 }
 
-/// 出厂源站播种：仅当 catalog_sources 表为空时（用户删光后不被强制复活）
+/// 新安装载入全部预设。升级时只补充这一版新增的源站。
 pub fn ensure_builtin_sources(store: &pf_engine::CacheStore) {
-    let Ok(existing) = store.list_catalog_sources() else { return };
-    if !existing.is_empty() {
+    const PRESET_VERSION_KEY: &str = "catalog.presets_version";
+    let version = store
+        .setting_get(PRESET_VERSION_KEY)
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or_default();
+    if version >= presets::PRESET_VERSION {
         return;
     }
-    for (name, api) in presets::PRESETS {
-        let _ = store.insert_catalog_source(&rand_id(), name, api, true, true);
+    let Ok(existing) = store.list_catalog_sources() else {
+        return;
+    };
+    let fresh = existing.is_empty() && version == 0;
+    let have: HashSet<_> = existing.iter()
+        .map(|site| normalize_api(&site.api).to_ascii_lowercase())
+        .collect();
+    let additions: Vec<_> = if fresh {
+        presets::all().collect()
+    } else {
+        presets::V3_ADDITIONS.to_vec()
+    };
+    for (name, api) in additions {
+        if have.contains(&api.to_ascii_lowercase()) {
+            continue;
+        }
+        if let Err(error) = store.insert_catalog_source(&rand_id(), name, api, true, true) {
+            if !matches!(store.get_catalog_source_by_api(api), Ok(Some(_))) {
+                eprintln!("[catalog] 补充预设源失败 {name}: {error}");
+                return;
+            }
+        }
+    }
+    if let Err(error) = store.setting_set(PRESET_VERSION_KEY, &presets::PRESET_VERSION.to_string()) {
+        eprintln!("[catalog] 保存预设源版本失败: {error}");
     }
 }
 
@@ -509,6 +536,24 @@ struct Acc {
     entries: Vec<EntryRef>,
 }
 
+fn work_kind(type_name: &str) -> &str {
+    if ["动漫", "動漫", "动画", "動畫"].iter().any(|label| type_name.contains(label)) {
+        "anime"
+    } else if type_name.contains("综艺") || type_name.contains("綜藝") {
+        "show"
+    } else if type_name.contains("电影") || type_name.contains("電影") || type_name.ends_with('片') {
+        "movie"
+    } else if type_name.contains('剧') || type_name.contains('劇') {
+        "tv"
+    } else {
+        ""
+    }
+}
+
+fn item_key(item: &CmsVodItem) -> String {
+    format!("{}|{}", cms::aggregate_key(&item.vod_name, &item.vod_year), work_kind(&item.type_name))
+}
+
 /// 服务端筛选条件（维度之间是「与」，每个维度内部单选；地区支持别名 OR）
 #[derive(Default, Clone)]
 struct Filters {
@@ -546,12 +591,13 @@ fn accumulate(
         if !f.category.is_empty() && !cms::category_matches(&item.type_name, &f.category) {
             continue;
         }
-        if !f.year.is_empty() && item.vod_year.trim() != f.year {
+        let normalized_year = cms::normalize_year(&item.vod_year);
+        if !f.year.is_empty() && normalized_year != f.year {
             continue;
         }
         // 「更早」：年份解析不出的一律不命中（宁可少给，也不把无年份条目混进来）
         if let Some(before) = f.year_before {
-            match item.vod_year.trim().parse::<u32>() {
+            match normalized_year.parse::<u32>() {
                 Ok(y) if y < before => {}
                 _ => continue,
             }
@@ -559,9 +605,9 @@ fn accumulate(
         if !f.area.is_empty() && !cms::area_matches(&item.vod_area, &f.area) {
             continue;
         }
-        let year = nonempty(&item.vod_year);
-        let key = cms::aggregate_key(&item.vod_name, item.vod_year.trim());
-        let acc = map.entry(key.clone()).or_insert_with(|| Acc {
+        let year = nonempty(&normalized_year);
+        let key = item_key(&item);
+        let acc = map.entry(key).or_insert_with(|| Acc {
             name: item.vod_name.clone(),
             year: year.clone(),
             type_name: nonempty(&item.type_name),
@@ -597,7 +643,6 @@ fn accumulate(
         if let Some(s) = cms::parse_score(&item.vod_score) {
             acc.site_score = Some(acc.site_score.map_or(s, |cur| cur.max(s)));
         }
-        acc.hits = acc.hits.saturating_add(cms::parse_hits(&item.vod_hits));
         if item.vod_time > acc.vod_time {
             acc.vod_time = item.vod_time.clone();
         }
@@ -609,6 +654,7 @@ fn accumulate(
                 .iter()
                 .any(|e| e.source_id.as_deref() == Some(source_id) && e.vod_id == item.vod_id);
         if !dup {
+            acc.hits = acc.hits.saturating_add(cms::parse_hits(&item.vod_hits));
             acc.entries.push(EntryRef {
                 source_id: Some(source_id.to_string()),
                 site_name: site_name.to_string(),
@@ -620,7 +666,51 @@ fn accumulate(
     }
 }
 
+/// Fill missing year or category only when the available records identify one compatible work.
+fn coalesce_catalog(map: &mut std::collections::BTreeMap<String, Acc>) {
+    let mut by_title = std::collections::BTreeMap::<&str, Vec<(&str, &str, &str)>>::new();
+    for key in map.keys() {
+        let mut fields = key.split('|');
+        if let (Some(title), Some(year), Some(kind)) = (fields.next(), fields.next(), fields.next()) {
+            by_title.entry(title).or_default().push((key, year, kind));
+        }
+    }
+    let mut moves = Vec::new();
+    for entries in by_title.values() {
+        for &(key, year, kind) in entries {
+            if !year.is_empty() && !kind.is_empty() { continue; }
+            let mut candidates = entries.iter().filter(|&&(other, next_year, next_kind)| {
+                other != key && (year.is_empty() || next_year.is_empty() || year == next_year)
+                    && (kind.is_empty() || next_kind.is_empty() || kind == next_kind)
+            });
+            if let (Some(&(target, next_year, next_kind)), None) = (candidates.next(), candidates.next()) {
+                let keeps_identity = (year.is_empty() || year == next_year) && (kind.is_empty() || kind == next_kind);
+                let adds_identity = (year.is_empty() && !next_year.is_empty()) || (kind.is_empty() && !next_kind.is_empty());
+                if keeps_identity && adds_identity { moves.push((key.to_string(), target.to_string())); }
+            }
+        }
+    }
+    for (from, to) in moves {
+        let Some(extra) = map.remove(&from) else { continue };
+        let Some(acc) = map.get_mut(&to) else { map.insert(from, extra); continue };
+        acc.poster = acc.poster.take().or(extra.poster);
+        acc.remarks = acc.remarks.take().or(extra.remarks);
+        acc.area = acc.area.take().or(extra.area);
+        if let Some(s) = extra.score { acc.score = Some(acc.score.map_or(s, |current| current.max(s))); }
+        if let Some(s) = extra.site_score { acc.site_score = Some(acc.site_score.map_or(s, |current| current.max(s))); }
+        acc.vod_time = acc.vod_time.clone().max(extra.vod_time);
+        acc.hits = acc.hits.saturating_add(extra.hits);
+        for entry in extra.entries {
+            if !acc.entries.iter().any(|old| old.api == entry.api && old.vod_id == entry.vod_id) {
+                acc.entries.push(entry);
+            }
+        }
+    }
+}
+
 fn acc_to_card(key: String, a: Acc) -> Card {
+    let key = key.strip_suffix("|movie").map(str::to_string).unwrap_or(key);
+    let source_count = a.entries.iter().map(|entry| &entry.api).collect::<HashSet<_>>().len() as u32;
     Card {
         key,
         name: a.name,
@@ -635,7 +725,7 @@ fn acc_to_card(key: String, a: Acc) -> Card {
         score: a.score,
         site_score: a.site_score,
         hits: a.hits,
-        source_count: a.entries.len() as u32,
+        source_count,
         entries: a.entries,
     }
 }
@@ -666,7 +756,7 @@ async fn add_similar_titles(
             if item.vod_id.is_empty() || matcher.rank(&item.vod_name) == SearchMatch::Other {
                 return false;
             }
-            let key = cms::aggregate_key(&item.vod_name, item.vod_year.trim());
+            let key = item_key(item);
             !map.get(&key).is_some_and(|acc| {
                 acc.entries.iter().any(|e| {
                     e.source_id.as_deref() == Some(source.id.as_str()) && e.vod_id == item.vod_id
@@ -778,10 +868,8 @@ pub async fn handle(
                 Err(e) => return Some(error_response(id, -32000, &e)),
             };
             let have: HashSet<String> = rows.iter().map(|s| s.api.to_lowercase()).collect();
-            let total = presets::PRESETS.len();
             let mut installed = 0usize;
-            let list: Vec<Value> = presets::PRESETS
-                .iter()
+            let list: Vec<Value> = presets::all()
                 .map(|(name, api)| {
                     let api = normalize_api(api);
                     let has = have.contains(&api.to_lowercase());
@@ -793,7 +881,7 @@ pub async fn handle(
                 .collect();
             Ok(json!({
                 "version": presets::PRESET_VERSION,
-                "total": total,
+                "total": list.len(),
                 "installed": installed,
                 "presets": list,
             }))
@@ -992,6 +1080,7 @@ pub async fn handle(
                     add_similar_titles(store, &policy, &sources, matcher, &mut map).await;
                 }
             }
+            coalesce_catalog(&mut map);
             let mut cards: Vec<Card> = map.into_iter().map(|(key, a)| {
                 let mut card = acc_to_card(key, a);
                 card.search_match = matcher.as_ref().map(|m| m.rank(&card.name));
@@ -1112,6 +1201,7 @@ pub async fn handle(
                 pages_fetched += 1;
                 pg_cur += 1;
             }
+            coalesce_catalog(&mut map);
             let mut cards: Vec<Card> =
                 map.into_iter().map(|(key, a)| acc_to_card(key, a)).collect();
             // 覆盖率统计在**评分/收录站数过滤前**算：UI 要据此提示「本批只有 12 部有豆瓣评分」，

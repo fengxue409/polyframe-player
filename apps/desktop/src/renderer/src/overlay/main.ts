@@ -17,6 +17,7 @@
 import type { DanmakuItem } from '@polyframe/shared'
 import { DanmakuEngine } from '../danmaku/engine'
 import { MpvInterpolatedClock } from '../danmaku/clock'
+import { connectDesktop } from '../lib/desktop'
 
 interface OverlayRect {
   left: number
@@ -44,6 +45,7 @@ interface PolyframeOverlayApi {
   onEvent(cb: (ev: { method?: string; params?: unknown }) => void): () => void
 }
 
+connectDesktop()
 const api = (window as unknown as { polyframe?: PolyframeOverlayApi }).polyframe
 
 const canvas = document.getElementById('dm-canvas') as HTMLCanvasElement | null

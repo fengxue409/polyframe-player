@@ -1,4 +1,4 @@
-//! Update the installed or portable application after Electron exits.
+//! Update the installed or portable application after the desktop app exits.
 
 #[cfg(windows)]
 mod windows {
@@ -106,7 +106,7 @@ mod windows {
             if !target.exists() && backup.exists() {
                 fs::rename(&backup, target)?;
             }
-            // The NSIS parent may still be exiting when Electron has closed.
+            // The NSIS launcher can still be exiting after the desktop app closes.
             if Instant::now() >= deadline
                 || !matches!(error.raw_os_error(), Some(5 | 32 | 33 | 1224))
             {
@@ -128,7 +128,7 @@ mod windows {
         let mut destination = OsString::from("/D=");
         destination.push(directory);
         let status = Command::new(setup)
-            .args(["/S", "--updated"])
+            .args(["/S", "/UPDATE", "--updated"])
             .raw_arg(destination)
             .current_dir(directory)
             .status()?;

@@ -104,8 +104,7 @@ const favItems = computed(() => catalog.favorites)
 /**
  * P33 视频维度聚合：同一部片的多条任务（多集 / 多线路）并到一张卡。
  *
- * 归属证据见 `lib/video-groups.ts`：收藏剧集 URL 精确命中 > 收藏名完全相同 >
- * 播放历史 > 集数目录 > 独立。缩略图由各片源封面归并去重而来。
+ * 使用任务保存的剧集归属、收藏和播放记录，识别不同片源下的同一作品。
  */
 const groups = computed<VideoGroup[]>(() =>
   buildVideoGroups({
@@ -263,7 +262,7 @@ function displayTitle(g: VideoGroup): string {
 
 function playGroup(g: VideoGroup): void {
   const t = primaryTask(g)
-  if (t) store.playTask(t)
+  if (t) onPlay(t)
 }
 
 /** 组内总进度：用于多任务组显示一条汇总进度条 */
@@ -352,7 +351,7 @@ function titleOf(t: Task): string {
   return t.title || t.url
 }
 function onPlay(t: Task): void {
-  store.playTask(t)
+  void store.playSavedTask(t).catch((error: Error) => notify(error.message))
 }
 
 /** 正在执行删除的任务 id（按钮转圈 / 禁用） */

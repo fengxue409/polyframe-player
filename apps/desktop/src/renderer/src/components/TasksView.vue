@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { CacheMode, Task } from '@polyframe/shared'
 import { usePlayerStore } from '../stores/player'
+import { buildVideoGroups } from '../lib/video-groups'
 import CleanupDialog from './CleanupDialog.vue'
 import CleanupMenu from './CleanupMenu.vue'
 import {
@@ -25,9 +26,26 @@ import {
 
 const store = usePlayerStore()
 /** 新建在前 */
-const sorted = computed(() => [...store.tasks].sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1)))
+const sorted = computed(() => [...store.tasks].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id)))
 /** 行级操作中的任务 id，或批量清理时的哨兵值 'cleanup' */
 const busy = ref('')
+const actionError = ref('')
+const now = ref(Date.now())
+const retentionTimer = window.setInterval(() => { now.value = Date.now() }, 30_000)
+onMounted(() => { if (store.online) void store.refreshTasks().catch(() => {}) })
+onBeforeUnmount(() => window.clearInterval(retentionTimer))
+
+const seriesByTask = computed(() => {
+  const index = new Map<string, { key: string; title: string }>()
+  const works = buildVideoGroups({ tasks: sorted.value, favorites: [], sourcesByFav: {}, history: [] })
+  for (const work of works) {
+    if (work.tasks.length < 2) continue
+    for (const task of work.tasks) index.set(task.id, work)
+  }
+  return index
+})
+
+const openSeries = ref<Record<string, boolean>>({})
 
 /**
  * 分组展示（P40）：分组决定徽章文案与可点动作，两者必须同源，
@@ -43,7 +61,17 @@ const groups = computed(() => {
     failed: []
   }
   for (const t of sorted.value) buckets[taskGroupOf(t, store.playingTaskId)].push(t)
-  return TASK_GROUPS.map((g) => ({ ...g, tasks: buckets[g.key] }))
+  return TASK_GROUPS.map((g) => {
+    const tasks = buckets[g.key]
+    const blocks = new Map<string, { key: string; title: string; tasks: Task[] }>()
+    for (const task of tasks) {
+      const work = seriesByTask.value.get(task.id)
+      const key = g.key + ':' + (work?.key ?? 'task:' + task.id)
+      if (!blocks.has(key)) blocks.set(key, { key, title: work?.title ?? '', tasks: [] })
+      blocks.get(key)!.tasks.push(task)
+    }
+    return { ...g, tasks, blocks: [...blocks.values()] }
+  })
 })
 /** 只渲染有内容的分组（空组不占版面，但顶部摘要仍然列出 0） */
 const shownGroups = computed(() => groups.value.filter((g) => g.tasks.length > 0))
@@ -61,8 +89,8 @@ function pruneSelection(): void {
   if (!selectMode.value) return
   const keep = new Set(visibleTasks.value.map((t) => t.id))
   const next: Record<string, boolean> = {}
-  for (const id of Object.keys(selected.value)) if (keep.has(id)) next[id] = true
-  selected.value = next
+  for (const [id, checked] of Object.entries(selected.value)) if (checked && keep.has(id)) next[id] = true
+  if (Object.keys(selected.value).length !== Object.keys(next).length) selected.value = next
 }
 function pickGroup(key: TaskGroupKey): void {
   groupFilter.value = groupFilter.value === key ? '' : key
@@ -99,7 +127,7 @@ function statusText(t: Task): string {
 }
 /** 有别的任务在播 → 下载槽被占，不能再启动别的任务（否则两边都卡） */
 function slotBusyFor(t: Task): string {
-  const p = store.playingTaskId
+  const p = store.playbackDownloadId
   return p && p !== t.id ? (store.tasks.find((x) => x.id === p)?.title ?? '其他任务') : ''
 }
 /**
@@ -147,28 +175,33 @@ function progressLabel(t: Task): string {
   const size = mb >= 1 ? `${mb.toFixed(1)}MB` : `${Math.round((t.bytesDone ?? 0) / 1024)}KB`
   return `${t.segDone ?? 0}/${t.segTotal} · ${size}`
 }
-function retainLabel(t: Task): string {
-  if (!t.retainUntil) return '—'
-  const ms = new Date(t.retainUntil).getTime() - Date.now()
-  if (ms <= 0) return '待清理'
-  const h = ms / 3600000
-  if (h < 1) return `${Math.max(1, Math.round(ms / 60000))} 分钟`
-  if (h < 48) return `${Math.round(h)} 小时`
-  return `${Math.round(h / 24)} 天`
-}
+const retainFormat = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+})
+const deadlines = computed(() => new Map(sorted.value.flatMap((task) => {
+  const ms = Date.parse(task.retainUntil ?? '')
+  if (!Number.isFinite(ms)) return []
+  const remaining = ms - now.value
+  const inUse = task.id === store.playingTaskId || task.status === 'downloading' || task.status === 'probing'
+  const state = remaining <= 0 ? (inUse ? 'protected' : 'expired') : remaining <= 86_400_000 ? 'soon' : ''
+  return [[task.id, { label: retainFormat.format(ms), state }]] as const
+})))
 
 async function run(id: string, fn: () => Promise<void>): Promise<void> {
+  if (busy.value) return
   busy.value = id
+  actionError.value = ''
   try {
     await fn()
   } catch (e) {
-    store.pushLog('error', (e as Error).message)
+    actionError.value = (e as Error).message
+    store.pushLog('error', actionError.value)
   } finally {
     busy.value = ''
   }
 }
 function onPlay(t: Task): void {
-  store.playTask(t)
+  void run(t.id, () => store.playSavedTask(t))
 }
 function onPause(t: Task): void {
   void run(t.id, () => store.pauseTask(t.id))
@@ -198,9 +231,14 @@ function onExport(t: Task): void {
   })
 }
 function onSetCacheMode(t: Task, ev: Event): void {
-  const mode = (ev.target as HTMLSelectElement).value as CacheMode
+  const input = ev.target as HTMLSelectElement
+  const mode = input.value as CacheMode
   if (mode === t.cacheMode) return
-  void run(t.id, () => store.setCacheMode(t.id, mode))
+  void run(t.id, async () => {
+    try { await store.setCacheMode(t.id, mode) } finally {
+      input.value = store.tasks.find((task) => task.id === t.id)?.cacheMode ?? t.cacheMode
+    }
+  })
 }
 function onRefresh(): void {
   void run('refresh', () => store.refreshTasks())
@@ -227,7 +265,10 @@ function toggleSelectMode(): void {
   if (!selectMode.value) selected.value = {}
 }
 function toggleOne(id: string): void {
-  selected.value = { ...selected.value, [id]: !selected.value[id] }
+  const next = { ...selected.value }
+  if (next[id]) delete next[id]
+  else next[id] = true
+  selected.value = next
 }
 function toggleAll(): void {
   if (allSelected.value) {
@@ -324,26 +365,25 @@ const dialogSub = computed(() => {
 
 async function runPending(): Promise<void> {
   const p = pending.value
-  if (!p || busy.value === 'cleanup') return
+  if (!p || busy.value) return
   busy.value = 'cleanup'
+  actionError.value = ''
   try {
+    const result = p.kind === 'delete' ? await store.deleteTasks(p.ids) : await store.purgeTasks(p.ids)
     if (p.kind === 'delete') {
-      const r = await store.deleteTasks(p.ids)
-      const done = r.deleted ?? p.ids.length
-      store.pushLog(
-        'info',
-        `已清理 ${done} 个任务，释放 ${fmtBytes(r.freedBytes)}${
-          r.failed?.length ? `（${r.failed.length} 个已不存在）` : ''
-        }`
-      )
+      store.pushLog('info', `已清理 ${result.deleted ?? 0} 个任务，释放 ${fmtBytes(result.freedBytes)}`)
     } else {
-      const r = await store.purgeTasks(p.ids)
-      store.pushLog('info', `已清空 ${r.purged ?? p.ids.length} 个任务的缓存，释放 ${fmtBytes(r.freedBytes)}`)
+      store.pushLog('info', `已清空 ${result.purged ?? 0} 个任务的缓存，释放 ${fmtBytes(result.freedBytes)}`)
+    }
+    if (result.failed?.length) {
+      const reason = [...new Set(result.failed.map(({ error }) => error))].slice(0, 3).join('、')
+      actionError.value = `${result.failed.length} 个任务处理失败（${reason}）`
     }
     selected.value = {}
     pending.value = null
   } catch (e) {
-    store.pushLog('error', `清理失败：${(e as Error).message}`)
+    actionError.value = `清理失败：${(e as Error).message}`
+    store.pushLog('error', actionError.value)
   } finally {
     busy.value = ''
   }
@@ -356,6 +396,7 @@ watch(
     if (n === 0 && selectMode.value) toggleSelectMode()
   }
 )
+watch(visibleTasks, pruneSelection)
 </script>
 
 <template>
@@ -364,14 +405,14 @@ watch(
       <div class="page-head-text">
         <h2>任务（{{ store.tasks.length }}）</h2>
         <p>
-          按状态分组，点顶部分组可只看那一组；同一时刻只有「播放中」或手动启动的那一个任务在下载。暂停后不会自动恢复，需点「启动」。
+          点击状态筛选任务。切换或结束播放后，旧任务的下载会暂停。
         </p>
       </div>
       <div class="head-actions">
         <CleanupMenu
           v-if="sorted.length"
           :items="ruleItems"
-          :disabled="busy === 'cleanup'"
+          :disabled="!!busy"
           @select="onRule"
         />
         <button
@@ -382,11 +423,12 @@ watch(
         >
           {{ selectMode ? '退出选择' : '选择' }}
         </button>
-        <button class="btn ghost sm" :disabled="busy === 'refresh' || !store.online" @click="onRefresh">
+        <button class="btn ghost sm" :disabled="!!busy || !store.online" @click="onRefresh">
           刷新列表
         </button>
       </div>
     </div>
+    <p v-if="actionError" class="task-action-error" role="alert">{{ actionError }}</p>
 
     <!-- 选择态工具条：勾选后才有意义，平时不占位置 -->
     <div v-if="selectMode" class="sel-bar">
@@ -401,7 +443,7 @@ watch(
       <div class="sel-actions">
         <button
           class="mini"
-          :disabled="!selectedIds.length || busy === 'cleanup'"
+          :disabled="!selectedIds.length || !!busy"
           title="只删分片，任务记录保留"
           @click="askPurge(selectedTasks)"
         >
@@ -409,7 +451,7 @@ watch(
         </button>
         <button
           class="mini danger"
-          :disabled="!selectedIds.length || busy === 'cleanup'"
+          :disabled="!selectedIds.length || !!busy"
           title="任务记录与分片一起删除"
           @click="askDelete(selectedTasks)"
         >
@@ -442,7 +484,7 @@ watch(
 
     <section class="card">
       <div v-if="sorted.length" class="table-wrap">
-        <table>
+        <table :class="{ 'is-selecting': selectMode }" role="table" aria-label="任务列表">
           <thead>
             <tr>
               <th v-if="selectMode" class="col-check"></th>
@@ -455,19 +497,37 @@ watch(
               <th class="col-ops">操作</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody role="rowgroup">
             <template v-for="g in visibleGroups" :key="g.key">
-              <tr class="grp-row" :class="`g-${g.key}`">
-                <td :colspan="colCount">
+              <tr class="grp-row" :class="`g-${g.key}`" role="row">
+                <td :colspan="colCount" role="cell">
                   <span class="gl-dot"></span>
                   <b class="grp-name">{{ g.label }}</b>
                   <span class="grp-count">{{ g.tasks.length }}</span>
                   <span class="grp-rule">{{ g.rule }}</span>
                 </td>
               </tr>
+              <template v-for="block in g.blocks" :key="block.key">
+              <tr v-if="block.tasks.length > 1" class="series-row">
+                <td :colspan="colCount">
+                  <button
+                    type="button"
+                    class="mini series-toggle"
+                    :aria-expanded="selectMode || !!openSeries[block.key]"
+                    :disabled="selectMode"
+                    @click="openSeries[block.key] = !openSeries[block.key]"
+                  >
+                    <span aria-hidden="true">{{ selectMode || openSeries[block.key] ? '▾' : '▸' }}</span>
+                    <span class="series-title" :title="block.title">{{ block.title }}</span>
+                    <span class="dim">{{ block.tasks.length }} 条任务</span>
+                  </button>
+                </td>
+              </tr>
               <tr
-                v-for="t in g.tasks"
+                v-for="t in (block.tasks.length === 1 || selectMode || openSeries[block.key] ? block.tasks : [])"
                 :key="t.id"
+                class="task-row"
+                role="row"
                 :class="{ picked: selectMode && selected[t.id] }"
                 @click="selectMode && toggleOne(t.id)"
               >
@@ -480,7 +540,7 @@ watch(
                   />
                 </td>
                 <td class="col-task">
-                  <div class="task-title" :title="t.url">{{ titleOf(t) }}</div>
+                  <div class="task-title" :title="titleOf(t)">{{ titleOf(t) }}</div>
                   <div class="task-id mono" :title="t.url">{{ t.id }}</div>
                 </td>
                 <td class="col-status">
@@ -494,14 +554,14 @@ watch(
                   </template>
                   <span v-else class="dim">—</span>
                 </td>
-                <td class="mono col-speed">{{ fmtSpeed(t.speedBps) }}</td>
-                <td class="col-mode">
+                <td class="mono col-speed"><span class="compact-field">速度 </span>{{ fmtSpeed(t.speedBps) }}</td>
+                <td class="col-mode" @click.stop>
                   <select
                     class="mode-select inline"
                     :class="cacheModeClass[t.cacheMode]"
                     :value="t.cacheMode"
-                    title="切换缓存模式（切到有预取的档位＝立即启动下载）"
-                    :disabled="busy === t.id"
+                    title="切换缓存模式，已暂停的任务可手动启动"
+                    :disabled="!!busy"
                     @change="onSetCacheMode(t, $event)"
                   >
                     <option v-for="o in cacheModeOptions" :key="o.value" :value="o.value">
@@ -509,10 +569,19 @@ watch(
                     </option>
                   </select>
                 </td>
-                <td class="dim col-retain">{{ retainLabel(t) }}</td>
-                <td class="col-ops">
+                <td class="dim col-retain" :class="deadlines.get(t.id)?.state">
+                  <span class="compact-field">保留至 </span>
+                  <time v-if="deadlines.has(t.id)" :datetime="t.retainUntil" :title="deadlines.get(t.id)?.label">
+                    {{ deadlines.get(t.id)?.label }}
+                  </time>
+                  <span v-else>—</span>
+                  <span v-if="deadlines.get(t.id)?.state" class="retention-tag">
+                    {{ deadlines.get(t.id)?.state === 'expired' ? '待清理' : deadlines.get(t.id)?.state === 'soon' ? '即将清理' : '使用中' }}
+                  </span>
+                </td>
+                <td class="col-ops" @click.stop>
                   <div class="row-actions">
-                    <button class="mini primary" title="到播放页播放该任务" @click="onPlay(t)">播放</button>
+                    <button class="mini primary" title="到播放页播放该任务" :disabled="!!busy || t.status === 'probing'" @click="onPlay(t)">播放</button>
                     <button
                       v-if="canStartTask(t, g.key)"
                       class="mini"
@@ -521,7 +590,7 @@ watch(
                           ? `正在播放「${slotBusyFor(t)}」，停播后才能启动其他下载`
                           : '启动下载（其余下载中的任务会让位）'
                       "
-                      :disabled="busy === t.id || !!slotBusyFor(t)"
+                      :disabled="!!busy || !!slotBusyFor(t)"
                       @click="onResume(t)"
                     >
                       启动
@@ -530,7 +599,7 @@ watch(
                       v-if="canPauseTask(t)"
                       class="mini"
                       title="暂停下载（播放不受影响）"
-                      :disabled="busy === t.id"
+                      :disabled="!!busy"
                       @click="onPause(t)"
                     >
                       暂停
@@ -539,7 +608,7 @@ watch(
                       v-if="t.protocol !== 'dash' && (t.segDone ?? 0) > 0"
                       class="mini"
                       title="合并导出已缓存分片为单个媒体文件"
-                      :disabled="busy === t.id"
+                      :disabled="!!busy"
                       @click="onExport(t)"
                     >
                       导出
@@ -547,7 +616,7 @@ watch(
                     <button
                       class="mini"
                       title="清空该任务已下载缓存（保留任务记录）"
-                      :disabled="busy === t.id"
+                      :disabled="!!busy || (t.bytesDone ?? 0) === 0 && (t.segDone ?? 0) === 0"
                       @click="onPurge(t)"
                     >
                       清缓存
@@ -555,7 +624,7 @@ watch(
                     <button
                       class="mini danger"
                       title="删除任务（缓存 + 记录一并移除）"
-                      :disabled="busy === t.id"
+                      :disabled="!!busy"
                       @click="onDelete(t)"
                     >
                       删除
@@ -563,6 +632,7 @@ watch(
                   </div>
                 </td>
               </tr>
+              </template>
               <!-- 筛选到的那一组刚好被删空：给一句话 + 回全部，别留个空表 -->
               <tr v-if="!g.tasks.length" class="grp-empty">
                 <td :colspan="colCount">
@@ -602,7 +672,10 @@ watch(
 <style scoped>
 .tasks-view {
   width: 100%;
+  min-width: 0;
+  container-type: inline-size;
 }
+.task-action-error { margin-bottom: var(--sp-3); color: var(--danger); overflow-wrap: anywhere; }
 .head-actions {
   display: flex;
   align-items: center;
@@ -642,19 +715,14 @@ watch(
   display: flex;
   gap: 6px;
 }
-/* 表格：列宽按内容分配，窄窗口整体横向滚动（不压缩按钮到换行） */
 .table-wrap table {
-  min-width: 820px;
   table-layout: fixed;
 }
 .col-check {
   width: 34px;
   text-align: center;
 }
-.col-task {
-  width: 26%;
-  min-width: 180px;
-}
+.col-task { min-width: 0; }
 .task-title {
   font-size: var(--fs-sm);
   color: var(--text);
@@ -674,11 +742,10 @@ tbody tr.picked {
   background: var(--accent-soft);
 }
 .col-status {
-  width: 84px;
+  width: 96px;
 }
 .col-progress {
-  width: 20%;
-  min-width: 148px;
+  width: 16%;
 }
 .col-speed {
   width: 84px;
@@ -687,8 +754,15 @@ tbody tr.picked {
   width: 100px;
 }
 .col-retain {
-  width: 84px;
+  width: 138px;
+  font-size: var(--fs-xs);
 }
+.col-retain time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.compact-field { display: none; }
+.retention-tag { display: table; margin-top: 4px; padding: 1px 6px; border-radius: var(--r-sm); font-size: 10px; white-space: nowrap; }
+.soon .retention-tag { color: var(--warn); background: var(--warn-bg); }
+.expired .retention-tag { color: var(--danger); background: var(--danger-bg); }
+.protected .retention-tag { color: var(--info); background: var(--info-bg); }
 /* 进度条本体由全局 .progress 提供 */
 .prog-label {
   margin-top: 4px;
@@ -699,7 +773,7 @@ tbody tr.picked {
   white-space: nowrap;
 }
 .col-ops {
-  width: 306px;
+  width: 236px;
   text-align: right;
 }
 .row-actions {
@@ -846,6 +920,17 @@ tbody tr.picked {
 tbody tr.grp-row:hover td {
   background: var(--panel-hover);
 }
+.series-row td {
+  padding-block: 5px;
+}
+.series-toggle {
+  max-width: 100%;
+  justify-content: flex-start;
+}
+.series-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 /* 筛选组已空：一行说明 + 回到全部，不留空表 */
 .grp-empty td {
   padding: 18px 12px;
@@ -899,31 +984,31 @@ tbody tr.grp-row:hover td {
   vertical-align: 1px;
 }
 
-/* 窄窗口：按重要性依次收起「保留至 → 速度」，保住任务名与操作 */
-@media (max-width: 1100px) {
-  .table-wrap table {
-    min-width: 660px;
+@container (max-width: 940px) {
+  .table-wrap table, tbody, .grp-row, .grp-row td, .grp-empty, .grp-empty td, .series-row, .series-row td { display: block; }
+  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .task-row {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr) minmax(78px, 0.45fr) minmax(124px, auto);
+    grid-template-areas: 'check title status retain' '. progress speed mode' '. actions actions actions';
+    gap: 8px 10px;
+    align-items: center;
+    padding: 10px 8px;
+    border-bottom: 1px solid var(--line);
   }
-  .col-retain {
-    display: none;
-  }
-  .col-ops {
-    width: 280px;
-  }
-}
-@media (max-width: 860px) {
-  .col-speed {
-    display: none;
-  }
-  .table-wrap table {
-    min-width: 560px;
-  }
-  .col-ops {
-    width: 250px;
-  }
-  .row-actions .mini {
-    min-height: 24px;
-    padding: 0 7px;
-  }
+  .task-row td { display: block; padding: 0; width: auto; min-width: 0; border: 0; }
+  .task-row:hover td { background: transparent; }
+  .col-check { grid-area: check; }
+  .col-task { grid-area: title; }
+  .col-status { grid-area: status; }
+  .col-progress { grid-area: progress; }
+  .col-speed { grid-area: speed; font-size: var(--fs-xs); overflow-wrap: anywhere; }
+  .col-mode { grid-area: mode; }
+  .col-retain { grid-area: retain; }
+  .col-ops { grid-area: actions; }
+  .compact-field { display: inline; color: var(--text-faint); }
+  .col-retain .compact-field { display: block; }
+  .row-actions { justify-content: flex-start; }
+  .grp-rule { overflow-wrap: anywhere; }
 }
 </style>

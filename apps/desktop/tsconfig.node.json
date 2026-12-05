@@ -8,5 +8,5 @@
     "moduleResolution": "Bundler",
     "noEmit": true
   },
-  "include": ["electron", "electron.vite.config.ts"]
+  "include": ["vite.config.ts"]
 }

@@ -10,10 +10,20 @@
 import { defineStore } from 'pinia'
 import { RpcMethod, type CatalogEpisodeGroup, type PlayHistoryItem } from '@polyframe/shared'
 import { usePlayerStore } from './player'
-import { useCatalogStore } from './catalog'
+import { parseHistoryGroups, useCatalogStore } from './catalog'
 
 /** 单页条数（列表「加载更多」按此翻页） */
 const PAGE = 60
+const DISMISSED_CONTINUE_KEY = 'pf.continueWatching.dismissed'
+
+function loadDismissedContinue(): string[] {
+  try {
+    const keys: unknown = JSON.parse(localStorage.getItem(DISMISSED_CONTINUE_KEY) ?? '[]')
+    return Array.isArray(keys) ? keys.filter((key): key is string => typeof key === 'string') : []
+  } catch {
+    return []
+  }
+}
 
 /** 正在进行的补写（模块级：不放进 state，避免被当成响应式数据） */
 let draining = false
@@ -64,23 +74,10 @@ export function historyPct(it: PlayHistoryItem): number {
   return Math.min(99, Math.max(0, Math.round((it.positionSec / it.durationSec) * 100)))
 }
 
-/** 剧集快照解析：坏 JSON 就当没有（续播退化成单集，不影响可用性） */
-export function parseHistoryGroups(raw: string): CatalogEpisodeGroup[] {
-  try {
-    const arr = JSON.parse(raw || '[]') as unknown
-    if (!Array.isArray(arr)) return []
-    return arr.filter(
-      (g): g is CatalogEpisodeGroup =>
-        !!g && Array.isArray((g as CatalogEpisodeGroup).episodes) && (g as CatalogEpisodeGroup).episodes.length > 0
-    )
-  } catch {
-    return []
-  }
-}
-
 export const useHistoryStore = defineStore('history', {
   state: () => ({
     items: [] as PlayHistoryItem[],
+    dismissedContinue: loadDismissedContinue(),
     total: 0,
     loading: false,
     error: '',
@@ -105,6 +102,19 @@ export const useHistoryStore = defineStore('history', {
   actions: {
     rpc(method: string, params?: unknown): Promise<unknown> {
       return usePlayerStore().rpc(method, params)
+    },
+
+    dismissFromContinue(keys: string[]): void {
+      this.setDismissedContinue([...new Set([...this.dismissedContinue, ...keys])])
+    },
+
+    setDismissedContinue(keys: string[]): void {
+      this.dismissedContinue = keys
+      try {
+        localStorage.setItem(DISMISSED_CONTINUE_KEY, JSON.stringify(keys))
+      } catch {
+        // 存储不可用时，本次会话仍能移除卡片。
+      }
     },
 
     /**
@@ -142,6 +152,9 @@ export const useHistoryStore = defineStore('history', {
         // 但补写的若正好是当前这条（离线期间播的），就要接上，否则进度白记。
         const isCurrent = !replay || payload.episodeUrl === usePlayerStore().lastPlay?.url
         if (isCurrent) {
+          if (this.dismissedContinue.includes(item.key)) {
+            this.setDismissedContinue(this.dismissedContinue.filter((key) => key !== item.key))
+          }
           this.activeKey = item.key
           if (this.pendingProgress) {
             const { position, duration } = this.pendingProgress
@@ -280,6 +293,9 @@ export const useHistoryStore = defineStore('history', {
       }
       const before = this.items.length
       this.items = this.items.filter((x) => x.key !== key)
+      if (this.dismissedContinue.includes(key)) {
+        this.setDismissedContinue(this.dismissedContinue.filter((dismissed) => dismissed !== key))
+      }
       if (this.items.length < before) this.total = Math.max(0, this.total - 1)
       if (this.activeKey === key) this.activeKey = ''
     },
@@ -292,15 +308,16 @@ export const useHistoryStore = defineStore('history', {
         return
       }
       this.items = []
+      this.setDismissedContinue([])
       this.total = 0
       this.activeKey = ''
     },
 
     /** 首页和历史页共享续播入口。 */
-    async resume(item: PlayHistoryItem): Promise<void> {
+    async resume(item: PlayHistoryItem, restart = false): Promise<void> {
       // 续播定位：看过 >15s 且距片尾 >30s 才跳，否则从头（与「继续观看」同口径）
       const nearEnd = item.durationSec > 0 && item.positionSec > item.durationSec - 30
-      const position = item.positionSec > 15 && !nearEnd ? item.positionSec : 0
+      const position = !restart && item.positionSec > 15 && !nearEnd ? item.positionSec : 0
       await useCatalogStore().resumeHistory(item, parseHistoryGroups(item.groups), position)
     }
   }

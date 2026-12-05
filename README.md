@@ -2,7 +2,7 @@
 
 Windows 桌面端视频播放器：**多源镜像聚合 + 自动分片 + 多线程并行加载 + 边下边播**。
 
-桌面界面使用 Electron + Vue 3。独立的 Rust 进程 `pf-core.exe` 负责下载、解析、本地代理、libmpv 播放和 SQLite 存储。Electron 主进程通过本地 TCP 上的 JSON-RPC 与内核通信，渲染层通过 preload 暴露的接口调用主进程。
+桌面端使用 Tauri 2、Vue 3、TypeScript、Arco Design Vue 和 Pinia。独立的 Rust 进程 `pf-core.exe` 负责下载、解析、本地代理、libmpv 播放和 SQLite 存储。Tauri 通过本地 TCP 上的 JSON-RPC 与内核通信，渲染层通过 Tauri 命令和事件与桌面壳交互。
 
 > ⚠️ 本项目**仅用于技术研究与个人学习**，不提供、不存储、不分发任何音视频内容。
 > 程序本身不含内容资源，所聚合的第三方源站由其运营方负责。请在遵守当地法律法规的前提下使用。
@@ -12,11 +12,11 @@ Windows 桌面端视频播放器：**多源镜像聚合 + 自动分片 + 多线�
 ## 架构
 
 ```
-┌─────────────── Electron 主进程 ───────────────┐
+┌─────────────── Tauri 2 桌面壳 ────────────────┐
 │  window / 更新 / 日志                         │
-│        │ preload (contextBridge)              │
+│        │ Tauri 命令和事件                     │
 │        ▼                                       │
-│  Renderer: Vue 3 + Pinia + Vite               │
+│  WebView2: Vue 3 + Arco Design + Pinia        │
 └───────────────┬────────────────────────────────┘
                 │  JSON-RPC over TCP (PF_AUTH token)
                 ▼
@@ -39,7 +39,7 @@ Windows 桌面端视频播放器：**多源镜像聚合 + 自动分片 + 多线�
 | `pf-danmaku` | `apps/core/crates/pf-danmaku` | 弹幕协议、ASS 渲染、轨道调度 |
 | `pf-netdisk` | `apps/core/crates/pf-netdisk` | 网盘 Provider（阿里云盘 / 百度网盘等）授权与直链 |
 | `pf-magnet` | `apps/core/crates/pf-magnet` | 磁力链接解析 |
-| `desktop` | `apps/desktop` | Electron 主进程 + Vue 3 渲染层 |
+| `desktop` | `apps/desktop` | Tauri 桌面壳、更新管理和 Vue 3 界面 |
 | `shared` | `packages/shared` | RPC 协议与领域模型的跨端类型 |
 
 三档缓存策略：纯在线不落盘 / 边下边播 / 预缓存 N 集，配合 TTL 与容量 LRU 清理。
@@ -47,6 +47,7 @@ Windows 桌面端视频播放器：**多源镜像聚合 + 自动分片 + 多线�
 ## 环境要求
 
 - Windows 10/11 x64
+- Microsoft Edge WebView2 Runtime（Windows 11 通常已预装）
 - Node.js 20.19+（20.x）或 22.12+，pnpm 9+
 - Rust stable（MSVC toolchain）
 - Visual Studio 2022 Build Tools（C++ 桌面开发负载）
@@ -72,8 +73,8 @@ pnpm install
 # Rust 内核（产物：apps/core/target/release/pf-core.exe）
 cargo build --release --manifest-path apps/core/Cargo.toml
 
-# 前端与主进程
-pnpm -r build
+# Vue 前端
+pnpm build
 
 # 类型检查
 pnpm -r typecheck
@@ -85,13 +86,15 @@ pnpm -r typecheck
 ### 4. 开发与打包
 
 ```bash
-pnpm dev    # 开发模式（electron-vite）
-pnpm dist   # 打包：NSIS 安装包 + 免安装版，输出到 apps/desktop/release/<version>/
-pnpm dist:dry # 打印打包命令和产物路径
+pnpm dev       # 启动 Tauri 桌面开发环境
+pnpm dev:web   # 在浏览器中预览 Vue 界面
+pnpm dist      # 构建 NSIS 安装包和便携版
+pnpm dist:dry  # 查看打包命令和产物路径
 ```
 
-`pnpm dist` 依赖上一步产出的 `apps/core/target/release/pf-core.exe` 与 libmpv DLL，
-electron-builder 通过 `extraResources` 将其放入 `<install>/resources/pf-core/`。
+`pnpm dist` 使用 `pnpm core:build` 生成的 `pf-core.exe`、`pf-update-helper.exe` 和 libmpv DLL。日常打包沿用当前应用版本，在 `apps/desktop/release/local/` 生成 `PolyFrame.Player.Setup.exe`、`PolyFrame.Player.exe` 及对应 SHA256 文件。`--portable` 或 `--installer` 可只构建一种形态。便携版从同一套 Tauri 产物生成，可用 `PF_MAKENSIS` 指定 NSIS 编译器。
+
+正式发布时设置版本号，再用 `pnpm dist --release` 生成 `apps/desktop/release/<version>/` 下的 `PolyFrame.Player.<version>.Setup.exe` 和 `PolyFrame.Player.<version>.exe`，并上传至同版本的 GitHub Release。应用从 GitHub 官方发布元数据读取资产的 SHA256 摘要。下载通道可在设置页调整。自动下载完成并校验通过后，左下角显示「点击重启生效」。
 
 `pnpm smoke` 使用已编译的内核与本地 HTTP 测试源，验证 RPC、代理回源、多源容错、缓存和导出。
 
@@ -115,7 +118,7 @@ electron-builder 通过 `extraResources` 将其放入 `<install>/resources/pf-co
 ```
 apps/
   core/            Rust 工作区（crates/*、scripts/ 端到端与冒烟脚本）
-  desktop/         Electron 应用（electron/ 主进程、src/renderer/ 渲染层）
+  desktop/         Tauri 应用（src-tauri/ 桌面壳、src/renderer/ 渲染层）
   video-home/      首页原型 HTML
 packages/shared/   RPC 协议与共享类型
 docs/              各阶段设计 / 交付 / 排查记录
@@ -125,9 +128,9 @@ DESIGN.md          总体技术方案
 ## 文档
 
 `docs/` 下按阶段归档实现记录，排查类问题（黑屏、起播失败、分页、任务分组）都有对应复盘。
-新接触代码建议从 `DESIGN.md` 读起，再看 `docs/` 里最近几个阶段。
+`DESIGN.md` 和 `docs/` 保留各阶段的设计与实现记录。当前桌面架构和构建方式见本页。
 
 ## 许可
 
-[MIT](LICENSE)。第三方组件遵循各自许可：mpv / libmpv 为 GPL/LGPL，Electron、Vue、hls.js 等见其仓库。
+[MIT](LICENSE)。第三方组件遵循各自许可：mpv / libmpv 为 GPL/LGPL，Tauri、Vue、Arco Design Vue、hls.js 等见其仓库。
 分发时若静态链接 libmpv，需一并满足 GPL 条款。

@@ -36,6 +36,11 @@ pub struct MpvState {
     pub duration: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media_path: Option<String>,
+    pub load_id: u64,
+    pub seek_id: u64,
+    pub seeking: bool,
     pub eof: bool,
     pub alive: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -293,10 +298,10 @@ impl MpvHost {
 
     // ---- 窗口 ----
 
-    pub fn move_window(&self, x: i32, y: i32, w: i32, h: i32) {
+    pub fn move_window(&self, x: i32, y: i32, w: i32, h: i32, clip_bottom: i32) {
         #[cfg(windows)]
         if let Some(hwnd) = self.inner.child_hwnd {
-            window::move_window(hwnd, x, y, w, h);
+            window::move_window(hwnd, x, y, w, h, clip_bottom);
         }
     }
 
@@ -489,6 +494,23 @@ unsafe fn event_loop(
                     }
                 }
             }
+            ffi::MPV_EVENT_START_FILE => {
+                let mut st = shared.state.lock().unwrap();
+                st.load_id += 1;
+                st.playing = false;
+                st.eof = false;
+                st.time_pos = None;
+                st.duration = None;
+                st.media_path = None;
+                st.seeking = false;
+                shared.version.fetch_add(1, Ordering::SeqCst);
+            }
+            ffi::MPV_EVENT_SEEK => {
+                let mut st = shared.state.lock().unwrap();
+                st.seek_id += 1;
+                st.seeking = true;
+                shared.version.fetch_add(1, Ordering::SeqCst);
+            }
             ffi::MPV_EVENT_END_FILE => {
                 let data = (*ev).data as *mut ffi::MpvEventEndFile;
                 let (reason, err) = if data.is_null() {
@@ -498,10 +520,9 @@ unsafe fn event_loop(
                 };
                 let mut st = shared.state.lock().unwrap();
                 st.playing = false;
-                st.time_pos = None;
-                if reason == ffi::MPV_END_FILE_REASON_EOF {
-                    st.eof = true;
-                } else if reason == ffi::MPV_END_FILE_REASON_ERROR && err < 0 {
+                st.eof = reason == ffi::MPV_END_FILE_REASON_EOF;
+                if !st.eof { st.time_pos = None; }
+                if reason == ffi::MPV_END_FILE_REASON_ERROR && err < 0 {
                     st.last_error = Some(ffi::error_name(err).to_string());
                 }
                 shared.version.fetch_add(1, Ordering::SeqCst);
@@ -511,6 +532,19 @@ unsafe fn event_loop(
                 st.playing = true;
                 st.eof = false;
                 st.last_error = None;
+                if (*ev).event_id == ffi::MPV_EVENT_FILE_LOADED {
+                    let path = (api.get_property_string)(h, c"path".as_ptr());
+                    if !path.is_null() {
+                        st.media_path = Some(std::ffi::CStr::from_ptr(path).to_string_lossy().into_owned());
+                        (api.free)(path.cast());
+                    }
+                    let mut duration = 0.0_f64;
+                    if (api.get_property)(h, c"duration".as_ptr(), MPV_FORMAT_DOUBLE, (&mut duration as *mut f64).cast()) >= 0 {
+                        st.duration = Some(duration);
+                    }
+                } else {
+                    st.seeking = false;
+                }
                 shared.version.fetch_add(1, Ordering::SeqCst);
             }
             ffi::MPV_EVENT_PROPERTY_CHANGE => {
@@ -522,10 +556,12 @@ unsafe fn event_loop(
                 let mut st = shared.state.lock().unwrap();
                 match name.as_str() {
                     "time-pos" => {
-                        st.time_pos = prop_double(&*data);
+                        if let Some(position) = prop_double(&*data) {
+                            st.time_pos = Some(position);
+                        }
                     }
                     "duration" => {
-                        st.duration = prop_double(&*data);
+                        if let Some(duration) = prop_double(&*data) { st.duration = Some(duration); }
                     }
                     "pause" => {
                         st.pause = prop_flag(&*data).unwrap_or(false);

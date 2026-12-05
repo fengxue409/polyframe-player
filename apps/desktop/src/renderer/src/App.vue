@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { ConfigProvider as AConfigProvider } from '@arco-design/web-vue'
+import zhCN from '@arco-design/web-vue/es/locale/lang/zh-cn'
 import { usePlayerStore } from './stores/player'
 import { useDanmakuStore } from './stores/danmaku'
-import { useUpdateStore } from './stores/update'
 import SideNav from './components/SideNav.vue'
 import PlayerView from './components/PlayerView.vue'
 import ParseView from './components/ParseView.vue'
@@ -18,7 +19,6 @@ import SettingsView from './components/SettingsView.vue'
 
 const store = usePlayerStore()
 const dm = useDanmakuStore()
-const upd = useUpdateStore()
 
 /** 播放页弹幕角标点击 → 跳到设置页弹幕区块（避免 DanmakuLayer 直接耦合路由） */
 function onOpenDanmakuSettings(): void {
@@ -46,42 +46,39 @@ function onDetailToast(msg: string) {
 </script>
 
 <template>
-  <div class="app">
-    <SideNav />
-    <div class="main">
-      <div v-if="upd.st.phase === 'restart-required'" class="update-restart">
-        <span role="status">
-          {{ upd.st.error || upd.restartHint }}
-        </span>
-        <button class="btn primary sm" @click="upd.install()">立即重启</button>
+  <AConfigProvider :locale="zhCN">
+    <div class="app">
+      <SideNav />
+      <div class="main">
+        <div class="top-drag-strip" data-tauri-drag-region aria-hidden="true"></div>
+        <main class="content">
+          <!-- P53：首页/发现同属 route 'home'，按 homeTab 互斥；v-show 保活（轮播进度、搜索结果、弹层状态） -->
+          <HomeView v-show="store.route === 'home' && store.homeTab === 'reco'" />
+          <!-- 播放页 v-show 保活：切页不打断播放 / video 元素常驻 -->
+          <PlayerView v-show="store.route === 'player'" />
+          <!-- 解析页 v-show 保活：保留内嵌播放页与解析结果（切走再回来不重载） -->
+          <ParseView v-show="store.route === 'parse'" />
+          <!-- 网盘页 v-show 保活：保留目录位置/分页游标与账号表单 -->
+          <NetdiskView v-show="store.route === 'netdisk'" />
+          <!-- 磁力页 v-show 保活：保留输入与轮询状态 -->
+          <MagnetView v-show="store.route === 'magnet'" />
+          <!-- P53 发现页并入首页：侧栏不再有独立入口，由首页工具条「发现」标签进入 -->
+          <DiscoverView v-show="store.route === 'home' && store.homeTab === 'discover'" />
+          <TasksView v-if="store.route === 'tasks'" />
+          <LibraryView v-if="store.route === 'library'" />
+          <!-- 历史页 v-if：每次进来都重查，避免看到上一轮的旧列表 -->
+          <HistoryView v-if="store.route === 'history'" />
+          <SettingsView v-if="store.route === 'settings'" />
+        </main>
       </div>
-      <main class="content">
-        <!-- P53：首页/发现同属 route 'home'，按 homeTab 互斥；v-show 保活（轮播进度、搜索结果、弹层状态） -->
-        <HomeView v-show="store.route === 'home' && store.homeTab === 'reco'" />
-        <!-- 播放页 v-show 保活：切页不打断播放 / video 元素常驻 -->
-        <PlayerView v-show="store.route === 'player'" />
-        <!-- 解析页 v-show 保活：保留内嵌播放页与解析结果（切走再回来不重载） -->
-        <ParseView v-show="store.route === 'parse'" />
-        <!-- 网盘页 v-show 保活：保留目录位置/分页游标与账号表单 -->
-        <NetdiskView v-show="store.route === 'netdisk'" />
-        <!-- 磁力页 v-show 保活：保留输入与轮询状态 -->
-        <MagnetView v-show="store.route === 'magnet'" />
-        <!-- P53 发现页并入首页：侧栏不再有独立入口，由首页工具条「发现」标签进入 -->
-        <DiscoverView v-show="store.route === 'home' && store.homeTab === 'discover'" />
-        <TasksView v-if="store.route === 'tasks'" />
-        <LibraryView v-if="store.route === 'library'" />
-        <!-- 历史页 v-if：每次进来都重查，避免看到上一轮的旧列表 -->
-        <HistoryView v-if="store.route === 'history'" />
-        <SettingsView v-if="store.route === 'settings'" />
-      </main>
-    </div>
 
-    <!-- 影视详情弹层（全局单例）：首页/发现页点卡片就地弹出，不切页面 -->
-    <CatalogDetailModal @toast="onDetailToast" />
-    <Transition name="pf-toast">
-      <div v-if="detailToast" class="toast" role="status">{{ detailToast }}</div>
-    </Transition>
-  </div>
+      <!-- 影视详情弹层（全局单例）：首页/发现页点卡片就地弹出，不切页面 -->
+      <CatalogDetailModal @toast="onDetailToast" />
+      <Transition name="pf-toast">
+        <div v-if="detailToast" class="toast" role="status">{{ detailToast }}</div>
+      </Transition>
+    </div>
+  </AConfigProvider>
 </template>
 
 <style>
@@ -97,27 +94,27 @@ function onDetailToast(msg: string) {
   color-scheme: dark;
 
   /* 背景层级：越靠上越亮，用亮度差代替边框来表达层次 */
-  --bg: #0b0e14; /* 应用画布（= 主进程 backgroundColor，改动需同步） */
-  --bg-nav: #090c12; /* 侧栏：比画布更暗，形成「凹陷」的导航面 */
-  --panel: #121722; /* 卡片面 */
-  --panel-2: #0d1119; /* 下沉面：输入框 / 表格换行 / 代码块 */
-  --panel-3: #1a2130; /* 抬升面：次级按钮 / 选中态 */
+  --bg: #111216;
+  --bg-nav: #15161a;
+  --panel: #1b1c22;
+  --panel-2: #15161a;
+  --panel-3: #24252d;
 
   /* 描边：1px 硬边只表达分组，不表达层级 */
-  --line: #1e2534;
-  --line-2: #2a3346;
+  --line: #292a31;
+  --line-2: #383942;
 
   /* 文字：三级即可，全部满足 WCAG AA（panel 上 15.0 / 7.1 / 4.9） */
-  --text: #e2e7f0;
-  --text-dim: #9aa5b8;
-  --text-faint: #7b879b;
+  --text: #f1eff1;
+  --text-dim: #b4b1bc;
+  --text-faint: #96929f;
 
   /* 品牌色：单一强调色 + 派生半透明，避免出现第二种蓝 */
-  --accent: #4c7dff;
-  --accent-hi: #6b93ff;
+  --accent: #c74456;
+  --accent-hi: #b8394b;
   --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
   --accent-line: color-mix(in srgb, var(--accent) 42%, transparent);
-  --accent-ink: #b9cbff; /* 强调色底上的文字，比纯白柔和 */
+  --accent-ink: #ffb3ba;
 
   /* 语义色：-bg / -line / 本体 三元组，保证任何组合都可读 */
   --ok: #3ecf8e;
@@ -148,9 +145,9 @@ function onDetailToast(msg: string) {
 
   /* 圆角：4 档，按「元素尺寸越小圆角越小」分配 */
   --r-sm: 6px;
-  --r-md: 8px;
-  --r-lg: 12px;
-  --r-xl: 16px;
+  --r-md: 9px;
+  --r-lg: 13px;
+  --r-xl: 18px;
   --r-pill: 999px;
 
   /* 间距：4 的倍数，杜绝 5/7/9/11px 这类随手值 */
@@ -197,20 +194,20 @@ function onDetailToast(msg: string) {
    * 材质色（P34 新增）：这些值过去散落在组件里写死，导致亮色皮肤下到处都是
    * 深色残留。凡是「随底色变化」的表面、描边、扫光、遮罩都必须从这里取。
    */
-  --panel-hover: #151b27; /* 卡片 hover 抬升 */
-  --line-hover: #36415a; /* 描边 hover / 输入框描边 hover */
-  --btn-hover: #212a3b; /* 次级按钮 hover 面 */
-  --btn-active: #1a2130; /* 次级按钮按下 */
-  --input-focus-bg: #0f141d; /* 输入框聚焦时的面 */
-  --track: #1a2130; /* 进度条轨道 */
+  --panel-hover: #23242b;
+  --line-hover: #53515d;
+  --btn-hover: #303039;
+  --btn-active: #26262c;
+  --input-focus-bg: #16161b;
+  --track: #282830;
   --row-hover: rgb(255 255 255 / 0.022); /* 表格行 hover */
   --card-highlight: inset 0 1px 0 rgb(255 255 255 / 0.028); /* 卡片顶部高光 */
-  --scroll-thumb: #242c3b;
-  --scroll-thumb-hi: #354057;
-  --skeleton: #161d29;
+  --scroll-thumb: #302f38;
+  --scroll-thumb-hi: #484650;
+  --skeleton: #222229;
   --skeleton-glow: rgb(255 255 255 / 0.055);
-  --toast-bg: rgb(24 30 41 / 0.96);
-  --modal-bg: #131926;
+  --toast-bg: rgb(33 31 39 / 0.96);
+  --modal-bg: #1c1d23;
   --mask: rgb(4 6 10 / 0.66);
   --fallback-a: #131a2a; /* 无海报占位的渐变两端（固定色） */
   --fallback-b: #1a1626;
@@ -236,24 +233,23 @@ function onDetailToast(msg: string) {
 :root[data-theme='light'] {
   color-scheme: light;
 
-  --bg: #f2f4f9;
-  --bg-nav: #ffffff;
+  --bg: #f4f3f0;
+  --bg-nav: #f9f8f6;
   --panel: #ffffff;
-  --panel-2: #f4f6fb;
-  --panel-3: #e7ebf4;
+  --panel-2: #f6f4f3;
+  --panel-3: #ece8e8;
 
-  --line: #e0e5ee;
-  --line-2: #cbd3e1;
+  --line: #e5e0df;
+  --line-2: #d6cdce;
 
   /* 亮底下深色文字对比：text 14.9 / dim 6.6 / faint 4.7（全过 AA） */
-  --text: #17202e;
-  --text-dim: #4d5972;
-  --text-faint: #6c7893;
+  --text: #232129;
+  --text-dim: #58515d;
+  --text-faint: #716976;
 
-  /* 强调色必须整体加深：同一支 #4c7dff 在近白底上对比只有 3.1，白字压上去不可读 */
-  --accent: #2b58d4;
-  --accent-hi: #1e46b4;
-  --accent-ink: #1a3a94;
+  --accent: #a62e42;
+  --accent-hi: #8e2335;
+  --accent-ink: #8c2538;
 
   --ok: #0b7f4f;
   --warn: #8f5c00;
@@ -267,12 +263,12 @@ function onDetailToast(msg: string) {
   --shadow-color: rgb(16 24 40 / 0.24);
   --ring: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
 
-  --panel-hover: #f7f9fd;
-  --line-hover: #b6bfd2;
-  --btn-hover: #e3e7f1;
-  --btn-active: #dbe0ec;
+  --panel-hover: #faf7f7;
+  --line-hover: #b8aaaf;
+  --btn-hover: #e9e2e3;
+  --btn-active: #ded5d7;
   --input-focus-bg: #ffffff;
-  --track: #e6eaf2;
+  --track: #eae4e5;
   --row-hover: rgb(16 24 40 / 0.028);
   /* 白卡片上再加白色高光毫无意义，直接去掉 */
   --card-highlight: none;
@@ -384,6 +380,8 @@ h4 {
 }
 .page-head-text {
   min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .page-head h2 {
   font-size: var(--fs-lg);
@@ -399,7 +397,7 @@ h4 {
 /* ---- ④ 组件原语 ----------------------------------------------------- */
 
 /* 按钮：button 与 .btn 共用同一套底座，尺寸/语义只做叠加 */
-button,
+button:not(.arco-btn),
 .btn {
   display: inline-flex;
   align-items: center;
@@ -420,18 +418,18 @@ button,
   transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease),
     color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
 }
-button:hover:not(:disabled),
+button:not(.arco-btn):hover:not(:disabled),
 .btn:hover:not(:disabled) {
   background: var(--btn-hover);
   border-color: var(--line-hover);
 }
-button:active:not(:disabled),
+button:not(.arco-btn):active:not(:disabled),
 .btn:active:not(:disabled) {
   /* 按下时轻微下沉 + 变暗：比只改背景更像「真的按到了」 */
   transform: translateY(1px);
   background: var(--btn-active);
 }
-button:disabled,
+button:not(.arco-btn):disabled,
 .btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -807,6 +805,7 @@ select.cm-precache {
   font-size: var(--fs-2xs);
   line-height: 1.6;
   color: var(--text-faint);
+  overflow-wrap: anywhere;
 }
 .url-hint code,
 code {
@@ -1008,6 +1007,7 @@ tbody tr:hover td {
   font-size: var(--fs-xs);
   line-height: 1.5;
   text-align: center;
+  overflow-wrap: anywhere;
   pointer-events: none;
 }
 .pf-toast-enter-active,
@@ -1133,29 +1133,16 @@ tbody tr:hover td {
   background: var(--bg);
 }
 .main {
+  --content-padding-inline: var(--sp-6);
+  --top-drag-height: var(--sp-6);
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
+  background: radial-gradient(ellipse 75% 360px at 68% 0%, color-mix(in srgb, var(--accent) 5%, transparent), transparent);
 }
-.update-restart {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-5);
-  border-bottom: 1px solid var(--line);
-  background: var(--accent-soft);
-  font-size: var(--fs-sm);
-}
-.dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--text-faint);
-  flex: none;
-  transition: background var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease);
+.top-drag-strip {
+  flex: 0 0 var(--top-drag-height);
 }
 /* 全应用唯一的纵向滚动容器：任何视图内部都不再各自开滚动条 */
 .content {
@@ -1165,18 +1152,25 @@ tbody tr:hover td {
   /* 有无滚动条时都不抖宽度（切页不再横向跳动） */
   scrollbar-gutter: stable;
   overscroll-behavior: contain;
-  padding: var(--sp-4) var(--sp-5) var(--sp-5);
+  padding: 0 var(--content-padding-inline) var(--sp-6);
 }
 
 /* 窄屏 / 移动端：收紧留白，给按钮和内容更多横向空间 */
 @media (max-width: 1000px) {
+  .main {
+    --content-padding-inline: var(--sp-3);
+    --top-drag-height: var(--sp-3);
+  }
   .content {
-    padding: var(--sp-3) var(--sp-3) var(--sp-5);
+    padding-bottom: var(--sp-5);
   }
 }
 @media (max-width: 640px) {
+  .main {
+    --content-padding-inline: 10px;
+  }
   .content {
-    padding: var(--sp-3) 10px var(--sp-6);
+    padding-bottom: var(--sp-6);
   }
 }
 </style>

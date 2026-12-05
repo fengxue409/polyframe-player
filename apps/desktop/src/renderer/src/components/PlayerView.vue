@@ -291,7 +291,7 @@ onMounted(() => {
 })
 onMounted(() => {
   // 卡片「视频以外」的高度实测（见 measuredChrome）：内容增减、窗口缩放都重算
-  chromeRo = new ResizeObserver(syncCardChrome)
+  chromeRo = new ResizeObserver(scheduleCardChrome)
   if (cardEl.value) chromeRo.observe(cardEl.value)
   if (videoWrapEl.value) chromeRo.observe(videoWrapEl.value)
   void nextTick(syncCardChrome)
@@ -331,12 +331,19 @@ onMounted(() => {
 
 // ---- P9 连播 / 观看进度（吸收 GYING） ----
 
+function onPlaying(): void {
+  markStall(false)
+  if (store.engine !== 'mpv') store.notifyPlaybackStarted()
+}
+
 /** 播完自动连播：队列有下一集则起播（含 mpv eof 分支，见下方 watch） */
 function onEnded(): void {
+  if (store.engine === 'mpv' || !store.playing || !videoEl.value?.ended) return
   // 播完这一集的真实进度要先落库，否则历史里永远停在上一次 5s 节流的位置，
   // 「已看完」判定会差最后几秒（以及片尾被当作没看完）
   flushProgress()
-  if (store.engine !== 'mpv' && catalog.nextEpisode) {
+  store.endPlayback()
+  if (catalog.nextEpisode) {
     void catalog.playNext().catch(() => {})
   }
 }
@@ -350,6 +357,7 @@ function onTimeUpdate(ev: Event): void {
   playPos.value = Number.isFinite(v.currentTime) ? v.currentTime : 0
   playDur.value = Number.isFinite(v.duration) ? v.duration : 0
   if (catalog.pendingSeek > 0 || v.seeking) return
+  store.flushWatchProgress(false)
   const now = Date.now()
   if (now - lastReport < 5000) return
   lastReport = now
@@ -483,7 +491,7 @@ async function onVideoError(): Promise<void> {
   const message = audioFailed ? '播放器音频输出失败' : '播放器无法读取或解码此媒体'
   store.pushLog('error', `${message}（${error.code} ${error.message}）`)
   if (audioFailed || !store.playerError) store.playerError = message
-  store.playing = false
+  store.endPlayback()
   markStall(false)
   stopWatchDog()
 
@@ -606,9 +614,13 @@ watch(
 watch(
   () => store.mpvState,
   (s, prev) => {
-    if (!s || store.engine !== 'mpv') return
-    if (s.eof && !prev?.eof && catalog.nextEpisode) {
-      void catalog.playNext().catch(() => {})
+    if (!s || !store.isCurrentMpvPlayback(s)) return
+    store.observeMpvWatchProgress(s)
+    if (s.playing && !s.pause && !s.eof && s.timePos != null) store.notifyPlaybackStarted()
+    if (s.eof && (prev?.loadId !== s.loadId || !prev.eof) && store.playing) {
+      flushProgress()
+      store.endPlayback()
+      if (catalog.nextEpisode) void catalog.playNext().catch(() => {})
     }
     // 侧栏进度条跟随 mpv 状态泵（mpv 没有 timeupdate 事件）
     if (s.timePos != null) playPos.value = s.timePos
@@ -925,13 +937,27 @@ const fsMenu = ref<'speed' | 'quality' | null>(null)
 const fsEpListEl = ref<HTMLElement | null>(null)
 /**
  * 全屏底部控制条高度（px）。**必须与 CSS 的 `--pf-fs-bar` 一致**：
- * mpv 子窗口矩形按它扣减（子窗口恒画在 DOM 之上，不让出这条，玻璃条就被画面
- * 永久盖住），弹幕层与快进提示也按它让位。
- * P57 起画面本身不再扣这一条 —— 控制条是压在画面上的半透明玻璃（见 .fs-bar）。
+ * mpv 子窗口只裁掉控制栏覆盖的区域，保持渲染尺寸稳定。弹幕层与快进提示也按它让位。
  */
 const FS_BAR_H = 72
+let fullscreenChanging = false
+let restoreMaximizedAfterFullscreen = false
+let restoringFullscreenWindow = false
+
+function restoreFullscreenWindow(): void {
+  if (!restoreMaximizedAfterFullscreen || !window.polyframe) return
+  restoreMaximizedAfterFullscreen = false
+  restoringFullscreenWindow = true
+  void window.polyframe.restoreAfterPlaybackFullscreen().catch((error: unknown) => {
+    store.pushLog('warn', `恢复最大化窗口失败：${String(error)}`)
+  }).finally(() => {
+    restoringFullscreenWindow = false
+  })
+}
 
 async function toggleFullscreen(): Promise<void> {
+  if (fullscreenChanging || restoringFullscreenWindow) return
+  fullscreenChanging = true
   try {
     if (document.fullscreenElement) {
       await document.exitFullscreen()
@@ -939,9 +965,17 @@ async function toggleFullscreen(): Promise<void> {
     }
     const el = videoWrapEl.value
     if (!el) return
+    restoreMaximizedAfterFullscreen = await window.polyframe?.preparePlaybackFullscreen() ?? false
+    if (store.route !== 'player') {
+      restoreFullscreenWindow()
+      return
+    }
     await el.requestFullscreen()
   } catch (e) {
+    if (!document.fullscreenElement) restoreFullscreenWindow()
     store.pushLog('warn', `全屏切换失败：${(e as Error).message}`)
+  } finally {
+    fullscreenChanging = false
   }
 }
 
@@ -951,6 +985,7 @@ async function toggleFullscreen(): Promise<void> {
  */
 function onFullscreenChange(): void {
   const el = document.fullscreenElement
+  if (!el) restoreFullscreenWindow()
   fsAny.value = !!el
   isFullscreen.value = !!videoWrapEl.value && el === videoWrapEl.value
   if (!isFullscreen.value) fsEpOpen.value = false
@@ -1396,6 +1431,7 @@ const fsTipLabel = computed(() => {
 })
 
 function onVideoPlayState(paused: boolean): void {
+  if (paused) store.flushWatchProgress()
   videoPaused.value = paused
   reclaimVideoFocus()
 }
@@ -1638,8 +1674,7 @@ function onFsActivity(e?: Event): void {
 }
 
 /**
- * 收起/展开时画面几何要跟着变：收起后视频铺满整屏（否则画面下方留一条 72px 黑带）。
- * mpv 是原生子窗口，CSS 改了它不动，必须显式把矩形重新喂一次。
+ * 控制栏收起后，从 mpv 的原生子窗口移除控件区域的裁剪。
  */
 watch(fsIdle, () => {
   scheduleMpvRect()
@@ -1795,15 +1830,10 @@ function syncMpvRect(): void {
   // 未布局（display:none / 首帧 ref 刚挂）时 rect 全 0，
   // 写进 mpv.move 会把子窗口压成 1×1 —— 画面就再也回不来了
   if (r.width < 2 || r.height < 2) return
-  // P54 全屏：底部控制条是 DOM 浮层，而 mpv 是 Win32 子窗口，永远画在 DOM 之上。
-  // 不把这条高度让出来，「选集 / 下一集」就会被画面整块盖住（同 P38 的叠层结论）。
-  // P56 控制条收起后画面铺满，子窗口也要跟着长高，否则底部留一条黑。
-  const pad = isFullscreen.value && !fsIdle.value ? FS_BAR_H : 0
-  const h = Math.max(2, r.height - pad)
-  void store.mpvMoveRect({ left: r.left, top: r.top, width: r.width, height: h })
-  // P17：同一矩形喂给弹幕覆盖层（视口坐标，覆盖层窗口与主窗口内容区同原点）
+  const clipBottom = isFullscreen.value && !fsIdle.value ? FS_BAR_H : 0
+  void store.mpvMoveRect({ left: r.left, top: r.top, width: r.width, height: r.height, clipBottom })
   if (fxOverlayActive.value && overlayAvailable()) {
-    overlayRect({ left: r.left, top: r.top, width: r.width, height: h })
+    overlayRect({ left: r.left, top: r.top, width: r.width, height: Math.max(2, r.height - clipBottom) })
   }
 }
 function scheduleMpvRect(): void {
@@ -1871,11 +1901,12 @@ onBeforeUnmount(() => {
   window.clearInterval(prefetchTimer)
   chromeRo?.disconnect()
   chromeRo = null
+  if (chromeMeasureFrame !== null) cancelAnimationFrame(chromeMeasureFrame)
   window.removeEventListener('keydown', onDebugEsc)
   // P48 键盘快进/快退
   window.removeEventListener('keydown', onSeekKey, true)
   // P56 任意按键叫醒控制条
-  window.removeEventListener('keydown', onAnyKey, true)
+  window.removeEventListener('keydown', onPlayerKey, true)
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   if (seekTimer !== null) window.clearTimeout(seekTimer)
   if (seekHintTimer !== null) window.clearTimeout(seekHintTimer)
@@ -1979,6 +2010,15 @@ const cardChrome = computed(() =>
 const cardEl = ref<HTMLElement | null>(null)
 const measuredChrome = ref('')
 let chromeRo: ResizeObserver | null = null
+let chromeMeasureFrame: number | null = null
+function scheduleCardChrome(): void {
+  if (chromeMeasureFrame !== null) return
+  chromeMeasureFrame = requestAnimationFrame(() => {
+    chromeMeasureFrame = null
+    syncCardChrome()
+  })
+}
+
 function syncCardChrome() {
   const c = cardEl.value?.getBoundingClientRect().height ?? 0
   const v = videoWrapEl.value?.getBoundingClientRect().height ?? 0
@@ -2164,14 +2204,18 @@ function onSeekKey(e: KeyboardEvent): void {
  */
 onMounted(() => window.addEventListener('keydown', onSeekKey, true))
 
-/**
- * 任何按键都要叫醒控制条（空格暂停、Esc 退出、M 静音之后用户得看得见状态）。
- * 单独挂一个监听而不是塞进 onSeekKey：那个函数满是「方向键才处理」的早退。
- */
-function onAnyKey(): void {
-  if (store.route === 'player') noteActivity()
+function onPlayerKey(e: KeyboardEvent): void {
+  if (store.route !== 'player') return
+  noteActivity()
+  if (!isFullscreen.value || (e.code !== 'Space' && e.key !== ' ')) return
+  if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
+  if (debugOpen.value || inEditableField(e.target)) return
+  // 键盘导航到的按钮仍可用空格激活，鼠标点过控制栏后仍可快捷暂停。
+  if (e.target instanceof HTMLElement && e.target.matches('button:focus-visible')) return
+  e.preventDefault()
+  if (!e.repeat) fsTogglePlay()
 }
-onMounted(() => window.addEventListener('keydown', onAnyKey, true))
+onMounted(() => window.addEventListener('keydown', onPlayerKey, true))
 // 全屏状态（进出 + Esc + 原生全屏按钮统一入口）：同步覆盖 UI，并把焦点收回 <video>
 onMounted(() => document.addEventListener('fullscreenchange', onFullscreenChange))
 /**
@@ -2225,7 +2269,7 @@ function onTrackSelect(kind: 'audio' | 'sub', ev: Event): void {
 async function onPlay(): Promise<void> {
   // 手动直链播放：与片源选集无关，清掉队列与侧栏上下文（否则侧栏还在显示上一部片）
   catalog.clearQueue()
-  if (store.mode !== 'electron') {
+  if (store.mode !== 'desktop') {
     if (videoEl.value) void store.play(videoEl.value)
     return
   }
@@ -2307,7 +2351,7 @@ function pct(x: number): string {
             @seeking="onSeeking"
             @waiting="markStall(true)"
             @stalled="markStall(true)"
-            @playing="markStall(false)"
+            @playing="onPlaying"
             @play="onVideoPlayState(false)"
             @pause="onVideoPlayState(true)"
             @volumechange="onVideoVolumeChange"
@@ -2350,8 +2394,7 @@ function pct(x: number): string {
           <!--
             P54/P55/P57 全屏覆盖 UI：只在「容器全屏」时渲染。
             画面铺满整个全屏面，控制条是压在画面下沿的一层半透明玻璃（blur + 压暗），
-            所以玻璃后面真的有画面可采样；mpv 子窗口按 wrap 矩形减 --pf-fs-bar 停在上沿，
-            不会被玻璃盖住。全屏期间原生控制条整体下线（video 的 controls 绑定在
+            hls.js 让控制条直接覆盖画面，mpv 裁掉控制条覆盖的原生窗口区域。全屏期间原生控制条整体下线（video 的 controls 绑定在
             isFullscreen 上），播放/暂停、进度、静音、全屏退出全部由这条自研控制条接管 ——
             只有这样进度条与按钮才可能真正同处一行、共享中线。
             整层 pointer-events:none，只有控件自己吃事件 —— 点画面照旧是播放/暂停。
@@ -4501,8 +4544,7 @@ h4 {
    唯一的坏处 —— `backdrop-filter` 采样到的是 wrap 的纯黑，模糊等于没做。所以画面
    恢复满幅，条子压在画面上：玻璃后面必须有真画面，半透明与模糊才有意义。
    原生控制条在全屏期整体下线（见模板的 `:controls="!isFullscreen"`），不再需要
-   「贴着视频底边让位」；mpv 是 Win32 子窗口，矩形按 wrap 矩形减 FS_BAR_H 算
-   （syncMpvRect），天然停在条子上沿，不受这里影响。
+   「贴着视频底边让位」；mpv 为 Win32 子窗口，syncMpvRect 在全尺寸画面上裁掉控制条覆盖的区域。
    ========================================================================== */
 .video-wrap:fullscreen {
   --pf-fs-bar: 72px; /* 与脚本里的 FS_BAR_H 保持一致 */
@@ -4566,7 +4608,7 @@ h4 {
 
 /* 覆盖层：整层不吃事件，只有按钮自己吃（点画面照旧是播放/暂停） */
 .fs-ui {
-  position: absolute;
+  position: fixed;
   inset: 0;
   z-index: 8; /* 高于弹幕(2/3)与提示(6)；原生控制条在 shadow 里，永远更靠上 */
   pointer-events: none;
@@ -4626,24 +4668,20 @@ h4 {
    */
   --accent-soft: color-mix(in srgb, var(--accent) 24%, transparent);
   --accent-ink: color-mix(in srgb, #d3e0ff 94%, transparent);
-  /*
-   * 弹层 / 悬浮提示统一往上抬「控制行上沿 → 条子上沿 + 8px」这段距离。
-   * 39 = 标题行 16 + 行距 4 + 垂直居中的上留白 11 + 8。小于这个数，弹层底边会
-   * 切进条子、把标题行盖掉一半；提示则会压在标题文字上（看起来像错位）。
-   * ≤900px 时标题行隐藏、控制行上移到 21，这个值跟着改 29。
-   */
-  --fs-pop-lift: 39px;
+  --fs-bar-bottom-padding: 6px;
+  /* 从 30px 高的控制行顶边抬到整条控制栏上方 8px。 */
+  --fs-pop-lift: calc(var(--pf-fs-bar) - var(--fs-bar-bottom-padding) - 30px + 8px);
   position: absolute;
   left: 0;
   right: 0;
   bottom: 0;
-  /* 高度锁死在 --pf-fs-bar：mpv 子窗口矩形按它扣减、弹幕层按它让位，内容再多也不许变高 */
+  /* mpv 的窗口裁剪和弹幕让位共用这个高度。 */
   height: var(--pf-fs-bar, 72px);
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  justify-content: flex-end;
   gap: 4px;
-  padding: 0 var(--sp-5);
+  padding: 0 var(--sp-5) var(--fs-bar-bottom-padding);
   /* 玻璃本体（底色 + backdrop-filter + 内高光）挂在 ::before 上，原因见下 */
   border-top: 1px solid color-mix(in srgb, #fff 14%, transparent);
   /* P56：收起时整条滑到视口下方 + 淡出。只动 transform/opacity，不触发重排，
@@ -4903,25 +4941,27 @@ h4 {
   border-radius: inherit;
   background: var(--accent);
 }
-.fs-rail-knob {
+.fs-rail-knob,
+.fs-vol-knob {
   position: absolute;
   top: 50%;
-  /* 垂直居中用独立的 translate（transform 已被 scale 占着，塞不进去）；
-     缺这一句圆点的「顶边」会落在轨道中线上，整个点下移半个直径 */
-  translate: 0 -50%;
-  width: 12px;
-  height: 12px;
-  margin-left: -6px;
   border-radius: 50%;
-  background: var(--accent);
   box-shadow: 0 0 0 1px color-mix(in srgb, #000 35%, transparent);
-  transform: scale(0.72);
+  transform: translate(-50%, -50%) scale(var(--fs-knob-scale));
   transition: transform var(--t-fast) var(--ease);
   pointer-events: none;
 }
+.fs-rail-knob {
+  --fs-knob-scale: 0.72;
+  width: 12px;
+  height: 12px;
+  background: var(--accent);
+}
 .fs-track:hover .fs-rail-knob,
-.fs-track.scrubbing .fs-rail-knob {
-  transform: scale(1);
+.fs-track.scrubbing .fs-rail-knob,
+.fs-vol-track:hover .fs-vol-knob,
+.fs-vol-track.scrubbing .fs-vol-knob {
+  --fs-knob-scale: 1;
 }
 /* 悬停/拖动气泡：贴在轨道正上方，不参与布局 */
 .fs-track-tip {
@@ -4984,23 +5024,10 @@ h4 {
   background: var(--fs-ink-faint);
 }
 .fs-vol-knob {
-  position: absolute;
-  top: 50%;
-  /* 同 .fs-rail-knob：不带 translate 就会比轨道低半个直径 */
-  translate: 0 -50%;
+  --fs-knob-scale: 0.7;
   width: 10px;
   height: 10px;
-  margin-left: -5px;
-  border-radius: 50%;
   background: var(--text);
-  box-shadow: 0 0 0 1px color-mix(in srgb, #000 35%, transparent);
-  transform: scale(0.7);
-  transition: transform var(--t-fast) var(--ease);
-  pointer-events: none;
-}
-.fs-vol-track:hover .fs-vol-knob,
-.fs-vol-track.scrubbing .fs-vol-knob {
-  transform: scale(1);
 }
 /* 百分比气泡：常驻 DOM、只切 opacity —— 不参与布局，也不会因插入/移除让轨道抖一下 */
 .fs-vol-tip {
@@ -5060,13 +5087,15 @@ h4 {
 .fs-chip b {
   font-weight: 500;
 }
-.fs-chip:hover,
-.fs-chip.open {
+button.fs-chip:hover:not(:disabled),
+button.fs-chip:active:not(:disabled),
+button.fs-chip.open {
   background: var(--fs-hover-wash);
   border-color: var(--fs-line-soft);
   color: var(--fs-ink);
+  transform: none;
 }
-.fs-chip.open {
+button.fs-chip.open:not(:disabled) {
   border-color: color-mix(in srgb, #fff 26%, transparent);
 }
 .ico-chip {
@@ -5384,7 +5413,7 @@ h4 {
 }
 
 /* 窄屏全屏：只留控制行（标题让位），按钮收紧。
-   高度必须仍是 --pf-fs-bar（mpv 矩形、弹幕让位都按它算），
+   高度必须仍是 --pf-fs-bar（mpv 窗口裁剪、弹幕让位都按它算），
    所以这里不换行、只减内容，宁可丢掉标题也不让控制条变高。 */
 @media (max-width: 1180px) {
   /* P58 第一档：胶囊去图标只留数值、按钮去文字只留图标。
@@ -5410,9 +5439,7 @@ h4 {
 }
 @media (max-width: 900px) {
   .fs-bar {
-    padding: 0 var(--sp-3);
-    /* 标题行已隐藏，控制行上移到 (72-30)/2 = 21，弹层/提示的基准线跟着下移 10px */
-    --fs-pop-lift: 29px;
+    padding-inline: var(--sp-3);
   }
   .fs-bar-head {
     display: none;

@@ -183,9 +183,10 @@ async fn route(
             None => text_response(400, "invalid hex url"),
         },
         ["seg", t, task_id, seq] if *t == token => segment(engine, task_id, seq).await,
+        ["init", t, task_id, "init.mp4"] if *t == token => media_init(engine, task_id, range).await,
         ["key", t, task_id, idx] if *t == token => key(engine, task_id, idx).await,
         // P4：MP4 虚拟文件（Range 组装：命中读盘 / 未命中回源 tee）
-        ["file", t, task_id] if *t == token => file_virtual(engine, task_id, range).await,
+        ["file", t, task_id] if *t == token => file_virtual(engine, task_id, range, head).await,
         // P12：磁力任务的本地文件（下载完成后按 Range 提供；边下边播不在本版范围）
         ["bt", t, task_id, idx] if *t == token => bt_file(engine, task_id, idx, range, head).await,
         // P7：海报/图片透传（?u= 全量缓冲回包；带源站 Referer 防盗链）
@@ -202,7 +203,7 @@ async fn route(
             nd_stream(engine, &owner, &file_id, range, head).await
         }
         // token 不匹配：拒绝（防局域网直访）
-        ["m3u8" | "seg" | "key" | "segraw" | "keyraw" | "file" | "pic" | "nd" | "bt", ..] => {
+        ["m3u8" | "seg" | "init" | "key" | "segraw" | "keyraw" | "file" | "pic" | "nd" | "bt", ..] => {
             text_response(403, "forbidden")
         }
         _ => text_response(404, "not found"),
@@ -226,7 +227,7 @@ async fn playlist(engine: &Arc<TaskManager>, token: &str, task_id: &str) -> Resp
 
 /// 分片：命中缓存读文件直回；未命中走引擎多源择优回源 + 解密 + 落盘（tee）
 async fn segment(engine: &Arc<TaskManager>, task_id: &str, seq_str: &str) -> Response<BoxBody> {
-    let Ok(seq) = seq_str.parse::<u64>() else {
+    let Ok(seq) = seq_str.strip_suffix(".m4s").unwrap_or(seq_str).parse::<u64>() else {
         return text_response(400, "invalid seq");
     };
     // 播放头锚点：驱动引擎水位调度（seek 时 |Δseq|>2 触发重排日志）
@@ -252,6 +253,16 @@ async fn segment(engine: &Arc<TaskManager>, task_id: &str, seq_str: &str) -> Res
     }
     engine.stat_proxy_fetch(task_id, bytes.len());
     bytes_response(200, &bytes, seg_content_type(engine, task_id, seq).await)
+}
+
+async fn media_init(engine: &Arc<TaskManager>, task_id: &str, range: Option<&str>) -> Response<BoxBody> {
+    let Some(uri) = engine.media_init_uri(task_id).await else {
+        return text_response(404, "init segment not found");
+    };
+    if let Err(reason) = guard_outbound_target(&uri) {
+        return text_response(403, reason);
+    }
+    raw_segment(&uri, range, None).await
 }
 
 /// 解密 key 透传（SAMPLE-AES 等未本地解密场景；AES-128 已在本地解密不会进到这里）
@@ -287,6 +298,7 @@ async fn file_virtual(
     engine: &Arc<TaskManager>,
     task_id: &str,
     range: Option<&str>,
+    head: bool,
 ) -> Response<BoxBody> {
     let Some(ir) = engine.media_ir(task_id).await else {
         return text_response(404, "task not found");
@@ -299,12 +311,19 @@ async fn file_virtual(
         return text_response(404, "empty file");
     };
     let total = last_range.0 + last_range.1; // 块连续切分，总长 = 末块 off+len
-    let (start, end) = match range.and_then(|h| parse_http_range(h, total)) {
-        Some((s, e)) => (s, e.min(total - 1)),
-        None => (0, total.saturating_sub(1)),
+    let Some((start, end, ranged)) = file_bounds(range, total, head) else {
+        return unsatisfiable_range(total);
     };
-    if start >= total || start > end {
-        return text_response(416, "range not satisfiable");
+    let mut builder = Response::builder()
+        .status(if ranged { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK })
+        .header("content-type", "video/mp4")
+        .header("accept-ranges", "bytes")
+        .header("content-length", (end - start + 1).to_string());
+    if ranged {
+        builder = builder.header("content-range", format!("bytes {start}-{end}/{total}"));
+    }
+    if head {
+        return builder.body(boxed_full(Bytes::new())).unwrap();
     }
     // 播放头锚点 = Range 起点所在块（驱动水位调度；seek 时 |Δseq|>2 即时重排）
     if let Some(first) = segs
@@ -366,14 +385,7 @@ async fn file_virtual(
     });
     let stream = ReceiverStream::new(rx).map(|b| Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Frame::data(b)));
     let body = BodyExt::boxed(StreamBody::new(stream));
-    match Response::builder()
-        .status(StatusCode::PARTIAL_CONTENT)
-        .header("content-type", "video/mp4")
-        .header("accept-ranges", "bytes")
-        .header("content-range", format!("bytes {start}-{end}/{total}"))
-        .header("content-length", (end - start + 1).to_string())
-        .body(body)
-    {
+    match builder.body(body) {
         Ok(r) => r,
         Err(e) => text_response(502, &format!("response build failed: {e}")),
     }
@@ -407,14 +419,9 @@ async fn bt_file(
     if total == 0 {
         return text_response(404, "文件为空");
     }
-    let ranged = range.is_some();
-    let (start, end) = match range.and_then(|h| parse_http_range(h, total)) {
-        Some((s, e)) => (s, e.min(total - 1)),
-        None => (0, total - 1),
+    let Some((start, end, ranged)) = file_bounds(range, total, head) else {
+        return unsatisfiable_range(total);
     };
-    if start >= total || start > end {
-        return text_response(416, "range not satisfiable");
-    }
     let len = end - start + 1;
 
     let mut builder = Response::builder()
@@ -487,6 +494,22 @@ fn parse_http_range(h: &str, total: u64) -> Option<(u64, u64)> {
         b.trim().parse().ok()?
     };
     Some((start, end))
+}
+
+fn file_bounds(range: Option<&str>, total: u64, head: bool) -> Option<(u64, u64, bool)> {
+    let last = total.checked_sub(1)?;
+    let parsed = if head { None } else { range.and_then(|value| parse_http_range(value, total)) };
+    let Some((start, end)) = parsed else { return Some((0, last, false)) };
+    let end = end.min(last);
+    (start <= end).then_some((start, end, true))
+}
+
+fn unsatisfiable_range(total: u64) -> Response<BoxBody> {
+    Response::builder()
+        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header("content-range", format!("bytes */{total}"))
+        .body(boxed_full(Bytes::new()))
+        .unwrap()
 }
 
 async fn fetch_bytes(
@@ -703,7 +726,7 @@ async fn raw_segment(url: &str, range: Option<&str>, query: Option<&str>) -> Res
     let br_end = query.and_then(|q| {
         q.split('&').find_map(|kv| kv.strip_prefix("r=")).and_then(|spec| {
             spec.split_once('-')
-                .and_then(|(o, l)| Some(o.trim().parse::<u64>().ok()? + l.trim().parse::<u64>().ok()?))
+                .and_then(|(o, l)| o.trim().parse::<u64>().ok()?.checked_add(l.trim().parse().ok()?))
         })
     });
     let mut req = raw_client().get(url);
@@ -721,7 +744,11 @@ async fn raw_segment(url: &str, range: Option<&str>, query: Option<&str>) -> Res
     // 客户端无 Range → 即使回源用了收紧 Range（源 206）也对客户端按 200 全量回包
     // （BYTERANGE extent 即分片完整表示；RFC 7233 §4.1 禁止对无 Range 请求回 206）
     let client_ranged = range.is_some();
-    let status = if client_ranged { resp.status().as_u16() } else { 200 };
+    let status = if !client_ranged && resp.status() == StatusCode::PARTIAL_CONTENT {
+        StatusCode::OK
+    } else {
+        resp.status()
+    };
     let headers = resp.headers().clone();
     let has_enc = headers.contains_key("content-encoding");
     let stream = resp.bytes_stream().map(|r| r.map(Frame::data));
@@ -734,7 +761,7 @@ async fn raw_segment(url: &str, range: Option<&str>, query: Option<&str>) -> Res
         .map(|s| s.to_string())
         .unwrap_or_else(|| content_type_by_ext(url).to_string());
     let mut b = Response::builder()
-        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
+        .status(status)
         .header("content-type", ct)
         .header("accept-ranges", "bytes");
     if client_ranged {
@@ -1326,21 +1353,20 @@ pub fn build_playlist(ir: &MediaIR, keys: &[pf_parser::KeyInfo], task_id: &str, 
     };
     let first = segs.first().map(|s| s.seq).unwrap_or(0);
 
-    let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:3\n");
+    let version = if ir.map_uri.is_some() { 7 } else { 3 };
+    let mut out = format!("#EXTM3U\n#EXT-X-VERSION:{version}\n");
     out.push_str(&format!("#EXT-X-TARGETDURATION:{target}\n"));
     out.push_str(&format!("#EXT-X-MEDIA-SEQUENCE:{first}\n"));
 
-    // 哨兵初值：确保首分片即使是未加密也显式输出 METHOD=NONE（hls.js 语义更稳）
-    let mut cur_key_sig: Option<String> = Some(String::from("\u{0}__init__"));
-    for seg in &segs {
+    let mut current_key = None;
+    for (index, seg) in segs.iter().enumerate() {
         // P2：AES-128 分片已在本地解密落盘，对播放器按未加密输出（METHOD=NONE）；
         // SAMPLE-AES 等无法本地解密的保留 key 重写指向 /key 透传
         let eff = seg
             .key
             .as_ref()
             .filter(|k| !k.method.eq_ignore_ascii_case("AES-128"));
-        let sig = eff.map(|k| format!("{}|{}", k.method, k.uri));
-        if sig != cur_key_sig {
+        if index == 0 || eff != current_key {
             match eff {
                 Some(k) => {
                     let idx = keys.iter().position(|x| x == k).unwrap_or(0);
@@ -1353,13 +1379,19 @@ pub fn build_playlist(ir: &MediaIR, keys: &[pf_parser::KeyInfo], task_id: &str, 
                 }
                 None => out.push_str("#EXT-X-KEY:METHOD=NONE\n"),
             }
-            cur_key_sig = sig;
+            current_key = eff;
         }
+        if index == 0 && ir.map_uri.is_some() {
+            out.push_str(&format!("#EXT-X-MAP:URI=\"/init/{token}/{task_id}/init.mp4\""));
+            if let Some((offset, len)) = ir.map_range {
+                out.push_str(&format!(",BYTERANGE=\"{len}@{offset}\""));
+            }
+            out.push('\n');
+        }
+        // 每个 /seg 已由引擎切出字节范围，播放器直接请求完整的本地分片。
         out.push_str(&format!("#EXTINF:{:.6},\n", seg.duration));
-        if let Some((off, len)) = seg.byterange {
-            out.push_str(&format!("#EXT-X-BYTERANGE:{len}@{off}\n"));
-        }
-        out.push_str(&format!("/seg/{token}/{task_id}/{}\n", seg.seq));
+        let suffix = if ir.map_uri.is_some() { ".m4s" } else { "" };
+        out.push_str(&format!("/seg/{token}/{task_id}/{}{suffix}\n", seg.seq));
     }
     if !ir.live {
         out.push_str("#EXT-X-ENDLIST\n");
@@ -1436,6 +1468,7 @@ mod tests {
             live: false,
             total_duration: Some(26.509),
             map_uri: None,
+            map_range: None,
         }
     }
 
@@ -1456,6 +1489,19 @@ mod tests {
         assert!(out.contains("/seg/tok123/task-1/1"));
         assert!(!out.contains("cdn.example.com"));
         assert!(out.ends_with("#EXT-X-ENDLIST\n"));
+    }
+
+    #[test]
+    fn rewrites_fmp4_init_without_repeating_media_byte_ranges() {
+        let media = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"680@12\"\n\
+            #EXTINF:4,\n#EXT-X-BYTERANGE:512@692\nclip.mp4\n#EXT-X-ENDLIST\n";
+        let ir = pf_parser::parse_media(media, "https://cdn.example.com/clip.m3u8").unwrap();
+        assert_eq!(ir.tracks[0].segments[0].byterange, Some((692, 512)));
+        let out = build_playlist(&ir, &[], "task", "token");
+        assert!(out.contains("#EXT-X-VERSION:7\n"));
+        assert!(out.contains("#EXT-X-MAP:URI=\"/init/token/task/init.mp4\",BYTERANGE=\"680@12\"\n#EXTINF:"));
+        assert!(out.contains("/seg/token/task/0.m4s\n"));
+        assert!(!out.contains("#EXT-X-BYTERANGE:"));
     }
 
     /// SAMPLE-AES 无法本地解密 → 保留重写 key URI（/key 透传）
@@ -1561,6 +1607,11 @@ mod tests {
         assert_eq!(parse_http_range("multipart", 1000), None);
         // end 越界由调用方 min(total-1) 收敛（这里验证解析不误伤）
         assert_eq!(parse_http_range("bytes=0-999999", 1000), Some((0, 999999)));
+        assert_eq!(file_bounds(None, 1000, false), Some((0, 999, false)));
+        assert_eq!(file_bounds(Some("bytes=700-2000"), 1000, false), Some((700, 999, true)));
+        assert_eq!(file_bounds(Some("bytes=1000-"), 1000, false), None);
+        assert_eq!(file_bounds(Some("bytes=700-"), 1000, true), Some((0, 999, false)));
+        assert_eq!(unsatisfiable_range(1000).headers()["content-range"], "bytes */1000");
     }
 
     /// P9b 网盘 shim：owner 段（账号/分享）解析与内容类型兜底

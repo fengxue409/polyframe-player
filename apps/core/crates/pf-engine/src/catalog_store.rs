@@ -172,6 +172,7 @@ CREATE TABLE IF NOT EXISTS play_history(
   played_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_play_history_played ON play_history(played_at DESC);
+CREATE INDEX IF NOT EXISTS idx_play_history_episode_url ON play_history(episode_url);
 ";
 
 const FAV_BASE: &str = "f.id, f.name, f.year, f.type_name, f.remarks, f.poster, f.content, \
@@ -722,6 +723,18 @@ impl CacheStore {
         )
         .optional()
         .map_err(|e| e.to_string())
+    }
+
+    pub fn play_history_for_episode(&self, url: &str) -> Result<Option<PlayHistoryRow>, String> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.query_row(
+            &format!("{} WHERE episode_url=?1 AND api IS NOT NULL AND vod_id IS NOT NULL
+                     ORDER BY played_at DESC LIMIT 1", Self::PLAY_HISTORY_SQL),
+            [url],
+            Self::row_to_history,
+        )
+        .optional()
+        .map_err(|error| error.to_string())
     }
 
     /// 历史列表（最近播放倒序）+ 总条数（分页用）

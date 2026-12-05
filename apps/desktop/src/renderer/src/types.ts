@@ -12,7 +12,7 @@ export interface CoreStatusPayload {
   binPath?: string
 }
 
-/** preload 暴露的受控 API（window.polyframe；浏览器调试模式下不存在） */
+/** 桌面桥接 API。浏览器预览模式下不存在。 */
 declare global {
   interface Window {
     polyframe?: {
@@ -20,6 +20,8 @@ declare global {
       rpc(method: string, params?: unknown): Promise<unknown>
       /** 主窗口 HWND（10 进制；0 = 不可用） */
       nativeHwnd(): Promise<number>
+      preparePlaybackFullscreen(): Promise<boolean>
+      restoreAfterPlaybackFullscreen(): Promise<void>
       /** P6 合并导出：保存对话框 + 分片 concat */
       exportTask(taskId: string): Promise<{
         canceled: boolean
@@ -32,6 +34,10 @@ declare global {
       }>
       onEvent(cb: (ev: RpcNotification) => void): () => void
       onStatus(cb: (st: CoreStatusPayload) => void): () => void
+      setAppearance?(theme: string): void
+      overlayCmd(payload: unknown): void
+      onOverlayApply(cb: (payload: unknown) => void): () => void
+      onOverlayReady(cb: () => void): () => void
       /** P10 嗅探：隐藏窗口实跑播放页，返回抓到的媒体直链候选 */
       sniffMedia?(
         url: string,

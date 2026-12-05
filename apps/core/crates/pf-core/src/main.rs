@@ -88,8 +88,8 @@ async fn main() -> std::io::Result<()> {
     let proxy_port = pf_proxy::serve(engine.clone(), token.clone(), nd_token).await?;
     let proxy = ProxyInfo { port: proxy_port, token };
 
-    // 4. 启动恢复：DB 中未完结任务重新解析并续传（后台执行，不阻塞 RPC 就绪）
-    tokio::spawn(engine.clone().restore_from_db(proxy.clone()));
+    // 先装载任务快照供首次 RPC 读取，实际回源和续传仍在后台执行。
+    engine.clone().restore_from_db(proxy.clone()).await;
 
     // 4.5 缓存清理器：启动清扫 + 每 60s 一轮（P2.5，DESIGN §4.6）
     tokio::spawn(engine.clone().cleanup_loop());
@@ -268,6 +268,10 @@ async fn handle_connection(
                         let mut w = writer.lock().await;
                         send_notification(&mut *w, "task.updated", json!({ "task": task })).await?;
                     }
+                    Ok(EngineEvent::TasksRemoved { task_ids }) => {
+                        let mut w = writer.lock().await;
+                        send_notification(&mut *w, "task.removed", json!({ "taskIds": task_ids })).await?;
+                    }
                     Ok(EngineEvent::Log { level, message }) => {
                         let mut w = writer.lock().await;
                         send_notification(
@@ -420,6 +424,46 @@ async fn dispatch(line: &str, engine: &Arc<TaskManager>, proxy: &ProxyInfo) -> S
             let tasks = engine.list_tasks().await;
             ok_response(id, json!({ "tasks": tasks }))
         }
+        "task.set_playback" => {
+            let task_id = params.get("taskId").and_then(|v| v.as_str()).unwrap_or_default();
+            engine.set_playback_task(task_id).await;
+            ok_response(id, json!({ "ok": true }))
+        }
+        "task.playback_progress" | "task.playback_completed" => {
+            let Some(task_id) = params.get("taskId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                return error_response(id, -32602, "缺少任务 ID");
+            };
+            let duration = params.get("durationSec").and_then(|value| value.as_f64()).unwrap_or_default();
+            let Some(ranges) = params.get("ranges").and_then(|value| serde_json::from_value::<Vec<[f64; 2]>>(value.clone()).ok()) else {
+                return error_response(id, -32602, "缺少有效播放区间");
+            };
+            match engine.record_playback_progress(task_id, duration, &ranges).await {
+                Ok(completed) => ok_response(id, json!({ "ok": true, "completed": completed })),
+                Err(error) => error_response(id, -32000, &error),
+            }
+        }
+        "task.playback_started" => {
+            let Some(task_id) = params.get("taskId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                return error_response(id, -32602, "缺少任务 ID");
+            };
+            engine.record_playback_started(task_id).await;
+            ok_response(id, json!({ "ok": true }))
+        }
+        "task.prepare_playback" => {
+            let task_id = params.get("taskId").and_then(|v| v.as_str()).unwrap_or_default();
+            if task_id.is_empty() {
+                return error_response(id, -32602, "缺少任务 ID");
+            }
+            match engine.prepare_task_playback(task_id, proxy).await {
+                Ok(task) => {
+                    let store = engine.store();
+                    let series = saved_task_series_context(store, task_id);
+                    let history = store.play_history_for_episode(&task.url).ok().flatten();
+                    ok_response(id, json!({ "task": task, "series": series, "history": history }))
+                }
+                Err(error) => error_response(id, -32000, &error),
+            }
+        }
         // P2.5：切换缓存三档（→ online 停预取清缓存；→ stream/precache 恢复调度）
         "task.set_cache_mode" => {
             let task_id = params
@@ -451,7 +495,7 @@ async fn dispatch(line: &str, engine: &Arc<TaskManager>, proxy: &ProxyInfo) -> S
             if let Err(e) = engine.upsert_series(series_id) {
                 return error_response(id, -32000, &e);
             }
-            if let Err(e) = engine.attach_series(task_id, series_id, episode_index) {
+            if let Err(e) = engine.attach_series(task_id, series_id, episode_index).await {
                 return error_response(id, -32000, &e);
             }
             ok_response(id, json!({ "attached": true, "seriesId": series_id, "episodeIndex": episode_index }))
@@ -464,6 +508,7 @@ async fn dispatch(line: &str, engine: &Arc<TaskManager>, proxy: &ProxyInfo) -> S
             let title = params.get("title").and_then(|v| v.as_str());
             let task_id = params.get("taskId").and_then(|v| v.as_str());
             let current = params.get("index").and_then(|v| v.as_i64()).unwrap_or(0);
+            let origin = params.get("origin").filter(|value| value.is_object());
             // episodes: [{ index, name?, url }]，允许整组（几百集）一次带上
             let episodes: Vec<(i64, Option<String>, String)> = params
                 .get("episodes")
@@ -484,7 +529,7 @@ async fn dispatch(line: &str, engine: &Arc<TaskManager>, proxy: &ProxyInfo) -> S
                 })
                 .unwrap_or_default();
             match engine
-                .series_attach(series_id, title, task_id, current, &episodes)
+                .series_attach(series_id, title, task_id, current, &episodes, origin)
                 .await
             {
                 Ok(st) => ok_response(id, serde_json::to_value(st).unwrap_or_else(|_| json!({}))),
@@ -579,7 +624,8 @@ async fn dispatch(line: &str, engine: &Arc<TaskManager>, proxy: &ProxyInfo) -> S
             let Some(task_id) = params.get("taskId").and_then(|v| v.as_str()) else {
                 return error_response(id, -32602, "invalid params: taskId required");
             };
-            match engine.pause_task(task_id).await {
+            let automatic = params.get("automatic").and_then(|value| value.as_bool()).unwrap_or(false);
+            match engine.pause_task(task_id, automatic).await {
                 Ok(task) => ok_response(id, json!({ "task": task })),
                 Err(e) => error_response(id, -32000, &format!("pause task failed: {e}")),
             }
@@ -746,7 +792,7 @@ async fn dispatch(line: &str, engine: &Arc<TaskManager>, proxy: &ProxyInfo) -> S
                 return error_response(id, -32000, "mpv not attached");
             };
             let g = |k: &str| params.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            host.move_window(g("x"), g("y"), g("w"), g("h"));
+            host.move_window(g("x"), g("y"), g("w"), g("h"), g("clipBottom"));
             ok_response(id, json!({ "moved": true }))
         }
         // 视频表面显隐（切页隐藏但不暂停）：子窗口只吃 Win32 显隐，不吃 DOM display:none
@@ -843,6 +889,29 @@ async fn mpv_state_pump(engine: Arc<TaskManager>, host: Arc<pf_mpv::MpvHost>) {
             break;
         }
     }
+}
+
+fn saved_task_series_context(store: &pf_engine::CacheStore, task_id: &str) -> Option<Value> {
+    let (series_id, index) = store.series_episode_of(task_id)?;
+    let origin = store.series_playback_origin(&series_id).or_else(|| {
+        // Older task records used "<source ID or API>:<vod ID>" as the series key.
+        let (source_key, vod_id) = series_id.rsplit_once(':')?;
+        if let Some(source) = store.get_catalog_source(source_key).ok().flatten() {
+            return Some(json!({ "source": {
+                "sourceId": source.id, "siteName": source.name, "api": source.api, "vodId": vod_id
+            }}));
+        }
+        let api = reqwest::Url::parse(source_key).ok()?;
+        matches!(api.scheme(), "http" | "https").then(|| json!({ "source": {
+            "siteName": api.host_str(), "api": source_key, "vodId": vod_id
+        }}))
+    });
+    let episodes: Vec<_> = store.series_episode_list(&series_id).into_iter()
+        .map(|ep| json!({ "index": ep.idx, "name": ep.name, "url": ep.url }))
+        .collect();
+    Some(json!({
+        "title": store.series_title(&series_id), "index": index, "episodes": episodes, "origin": origin,
+    }))
 }
 
 fn ok_response(id: Value, result: Value) -> String {

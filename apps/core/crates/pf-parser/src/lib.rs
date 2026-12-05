@@ -91,6 +91,8 @@ pub struct MediaIR {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub map_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_range: Option<(u64, u64)>,
 }
 
 /// master playlist 中的变体条目
@@ -231,6 +233,7 @@ pub fn build_mp4_ir(url: &str, content_length: u64, chunk: u64) -> MediaIR {
         live: false,
         total_duration: None,
         map_uri: None,
+        map_range: None,
     }
 }
 
@@ -331,6 +334,7 @@ pub fn parse_media(text: &str, base_url: &str) -> Result<MediaIR, String> {
     let mut byterange_next_off: u64 = 0;
     let mut live = true;
     let mut map_uri: Option<String> = None;
+    let mut map_range = None;
 
     for raw in text.lines() {
         let line = raw.trim();
@@ -354,26 +358,21 @@ pub fn parse_media(text: &str, base_url: &str) -> Result<MediaIR, String> {
                 });
             }
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
-            // fMP4 init 段（P6 合并导出前置拼接；BYTERANGE 变体极罕见，暂不处理）
-            let uri = parse_attributes(rest)
-                .into_iter()
-                .find(|(a, _)| a == "URI")
-                .map(|(_, v)| v);
-            if let Some(u) = uri {
-                map_uri = Some(resolve_url(base_url, &u));
+            let attributes = parse_attributes(rest);
+            if let Some((_, uri)) = attributes.iter().find(|(name, _)| name == "URI") {
+                map_uri = Some(resolve_url(base_url, uri));
+                map_range = attributes.iter()
+                    .find(|(name, _)| name == "BYTERANGE")
+                    .and_then(|(_, range)| parse_media_range(range, 0));
             }
         } else if let Some(rest) = line.strip_prefix("#EXTINF:") {
             // 形如 "9.009," —— 取逗号前的时长
             pending_dur = rest.split(',').next().and_then(|d| d.trim().parse().ok());
         } else if let Some(rest) = line.strip_prefix("#EXT-X-BYTERANGE:") {
             // 形如 "length[@offset]"；offset 缺省 = 上一分片结束处
-            let mut it = rest.trim().split('@');
-            let len = it.next().and_then(|v| v.parse().ok());
-            let off = it.next().and_then(|v| v.parse().ok());
-            if let Some(len) = len {
-                let start = off.unwrap_or(byterange_next_off);
-                pending_byterange = Some((start, len));
-                byterange_next_off = start + len;
+            pending_byterange = parse_media_range(rest, byterange_next_off);
+            if let Some((offset, len)) = pending_byterange {
+                byterange_next_off = offset + len;
             }
         } else if line == "#EXT-X-ENDLIST" {
             live = false;
@@ -403,7 +402,18 @@ pub fn parse_media(text: &str, base_url: &str) -> Result<MediaIR, String> {
         live,
         total_duration: Some(total),
         map_uri,
+        map_range,
     })
+}
+
+fn parse_media_range(value: &str, default_offset: u64) -> Option<(u64, u64)> {
+    let value = value.trim();
+    let (length, offset) = match value.split_once('@') {
+        Some((length, offset)) => (length, offset.parse().ok()?),
+        None => (value, default_offset),
+    };
+    let length = length.parse().ok()?;
+    (length > 0 && offset.checked_add(length).is_some()).then_some((offset, length))
 }
 
 // ---------- 网络加载 ----------

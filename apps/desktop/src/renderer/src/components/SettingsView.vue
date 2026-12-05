@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { Button as AButton, Progress as AProgress } from '@arco-design/web-vue'
 import type { CacheMode, DanmakuSettings, SrcCachePolicy, SrcCacheStats } from '@polyframe/shared'
 import { usePlayerStore } from '../stores/player'
 import { useCatalogStore } from '../stores/catalog'
@@ -49,13 +50,19 @@ function onSaveUpdateSource(): void {
 }
 
 function onUpdBool(key: 'enabled' | 'autoDownload', ev: Event): void {
-  const v = (ev.target as HTMLInputElement).checked
-  void upd.setConfig({ [key]: v })
+  const input = ev.target as HTMLInputElement
+  void upd.setConfig({ [key]: input.checked }).catch((error: Error) => {
+    input.checked = upd.st.config[key]
+    notify(error.message)
+  })
 }
 
 function onUpdInterval(ev: Event): void {
-  const v = Number((ev.target as HTMLSelectElement).value)
-  if (Number.isFinite(v)) void upd.setConfig({ intervalHours: v })
+  const select = ev.target as HTMLSelectElement
+  void upd.setConfig({ intervalHours: Number(select.value) }).catch((error: Error) => {
+    select.value = String(upd.st.config.intervalHours)
+    notify(error.message)
+  })
 }
 
 const PHASE_TEXT: Record<UpdatePhase, string> = {
@@ -586,17 +593,17 @@ async function onProbeAll(): Promise<void> {
 
         <template v-if="policy">
           <div class="kv">
-            <span class="k">播完 TTL</span>
+            <span class="k">播放完成后保留</span>
             <select v-model.number="policy.retainDays" class="mode-select">
               <option :value="-1">永久</option>
-              <option :value="0">播完即删</option>
+              <option :value="0">到期即清理</option>
               <option :value="1">1 天</option>
               <option :value="7">7 天</option>
               <option :value="30">30 天</option>
             </select>
           </div>
           <div class="kv">
-            <span class="k">未播完 LRU</span>
+            <span class="k">未播完保留</span>
             <select v-model.number="policy.unfinishedDays" class="mode-select">
               <option :value="7">7 天</option>
               <option :value="14">14 天</option>
@@ -611,8 +618,7 @@ async function onProbeAll(): Promise<void> {
             <button class="primary" @click="onSavePolicy">保存策略</button>
           </div>
           <p class="note foot">
-            当前：播完保留 {{ retainDayLabel(policy.retainDays) }} · 未播完
-            {{ policy.unfinishedDays }} 天 · 上限 {{ policy.capacityGb }} GB（每 60s 清理一轮）
+            实际播放覆盖至少 90% 且到达片尾附近后，缓存保留 {{ retainDayLabel(policy.retainDays) }}。未播完的缓存保留 {{ policy.unfinishedDays }} 天。未播放且无缓存的等待、解析或失败记录在 24 小时后清理。
           </p>
         </template>
         <p v-else class="dim empty-hint">内核在线后载入清理策略</p>
@@ -773,7 +779,7 @@ async function onProbeAll(): Promise<void> {
 
       <!-- 下载进度条 -->
       <div v-if="upd.st.phase === 'downloading' && upd.st.progress" class="upd-progress">
-        <div class="bar"><div class="fill" :style="{ width: upd.pct >= 0 ? `${(upd.pct * 100).toFixed(1)}%` : '50%' }"></div></div>
+        <AProgress :percent="Math.max(0, upd.pct)" :show-text="false" :color="'var(--accent)'" />
         <span class="mono small">
           {{ upd.pct >= 0 ? `${(upd.pct * 100).toFixed(0)}%` : '' }}
           {{ (upd.st.progress.received / 1048576).toFixed(1) }}/{{ upd.st.progress.total ? (upd.st.progress.total / 1048576).toFixed(1) + ' MB' : '—' }}
@@ -781,16 +787,16 @@ async function onProbeAll(): Promise<void> {
         </span>
       </div>
 
-      <details v-if="upd.st.latest && (upd.st.phase === 'available' || upd.st.phase === 'downloaded') && upd.st.latest.notes" class="upd-notes">
+      <details v-if="upd.st.latest && ['available', 'downloaded', 'restart-required'].includes(upd.st.phase) && upd.st.latest.notes" class="upd-notes">
         <summary>查看更新说明</summary>
         <pre class="notes-body">{{ upd.st.latest.notes }}</pre>
       </details>
 
       <div class="btn-row">
-        <button class="mini" :disabled="['checking', 'applying', 'restart-required'].includes(upd.st.phase) || upd.downloading" @click="upd.check()">
+        <AButton size="small" :disabled="['checking', 'applying', 'restart-required'].includes(upd.st.phase) || upd.downloading" @click="upd.check()">
           {{ upd.st.phase === 'checking' ? '检查中…' : '检查更新' }}
-        </button>
-        <button v-if="upd.st.phase === 'available'" class="mini" @click="upd.download()">下载升级包</button>
+        </AButton>
+        <AButton v-if="upd.st.phase === 'available'" size="small" @click="upd.download()">下载升级包</AButton>
         <button
           v-if="upd.st.phase === 'downloaded'"
           class="mini primary"
@@ -807,14 +813,9 @@ async function onProbeAll(): Promise<void> {
       </div>
       <p v-if="upd.st.pkg" class="note foot">
         就绪包：{{ upd.st.pkg.name }}<span v-if="upd.st.pkg.shaVerified">（SHA256 已校验）</span>
-        <span v-if="upd.st.form === 'portable' && upd.st.phase === 'downloaded' && upd.st.config.enabled && upd.st.config.autoDownload && upd.st.pkg.verifiedRepo !== upd.st.config.repo">
-          。自动替换需要 GitHub 官方摘要，可在这里手动升级。
-        </span>
       </p>
       <p v-else class="note foot">
-        {{ upd.formLabel === '便携版'
-          ? '绿色版校验通过后自动更新，重启后生效。上一版可从备份还原，回退后暂停自动下载。'
-          : '安装版升级 = 静默重装（沿用原安装目录）后自动拉起新版；用户数据在 %LOCALAPPDATA%/PolyFrame，升级不丢。' }}
+        {{ upd.formLabel === '便携版' ? '下载完成后点击重启更新。可从备份还原上一版。' : '下载完成后点击重启，更新会沿用当前安装目录。' }}
       </p>
 
       <h4 class="sub-title">自动检查</h4>
@@ -825,7 +826,7 @@ async function onProbeAll(): Promise<void> {
         </label>
         <label class="dm-switch">
           <input type="checkbox" :checked="upd.st.config.autoDownload" @change="onUpdBool('autoDownload', $event)" />
-          <span>{{ upd.st.form === 'portable' ? '自动下载并替换校验通过的新版' : '发现新版后自动下载升级包' }}</span>
+          <span>发现新版后自动下载升级包</span>
         </label>
         <div class="kv">
           <span class="k">检查间隔</span>
@@ -901,7 +902,7 @@ async function onProbeAll(): Promise<void> {
                 <td class="mono">{{ formatVersion(r.tag) }}<span v-if="formatVersion(r.tag) === formatVersion(upd.st.currentVersion)" class="badge builtin-tag">当前</span></td>
               <td class="mono">{{ fmtDate(r.publishedAt) }}</td>
               <td class="col-ops">
-                  <button class="mini danger" :disabled="['applying', 'restart-required'].includes(upd.st.phase)" @click="upd.installVersion(r.tag)">下载并安装</button>
+                  <button class="mini danger" :disabled="['applying', 'restart-required'].includes(upd.st.phase) || upd.downloading" @click="upd.installVersion(r.tag)">下载此版本</button>
               </td>
             </tr>
             <tr v-if="!upd.st.history.length">

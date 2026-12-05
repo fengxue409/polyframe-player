@@ -1,141 +1,60 @@
 #!/usr/bin/env node
 /**
- * 界面快照：用项目自带 Electron 当浏览器，把每个页面按多档视口截图。
- *
- * 为什么不用 playwright：渲染层是普通 Vue 应用，`window.polyframe` 缺失时
- * store 会自动退化到 browser 模式（首页回落演示库、其余页面走空态），
- * 所以直接加载构建产物 out/renderer 就能看到真实布局，不需要拉起内核。
- *
- * 用法：
- *   node ui-snapshot.mjs                 # 默认两组视口
- *   node ui-snapshot.mjs 1440x900        # 只跑一组
- *   PF_UITEST=1 node ui-snapshot.mjs     # 额外抓详情弹层 / 磁力任务行（喂假数据，
- *                                        依赖 main.ts 的 ?uitest 钩子）
- *   PF_THEME=light node ui-snapshot.mjs  # 截亮色皮肤，产物落 <视口>-light 目录
- *
- * 产物：.screenshots/ui/<视口>/<route>.png（外加 modal.png / modal-loading.png / magnet-tasks.png）
- *
- * 踩过的坑（与 e2e-cors.mjs 同源）：
- *   · ELECTRON_RUN_AS_NODE 不清掉，Electron 会退化成纯 Node；
- *   · electron.exe 必须用相对路径 spawn；
- *   · 入口用「目录 + package.json」，不要直接给 .cjs；
- *   · 窗口比屏幕宽会被 clamp，所以按实测 innerWidth 命名并记录到 meta.json。
+ * Vite + Chrome 界面快照。
+ * 用法：node ui-snapshot.mjs [1440x900]
+ * PF_THEME=light 截亮色皮肤，PF_UITEST=1 附加包含示例数据的界面。
+ * PF_BROWSER_URL 可连接单独启动的 Chrome 调试会话。
  */
-import { spawn } from 'node:child_process'
-import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import puppeteer from './apps/desktop/node_modules/puppeteer-core/lib/puppeteer/puppeteer-core.js'
+import { createServer } from './apps/desktop/node_modules/vite/dist/node/index.js'
 
-const ROOT = process.cwd()
-const RENDERER = path.join(ROOT, 'apps/desktop/out/renderer')
-const ELECTRON = 'apps/desktop/node_modules/electron/dist/electron.exe'
-const APP_DIR = path.join(ROOT, '.uishop-app')
+const ROOT = fileURLToPath(new URL('.', import.meta.url))
 const OUT_DIR = path.join(ROOT, '.screenshots/ui')
-/** PF_THEME=light 时改截亮色皮肤，产物落到 <视口>-light 目录 */
 const THEME = process.env.PF_THEME === 'light' ? 'light' : 'dark'
-
 const ROUTES = ['home', 'discover', 'player', 'parse', 'netdisk', 'magnet', 'library', 'history', 'tasks', 'settings']
-const arg = process.argv.find((a) => /^\d+x\d+$/.test(a))
-const VIEWPORTS = arg
-  ? [arg.split('x').map(Number)]
-  : [
-      [1440, 900],
-      [820, 620]
-    ]
+const size = process.argv.find((arg) => /^[0-9]+x[0-9]+$/.test(arg))
+const VIEWPORTS = size ? [size.split('x').map(Number)] : [[1440, 900], [820, 620]]
 
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.woff2': 'font/woff2',
-  '.pem': 'application/x-pem-file'
-}
-
-if (!fs.existsSync(path.join(RENDERER, 'index.html'))) {
-  console.error(`找不到构建产物：${RENDERER}/index.html\n先跑 pnpm --filter @polyframe/desktop build`)
-  process.exit(1)
-}
-
-const server = http.createServer((req, res) => {
-  const p = decodeURIComponent(new URL(req.url, 'http://127.0.0.1').pathname)
-  const file = path.join(RENDERER, p === '/' ? 'index.html' : p)
-  if (!file.startsWith(RENDERER) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
-    res.writeHead(404).end()
-    return
-  }
-  res.writeHead(200, { 'content-type': MIME[path.extname(file)] ?? 'application/octet-stream' })
-  fs.createReadStream(file).pipe(res)
-})
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-const port = server.address().port
-
-fs.mkdirSync(APP_DIR, { recursive: true })
-fs.writeFileSync(path.join(APP_DIR, 'package.json'), JSON.stringify({ name: 'pf-ui-shop', main: 'main.cjs' }))
-
-fs.writeFileSync(
-  path.join(APP_DIR, 'main.cjs'),
-  `const { app, BrowserWindow } = require('electron')
-const fs = require('fs')
-const path = require('path')
-const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, 'args.json'), 'utf8'))
-const dump = (o) => { try { fs.writeFileSync(cfg.outFile, JSON.stringify(o, null, 2)) } catch {} }
-process.on('uncaughtException', (e) => dump({ error: String((e && e.stack) || e).slice(0, 800) }))
-app.disableHardwareAcceleration()
-app.on('window-all-closed', () => {}) // 别让窗口销毁把 app 退掉
-app.whenReady().then(async () => {
-  const [w, h] = cfg.viewport
-  const win = new BrowserWindow({
-    width: w, height: h, show: false, backgroundColor: cfg.theme === 'light' ? '#f2f4f9' : '#0b0e14',
-    webPreferences: { backgroundThrottling: false, paintWhenInitiallyHidden: true }
-  })
+async function capture(page, cfg) {
   const meta = { viewport: cfg.viewport, actual: null, shots: [], errors: [] }
-  win.webContents.on('console-message', (...a) => {
-    const d = a[0] && typeof a[0] === 'object' && 'message' in a[0] ? a[0] : { level: a[1], message: a[2] }
-    if (d.level === 'error' || d.level === 3) meta.errors.push(String(d.message).slice(0, 300))
+  page.on('console', (message) => {
+    if (message.type() === 'error') meta.errors.push(message.text().slice(0, 300))
   })
-  await win.loadURL(cfg.pageUrl)
-  // P34：亮色皮肤靠 localStorage 驱动，必须在导航前写入再重载，否则截到的是暗色。
-  // 直接改 data-theme 没用：设置页的分段控件读的是 store，会和画面不一致。
-  if (cfg.theme === 'light') {
-    const reloaded = new Promise((res) => win.webContents.once('did-finish-load', res))
-    await win.webContents
-      .executeJavaScript("try{localStorage.setItem('pf.theme','light')}catch(e){}")
-      .catch(() => {})
-    win.webContents.reload()
-    await reloaded
-  }
+  page.on('pageerror', (error) => meta.errors.push(String(error).slice(0, 300)))
+  await page.evaluateOnNewDocument((theme) => localStorage.setItem('pf.theme', theme), cfg.theme)
+  await page.goto(cfg.pageUrl)
   // 等应用挂载（导航按钮出现）
   for (let i = 0; i < 50; i++) {
-    const ok = await win.webContents.executeJavaScript('!!document.querySelector(".nav-item")').catch(() => false)
+    const ok = await page.evaluate('!!document.querySelector(".nav-item")').catch(() => false)
     if (ok) break
     await new Promise((r) => setTimeout(r, 200))
   }
-  meta.actual = await win.webContents.executeJavaScript('({ w: innerWidth, h: innerHeight })')
+  meta.actual = await page.evaluate('({ w: innerWidth, h: innerHeight })')
   for (const route of cfg.routes) {
     const label = cfg.labels[route]
     // P53：发现已并入首页 —— nav 里没有「发现」时，先点首页 nav 再点 view-seg 里的同名 tab
-    const clicked = await win.webContents.executeJavaScript(
-      \`(() => {
-        const label = \${JSON.stringify(label)};
+    const clicked = await page.evaluate(
+      `(() => {
+        const label = ${JSON.stringify(label)};
         const nav = [...document.querySelectorAll('.nav-item')];
-        const b = nav.find(x => (x.getAttribute('title')||'').trim() === label);
+        const b = nav.find(x => (x.getAttribute('aria-label')||'').trim() === label);
         if (b) { b.click(); return 'nav' }
         const tab = [...document.querySelectorAll('.view-seg button')].find(x => (x.textContent||'').trim() === label);
         if (tab) {
-          const home = nav.find(x => (x.getAttribute('title')||'').trim() === '首页');
+          const home = nav.find(x => (x.getAttribute('aria-label')||'').trim() === '首页');
           if (home) home.click();
           tab.click();
           return 'tab'
         }
         return false
-      })()\`
+      })()`
     ).catch(() => false)
     await new Promise((r) => setTimeout(r, cfg.wait))
-    // 强制两帧：隐藏窗口下 capturePage 容易拿到上一帧（切页后会串页）
-    const state = await win.webContents.executeJavaScript(\`new Promise((res) => {
+    // 强制两帧：让布局稳定后再测量
+    const state = await page.evaluate(`new Promise((res) => {
       requestAnimationFrame(() => requestAnimationFrame(() => {
         const act = document.querySelector('.nav-item.active');
         const view = [...document.querySelectorAll('.content > *')].find(el => getComputedStyle(el).display !== 'none');
@@ -154,7 +73,7 @@ app.whenReady().then(async () => {
           return { w: Math.round(r.width), h: Math.round(r.height), t: Math.round(r.top), l: Math.round(r.left) };
         };
         res({
-          active: act ? (act.getAttribute('title')||'') : '',
+          active: act ? (act.getAttribute('aria-label')||'') : '',
           view: view ? view.className : '',
           h: document.documentElement.scrollHeight,
           docOvf: document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -167,37 +86,35 @@ app.whenReady().then(async () => {
           }
         });
       }))
-    })\`).catch(() => ({}))
-    await win.webContents.capturePage() // 丢弃首帧
+    })`).catch(() => ({}))
     await new Promise((r) => setTimeout(r, 140))
-    const img = await win.webContents.capturePage()
+    const img = Buffer.from(await page.screenshot())
     const file = path.join(cfg.outDir, route + '.png')
-    fs.writeFileSync(file, img.toPNG())
-    meta.shots.push({ route, clicked, ...state, file, w: img.getSize().width, h: img.getSize().height })
+    fs.writeFileSync(file, img)
+    meta.shots.push({ route, clicked, ...state, file, w: img.readUInt32BE(16), h: img.readUInt32BE(20) })
   }
   // 详情弹层单独抓一张：回首页点第一张卡片（弹层是全局单例，不属于任何 route）
   if (cfg.modalSel) {
-    await win.webContents.executeJavaScript(\`(() => { const b = [...document.querySelectorAll('.nav-item')].find(x => (x.getAttribute('title')||'').trim() === '首页'); if (b) b.click() })()\`).catch(() => {})
+    await page.evaluate(`(() => { const b = [...document.querySelectorAll('.nav-item')].find(x => (x.getAttribute('aria-label')||'').trim() === '首页'); if (b) b.click() })()`).catch(() => {})
     await new Promise((r) => setTimeout(r, 900))
-    const opened = await win.webContents.executeJavaScript(
-      \`(() => {
+    const opened = await page.evaluate(
+      `(() => {
         const c = window.__pfCatalog;
         if (c) {
-          c.$patch(\${JSON.stringify(cfg.fakeDetail)});
+          c.$patch(${JSON.stringify(cfg.fakeDetail)});
           return 'patched';
         }
-        const el = document.querySelector(\${JSON.stringify(cfg.modalSel)});
+        const el = document.querySelector(${JSON.stringify(cfg.modalSel)});
         if (!el) return 'no-card';
         el.click();
         return 'clicked';
-      })()\`
+      })()`
     ).catch(() => false)
     await new Promise((r) => setTimeout(r, 1800))
     // 同 route 的坑：隐藏窗口下首帧可能是旧的，先丢一次再截
-    await win.webContents.executeJavaScript('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))').catch(() => {})
-    await win.webContents.capturePage()
+    await page.evaluate('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))').catch(() => {})
     await new Promise((r) => setTimeout(r, 200))
-    const info = await win.webContents.executeJavaScript(\`(() => {
+    const info = await page.evaluate(`(() => {
       const m = document.querySelector('.modal.detail-modal');
       if (!m) return { mounted: false, toast: (document.querySelector('.toast') || {}).textContent || '' };
       const r = m.getBoundingClientRect();
@@ -209,58 +126,55 @@ app.whenReady().then(async () => {
         eps: m.querySelectorAll('.ep-btn').length,
         sources: m.querySelectorAll('.src-chips .chip').length
       };
-    })()\`).catch((e) => ({ err: String(e) }))
-    const img2 = await win.webContents.capturePage()
-    fs.writeFileSync(path.join(cfg.outDir, 'modal.png'), img2.toPNG())
+    })()`).catch((e) => ({ err: String(e) }))
+    const img2 = await page.screenshot()
+    fs.writeFileSync(path.join(cfg.outDir, 'modal.png'), img2)
     meta.modal = { opened, ...info }
 
     // 首屏骨架：把 detail 清空、detailLoading 置真，验证骨架与真实内容同构
-    await win.webContents.executeJavaScript(\`(() => { const c = window.__pfCatalog; if (c) c.$patch({ detail: null, detailLoading: true }) })()\`).catch(() => {})
+    await page.evaluate(`(() => { const c = window.__pfCatalog; if (c) c.$patch({ detail: null, detailLoading: true }) })()`).catch(() => {})
     await new Promise((r) => setTimeout(r, 400))
-    await win.webContents.capturePage()
     await new Promise((r) => setTimeout(r, 160))
-    const img3 = await win.webContents.capturePage()
-    fs.writeFileSync(path.join(cfg.outDir, 'modal-loading.png'), img3.toPNG())
+    const img3 = await page.screenshot()
+    fs.writeFileSync(path.join(cfg.outDir, 'modal-loading.png'), img3)
   }
 
   // 磁力页任务行：真实行样式只在有任务时出现，这里喂一份覆盖全状态的假数据
   if (cfg.fakeMagnet) {
-    await win.webContents.executeJavaScript(
-      \`(() => { const b = [...document.querySelectorAll('.nav-item')].find(x => (x.getAttribute('title')||'').trim() === '磁力'); if (b) b.click() })()\`
+    await page.evaluate(
+      `(() => { const b = [...document.querySelectorAll('.nav-item')].find(x => (x.getAttribute('aria-label')||'').trim() === '磁力'); if (b) b.click() })()`
     ).catch(() => {})
     await new Promise((r) => setTimeout(r, 800))
     // 先把上一段留下的详情弹层关掉，别让它盖住磁力列表
-    await win.webContents.executeJavaScript(\`(() => { const c = window.__pfCatalog; if (c) c.$patch({ detail: null, detailLoading: false }) })()\`).catch(() => {})
-    await win.webContents.executeJavaScript(\`(() => { const m = window.__pfMagnet; if (m) m.$patch(\${JSON.stringify(cfg.fakeMagnet)}) })()\`).catch(() => {})
+    await page.evaluate(`(() => { const c = window.__pfCatalog; if (c) c.$patch({ detail: null, detailLoading: false }) })()`).catch(() => {})
+    await page.evaluate(`(() => { const m = window.__pfMagnet; if (m) m.$patch(${JSON.stringify(cfg.fakeMagnet)}) })()`).catch(() => {})
     await new Promise((r) => setTimeout(r, 500))
-    await win.webContents.executeJavaScript('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))').catch(() => {})
-    await win.webContents.capturePage()
+    await page.evaluate('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))').catch(() => {})
     await new Promise((r) => setTimeout(r, 180))
-    const img4 = await win.webContents.capturePage()
-    fs.writeFileSync(path.join(cfg.outDir, 'magnet-tasks.png'), img4.toPNG())
-    const rows = await win.webContents.executeJavaScript('document.querySelectorAll(".task").length').catch(() => 0)
+    const img4 = await page.screenshot()
+    fs.writeFileSync(path.join(cfg.outDir, 'magnet-tasks.png'), img4)
+    const rows = await page.evaluate('document.querySelectorAll(".task").length').catch(() => 0)
     meta.magnetRows = rows
   }
   // 调试抽屉：P30 起面板是 fixed 底部 dock，需要一张展开态截图（含假多源 + 日志）
   if (cfg.fakePlayer) {
-    await win.webContents.executeJavaScript(
-      \`(() => { const b = [...document.querySelectorAll('.nav-item')].find(x => (x.getAttribute('title')||'').trim() === '播放'); if (b) b.click() })()\`
+    await page.evaluate(
+      `(() => { const b = [...document.querySelectorAll('.nav-item')].find(x => (x.getAttribute('aria-label')||'').trim() === '播放'); if (b) b.click() })()`
     ).catch(() => {})
     await new Promise((r) => setTimeout(r, 700))
-    await win.webContents.executeJavaScript(
-      \`(() => { const p = window.__pfPlayer; if (p) p.$patch(\${JSON.stringify(cfg.fakePlayer)}); return !!p })()\`
+    await page.evaluate(
+      `(() => { const p = window.__pfPlayer; if (p) p.$patch(${JSON.stringify(cfg.fakePlayer)}); return !!p })()`
     ).catch(() => {})
     await new Promise((r) => setTimeout(r, 300))
-    const opened = await win.webContents.executeJavaScript(
-      \`(() => { const b = document.querySelector('.dock-pill'); if (!b) return false; b.click(); return true })()\`
+    const opened = await page.evaluate(
+      `(() => { const b = document.querySelector('.dock-pill'); if (!b) return false; b.click(); return true })()`
     ).catch(() => false)
     await new Promise((r) => setTimeout(r, 520))
-    await win.webContents.executeJavaScript('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))').catch(() => {})
-    await win.webContents.capturePage()
+    await page.evaluate('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))').catch(() => {})
     await new Promise((r) => setTimeout(r, 180))
-    const img5 = await win.webContents.capturePage()
-    fs.writeFileSync(path.join(cfg.outDir, 'debug-dock.png'), img5.toPNG())
-    const dockInfo = await win.webContents.executeJavaScript(\`(() => {
+    const img5 = await page.screenshot()
+    fs.writeFileSync(path.join(cfg.outDir, 'debug-dock.png'), img5)
+    const dockInfo = await page.evaluate(`(() => {
       const d = document.querySelector('.dock');
       if (!d) return { mounted: false };
       const r = d.getBoundingClientRect();
@@ -286,26 +200,25 @@ app.whenReady().then(async () => {
         logs: d.querySelectorAll('.log li').length,
         bodyScroll: body ? body.scrollHeight - body.clientHeight : 0
       };
-    })()\`).catch((e) => ({ err: String(e) }))
+    })()`).catch((e) => ({ err: String(e) }))
     meta.dock = { opened, ...dockInfo }
   }
 
   // 播放历史：浏览器模式下永远空列表，喂一份覆盖今天/昨天/前天的假数据才能验分组与卡片
   if (cfg.fakeHistory) {
-    await win.webContents.executeJavaScript(
-      \`(() => { const b = [...document.querySelectorAll('.nav-item')].find(x => (x.getAttribute('title')||'').trim() === '历史'); if (b) b.click() })()\`
+    await page.evaluate(
+      `(() => { const b = [...document.querySelectorAll('.nav-item')].find(x => (x.getAttribute('aria-label')||'').trim() === '历史'); if (b) b.click() })()`
     ).catch(() => {})
     await new Promise((r) => setTimeout(r, 750))
-    await win.webContents.executeJavaScript(
-      \`(() => { const h = window.__pfHistory; if (h) h.$patch(\${JSON.stringify(cfg.fakeHistory)}) })()\`
+    await page.evaluate(
+      `(() => { const h = window.__pfHistory; if (h) h.$patch(${JSON.stringify(cfg.fakeHistory)}) })()`
     ).catch(() => {})
     await new Promise((r) => setTimeout(r, 450))
-    await win.webContents.executeJavaScript('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))').catch(() => {})
-    await win.webContents.capturePage()
+    await page.evaluate('new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))').catch(() => {})
     await new Promise((r) => setTimeout(r, 170))
-    const img6 = await win.webContents.capturePage()
-    fs.writeFileSync(path.join(cfg.outDir, 'history-cards.png'), img6.toPNG())
-    const hist = await win.webContents.executeJavaScript(\`(() => {
+    const img6 = await page.screenshot()
+    fs.writeFileSync(path.join(cfg.outDir, 'history-cards.png'), img6)
+    const hist = await page.evaluate(`(() => {
       const groups = [...document.querySelectorAll('.hist-group')];
       const cards = [...document.querySelectorAll('.hist-group .grid > .item')];
       const hs = cards.map((c) => Math.round(c.getBoundingClientRect().height));
@@ -320,14 +233,12 @@ app.whenReady().then(async () => {
         cardH: hs.length ? { min: Math.min.apply(null, hs), max: Math.max.apply(null, hs) } : null,
         thumbAR: tb ? +(tb.width / tb.height).toFixed(3) : 0
       };
-    })()\`).catch((e) => ({ err: String(e) }))
+    })()`).catch((e) => ({ err: String(e) }))
     meta.history = hist
   }
 
-  dump(meta)
-  app.exit(0)
-}).catch((e) => { dump({ error: String((e && e.stack) || e) }); app.exit(1) })`
-)
+  return meta
+}
 
 /** 详情弹层用的假数据：浏览器调试模式没有内核，点卡片起播必然失败，只能直接喂状态 */
 const FAKE_DETAIL = {
@@ -527,74 +438,65 @@ const LABELS = {
   settings: '设置'
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const server = await createServer({
+  configFile: path.join(ROOT, 'apps/desktop/vite.config.ts'),
+  server: { host: '127.0.0.1', port: 0, strictPort: false }
+})
+await server.listen()
+const { port } = server.httpServer.address()
+const browserURL = process.env.PF_BROWSER_URL
+let browser
 let failed = 0
+try {
+  const executablePath = process.env.PF_CHROME_PATH
+  browser = browserURL
+    ? await puppeteer.connect({ browserURL })
+    : await puppeteer.launch(executablePath ? { executablePath } : { channel: 'chrome' })
+  for (const [w, h] of VIEWPORTS) {
+    const dir = path.join(OUT_DIR, w + 'x' + h + (THEME === 'light' ? '-light' : ''))
+    fs.mkdirSync(dir, { recursive: true })
+    const page = await browser.newPage()
+    let meta
+    try {
+      await page.setViewport({ width: w, height: h })
+      const uitest = process.env.PF_UITEST === '1'
+      meta = await capture(page, {
+        viewport: [w, h], theme: THEME,
+        pageUrl: 'http://127.0.0.1:' + port + (uitest ? '/?uitest=1' : '/'),
+        outDir: dir, wait: 500, routes: ROUTES, labels: LABELS, modalSel: '.v-card',
+        fakeDetail: FAKE_DETAIL, fakeMagnet: FAKE_MAGNET, fakePlayer: FAKE_PLAYER,
+        fakeHistory: uitest ? makeFakeHistory() : null
+      })
+    } catch (error) {
+      meta = { error: String(error) }
+    } finally {
+      await page.close()
+    }
+    fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2))
+    if (!meta || meta.error) {
+      failed++
+      console.log(`✗ ${w}x${h} 失败：${meta?.error ?? '无输出'}`)
+      continue
+    }
+    const real = meta.actual
+    console.log(`✓ ${w}x${h}（实测 ${real.w}x${real.h}）→ ${meta.shots.length} 张`)
+    for (const s of meta.shots) {
+      const flags = []
+      if (s.docOvf > 0) flags.push(`文档横向溢出 ${s.docOvf}px`)
+      if (s.ovf?.length) flags.push(`溢出元素 ${s.ovf.length}`)
+      if (flags.length) console.log(`  ! ${s.route}：${flags.join(' / ')} → ${(s.ovf || []).join(', ')}`)
+    }
+    if (meta.modal) console.log('  弹层：', JSON.stringify(meta.modal))
+    if (meta.errors.length) {
+      console.log(`  renderer 报错 ${meta.errors.length} 条：`)
+      for (const e of [...new Set(meta.errors)].slice(0, 6)) console.log('   ·', e)
+    }
+  }
 
-for (const [w, h] of VIEWPORTS) {
-  const dir = path.join(OUT_DIR, `${w}x${h}${THEME === 'light' ? '-light' : ''}`)
-  fs.mkdirSync(dir, { recursive: true })
-  const outFile = path.join(dir, 'meta.json')
-  fs.rmSync(outFile, { force: true })
-  fs.writeFileSync(
-    path.join(APP_DIR, 'args.json'),
-    JSON.stringify({
-      viewport: [w, h],
-      theme: THEME,
-      pageUrl: `http://127.0.0.1:${port}/index.html${process.env.PF_UITEST === '1' ? '?uitest=1' : ''}`,
-      outDir: dir,
-      outFile,
-      wait: 700,
-      routes: ROUTES,
-      labels: LABELS,
-      modalSel: '.v-card',
-      fakeDetail: FAKE_DETAIL,
-      fakeMagnet: FAKE_MAGNET,
-      fakePlayer: FAKE_PLAYER,
-      // 历史卡片墙只在有记录时渲染，浏览器模式下永远空 —— 仅 UITEST 时喂数据
-      fakeHistory: process.env.PF_UITEST === '1' ? makeFakeHistory() : null
-    })
-  )
-  const env = { ...process.env }
-  delete env.ELECTRON_RUN_AS_NODE
-  const p = spawn(ELECTRON, [APP_DIR], { stdio: ['ignore', 'pipe', 'pipe'], env })
-  let err = ''
-  p.stderr.setEncoding('utf8')
-  p.stderr.on('data', (d) => (err += d))
-  await new Promise((resolve) => {
-    const t = setTimeout(() => p.kill(), 120000)
-    p.on('exit', () => {
-      clearTimeout(t)
-      resolve()
-    })
-  })
-  let meta = null
-  try {
-    meta = JSON.parse(fs.readFileSync(outFile, 'utf8'))
-  } catch {
-    /* 下面统一报错 */
-  }
-  if (!meta || meta.error) {
-    failed++
-    console.log(`✗ ${w}x${h} 失败：${meta?.error ?? (err.slice(-400) || '无输出')}`)
-    continue
-  }
-  const real = meta.actual
-  console.log(`✓ ${w}x${h}（实测 ${real.w}x${real.h}）→ ${meta.shots.length} 张`)
-  for (const s of meta.shots) {
-    const flags = []
-    if (s.docOvf > 0) flags.push(`文档横向溢出 ${s.docOvf}px`)
-    if (s.ovf?.length) flags.push(`溢出元素 ${s.ovf.length}`)
-    if (flags.length) console.log(`  ! ${s.route}：${flags.join(' / ')} → ${(s.ovf || []).join(', ')}`)
-  }
-  if (meta.modal) console.log('  弹层：', JSON.stringify(meta.modal))
-  if (meta.errors.length) {
-    console.log(`  renderer 报错 ${meta.errors.length} 条：`)
-    for (const e of [...new Set(meta.errors)].slice(0, 6)) console.log('   ·', e)
-  }
+
+} finally {
+  if (browserURL) browser?.disconnect()
+  else await browser?.close()
+  await server.close()
 }
-
-server.close()
-if (process.env.PF_KEEP !== "1") fs.rmSync(APP_DIR, { recursive: true, force: true })
-await sleep(50)
-console.log(failed ? `\n有 ${failed} 组失败` : `\n全部完成：${path.join(OUT_DIR, '<视口>/<route>.png')}`)
-process.exit(failed ? 1 : 0)
+process.exitCode = failed ? 1 : 0

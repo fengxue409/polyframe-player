@@ -1,0 +1,777 @@
+use reqwest::{
+    header::{ACCEPT, CONTENT_RANGE, RANGE},
+    Client, Response, StatusCode, Url,
+};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::{
+    fs,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+    sync::{Mutex as AsyncMutex, Notify},
+    time::{sleep, timeout},
+};
+
+const REPO: &str = "fengxue409/polyframe-player";
+const MIRRORS: [&str; 4] = ["gh-proxy.com", "ghfast.top", "ghproxy.net", "gh.llkk.cc"];
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Config {
+    enabled: bool,
+    auto_download: bool,
+    interval_hours: u64,
+    repo: String,
+    extra_channels: Vec<String>,
+    disabled_channels: Vec<String>,
+    last_good_channel: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_download: true,
+            interval_hours: 6,
+            repo: std::env::var("PF_UPDATE_REPO").unwrap_or_else(|_| REPO.to_string()),
+            extra_channels: vec![],
+            disabled_channels: vec![],
+            last_good_channel: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(default)]
+struct Release {
+    tag_name: String,
+    name: Option<String>,
+    body: Option<String>,
+    published_at: Option<String>,
+    html_url: Option<String>,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<Asset>,
+}
+
+#[derive(Clone, Deserialize)]
+struct Asset {
+    name: String,
+    size: u64,
+    browser_download_url: String,
+    digest: Option<String>,
+}
+
+#[derive(Clone)]
+struct Package {
+    path: PathBuf,
+    tag: String,
+    name: String,
+    digest: String,
+    repo: String,
+}
+
+struct State {
+    config: Config,
+    phase: &'static str,
+    error: String,
+    latest: Option<Release>,
+    history: Vec<Value>,
+    progress: Option<Value>,
+    package: Option<Package>,
+    channel: String,
+}
+
+pub struct Updater {
+    data: Mutex<State>,
+    operation: AsyncMutex<()>,
+    reschedule: Notify,
+    client: Client,
+    version: Version,
+    form: &'static str,
+    target: Option<PathBuf>,
+    dir: PathBuf,
+    config_path: PathBuf,
+}
+
+type Result<T> = std::result::Result<T, String>;
+
+fn error(err: impl std::fmt::Display) -> String {
+    err.to_string()
+}
+
+fn version(tag: &str) -> Option<Version> {
+    Version::parse(tag.trim_start_matches(['v', 'V'])).ok()
+}
+
+fn digest(value: &str) -> Option<String> {
+    (value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| value.to_ascii_lowercase())
+}
+
+fn repo_valid(repo: &str) -> bool {
+    repo.split_once('/').is_some_and(|(owner, name)| {
+        [owner, name].iter().all(|part| {
+            !part.is_empty()
+                && !matches!(*part, "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        })
+    })
+}
+
+fn suffix(file: &Path, suffix: &str) -> PathBuf {
+    let mut path = file.as_os_str().to_owned();
+    path.push(suffix);
+    path.into()
+}
+
+impl Release {
+    fn info(&self) -> Value {
+        json!({ "tag": self.tag_name, "name": self.name.as_deref().unwrap_or(&self.tag_name),
+            "notes": self.body.as_deref().unwrap_or_default().chars().take(4000).collect::<String>(),
+            "publishedAt": self.published_at.as_deref().unwrap_or_default(), "url": self.html_url.as_deref().unwrap_or_default() })
+    }
+
+    fn asset(&self, repo: &str, portable: bool) -> Option<(&Asset, String)> {
+        if self.draft || self.prerelease {
+            return None;
+        }
+        let version = version(&self.tag_name)?;
+        let expected = if portable {
+            format!("polyframe.player.{version}.exe")
+        } else {
+            format!("polyframe.player.{version}.setup.exe")
+        };
+        let legacy_installer = format!("polyframe.player.setup.{version}.exe");
+        let prefix = format!("https://github.com/{repo}/releases/download/");
+        let usable = |asset: &Asset| {
+            asset.size > 0
+                && asset.browser_download_url.starts_with(&prefix)
+                && asset
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b))
+        };
+        let matching = |name: &str| {
+            self.assets
+                .iter()
+                .filter(|asset| usable(asset))
+                .find(|asset| asset.name.replace(' ', ".").eq_ignore_ascii_case(name))
+        };
+        let asset = matching(&expected)
+            .or_else(|| (!portable).then(|| matching(&legacy_installer)).flatten())?;
+        let checksum = asset
+            .digest
+            .as_deref()
+            .and_then(|value| value.strip_prefix("sha256:"))
+            .and_then(digest)?;
+        Some((asset, checksum))
+    }
+}
+
+impl Updater {
+    pub fn new(app: &AppHandle, root: &Path) -> Self {
+        let config_path = root.join("update-config.json");
+        let old_config = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|dir| dir.join("PolyFrame Player/update-config.json"));
+        let config = std::fs::read(&config_path)
+            .ok()
+            .or_else(|| old_config.and_then(|path| std::fs::read(path).ok()))
+            .and_then(|bytes| serde_json::from_slice::<Config>(&bytes).ok())
+            .unwrap_or_default();
+        let portable = std::env::var_os("PORTABLE_EXECUTABLE_FILE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_file());
+        let form = if cfg!(debug_assertions) {
+            "dev"
+        } else if portable.is_some() {
+            "portable"
+        } else {
+            "installer"
+        };
+        let target = (form != "dev")
+            .then(|| portable.or_else(|| std::env::current_exe().ok()))
+            .flatten();
+        let failure = target.as_deref().and_then(|exe| {
+            let path = suffix(exe, ".pfupdate-error");
+            let message = std::fs::read_to_string(&path).ok()?;
+            let _ = std::fs::remove_file(path);
+            Some(format!(
+                "更新失败：{}",
+                message.chars().take(500).collect::<String>()
+            ))
+        });
+        Self {
+            data: Mutex::new(State {
+                config,
+                phase: if failure.is_some() { "error" } else { "idle" },
+                error: failure.unwrap_or_default(),
+                latest: None,
+                history: vec![],
+                progress: None,
+                package: None,
+                channel: String::new(),
+            }),
+            operation: AsyncMutex::new(()),
+            reschedule: Notify::new(),
+            client: Client::builder()
+                .user_agent("PolyFrame-Player")
+                .https_only(true)
+                .connect_timeout(Duration::from_secs(12))
+                .read_timeout(Duration::from_secs(45))
+                .build()
+                .expect("update HTTP client"),
+            version: app.package_info().version.clone(),
+            form,
+            target,
+            dir: root.join("updates"),
+            config_path,
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.data.lock().unwrap()
+    }
+
+    fn snapshot_of(&self, data: &State) -> Value {
+        json!({ "phase": data.phase, "form": self.form, "currentVersion": self.version.to_string(),
+            "config": data.config, "latest": data.latest.as_ref().map(Release::info), "history": data.history,
+            "progress": data.progress, "pkg": data.package.as_ref().map(|p| json!({ "path": p.path, "tag": p.tag,
+                "name": p.name, "shaVerified": true, "verifiedRepo": p.repo })),
+            "backupAvailable": self.form == "portable" && self.target.as_deref().is_some_and(|p| suffix(p, ".pfold").is_file()),
+            "replaceOnExit": self.form == "portable", "channel": data.channel, "error": data.error })
+    }
+
+    pub fn snapshot(&self) -> Value {
+        self.snapshot_of(&self.state())
+    }
+
+    #[cfg(windows)]
+    pub fn portable_target(&self) -> Option<PathBuf> {
+        if self.form == "portable" {
+            self.target.clone()
+        } else {
+            None
+        }
+    }
+
+    fn change(&self, app: &AppHandle, f: impl FnOnce(&mut State)) {
+        let mut state = self.state();
+        f(&mut state);
+        let _ = app.emit_to("main", "pf-update-state", self.snapshot_of(&state));
+    }
+
+    fn phase(&self, app: &AppHandle, phase: &'static str, message: String) {
+        self.change(app, |data| {
+            data.phase = phase;
+            data.error = message;
+        });
+    }
+
+    fn save_config(&self, config: &Config) -> Result<()> {
+        std::fs::create_dir_all(&self.dir).map_err(error)?;
+        let temp = suffix(&self.config_path, ".tmp");
+        std::fs::write(&temp, serde_json::to_vec_pretty(config).map_err(error)?).map_err(error)?;
+        std::fs::rename(&temp, &self.config_path).map_err(error)
+    }
+
+    pub fn configure(&self, app: &AppHandle, patch: Value) -> Result<Value> {
+        let patch = patch.as_object().ok_or("无效的更新配置")?;
+        let mut state = self.state();
+        let old = &state.config;
+        let mut config_value = serde_json::to_value(old).map_err(error)?;
+        let fields = config_value.as_object_mut().unwrap();
+        for (key, value) in patch {
+            if fields.contains_key(key) {
+                fields.insert(key.to_owned(), value.clone());
+            }
+        }
+        let mut config: Config = serde_json::from_value(config_value).map_err(error)?;
+        config.repo = config.repo.trim().to_string();
+        if !repo_valid(&config.repo) {
+            return Err("更新源需要使用 owner/repo 格式".into());
+        }
+        config.interval_hours = config.interval_hours.clamp(1, 72);
+        let source_changed = old.repo != config.repo;
+        let schedule_changed = source_changed
+            || old.enabled != config.enabled
+            || old.interval_hours != config.interval_hours
+            || old.auto_download != config.auto_download;
+        if source_changed && self.operation.try_lock().is_err() {
+            return Err("更新进行中，请稍后修改更新源".into());
+        }
+        if source_changed {
+            config.last_good_channel.clear();
+        }
+        self.save_config(&config)?;
+        state.config = config;
+        if source_changed {
+            state.latest = None;
+            state.history.clear();
+            state.package = None;
+            state.progress = None;
+            state.phase = "idle";
+            state.error.clear();
+            state.channel.clear();
+        }
+        let result = self.snapshot_of(&state);
+        let _ = app.emit_to("main", "pf-update-state", &result);
+        if schedule_changed {
+            self.reschedule.notify_one();
+        }
+        Ok(result)
+    }
+
+    pub async fn auto_check(&self, app: &AppHandle) {
+        if self.form == "dev" {
+            return;
+        }
+        let mut delay = Duration::from_secs(10);
+        loop {
+            tokio::select! {
+                _ = self.reschedule.notified() => delay = Duration::from_secs(2),
+                _ = sleep(delay) => {
+                    let config = self.state().config.clone();
+                    if config.enabled { self.check(app).await; }
+                    delay = Duration::from_secs(config.interval_hours.clamp(1, 72) * 3600);
+                }
+            }
+        }
+    }
+
+    fn channels(config: &Config) -> Vec<(String, String)> {
+        let mut list = vec![("direct".to_string(), String::new())];
+        list.extend(MIRRORS.map(|host| (host.to_string(), format!("https://{host}/"))));
+        list.extend(
+            config
+                .extra_channels
+                .iter()
+                .map(|prefix| prefix.trim())
+                .filter(|prefix| prefix.starts_with("https://"))
+                .enumerate()
+                .map(|(i, prefix)| {
+                    (
+                        format!("custom-{}", i + 1),
+                        format!("{}/", prefix.trim_end_matches('/')),
+                    )
+                }),
+        );
+        list.retain(|(id, _)| !config.disabled_channels.contains(id));
+        list.sort_by_key(|(id, _)| id != &config.last_good_channel);
+        list
+    }
+
+    fn api_url(repo: &str) -> Result<Url> {
+        if !repo_valid(repo) {
+            return Err("更新源需要使用 owner/repo 格式".into());
+        }
+        Url::parse(&format!("https://api.github.com/repos/{repo}/releases")).map_err(error)
+    }
+
+    async fn official<T: serde::de::DeserializeOwned>(&self, url: Url) -> Result<T> {
+        let response = self
+            .client
+            .get(url)
+            .header(ACCEPT, "application/vnd.github+json")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(error)?
+            .error_for_status()
+            .map_err(error)?;
+        if response.url().host_str() != Some("api.github.com") {
+            return Err("更新元数据重定向到未知站点".into());
+        }
+        response.json().await.map_err(error)
+    }
+
+    async fn release(&self, repo: &str, tag: Option<&str>) -> Result<Release> {
+        let mut url = Self::api_url(repo)?;
+        if let Some(tag) = tag {
+            url.path_segments_mut().unwrap().extend(["tags", tag]);
+        } else {
+            url.path_segments_mut().unwrap().push("latest");
+        }
+        let release: Release = self.official(url).await?;
+        if tag.is_some_and(|tag| tag != release.tag_name) {
+            return Err("更新源返回了不同的版本".into());
+        }
+        Ok(release)
+    }
+
+    pub async fn check(&self, app: &AppHandle) -> Value {
+        let Ok(_lock) = self.operation.try_lock() else {
+            return self.snapshot();
+        };
+        if self.state().package.is_some() {
+            return self.snapshot();
+        }
+        self.phase(app, "checking", String::new());
+        let config = self.state().config.clone();
+        let result = async {
+            let release = self.release(&config.repo, None).await?;
+            let ver = version(&release.tag_name).ok_or("发布版本号无效")?;
+            self.change(app, |state| {
+                state.latest = Some(release.clone());
+                state.channel = "direct".into();
+            });
+            if ver <= self.version {
+                self.phase(app, "uptodate", String::new());
+            } else {
+                release
+                    .asset(&config.repo, self.form == "portable")
+                    .ok_or("未找到带官方 SHA256 摘要的适用安装包")?;
+                self.phase(app, "available", String::new());
+                if self.state().config.auto_download && self.form != "dev" {
+                    if let Err(err) = self.prepare(app, &config, &release).await {
+                        self.phase(app, "error", format!("下载更新失败：{err}"));
+                    }
+                }
+            }
+            Ok::<(), String>(())
+        }
+        .await;
+        if let Err(err) = result {
+            self.phase(app, "error", format!("检查更新失败：{err}"));
+        }
+        self.snapshot()
+    }
+
+    pub async fn download(&self, app: &AppHandle, tag: Option<&str>) -> Value {
+        let Ok(_lock) = self.operation.try_lock() else {
+            return self.snapshot();
+        };
+        let config = self.state().config.clone();
+        let latest = self.state().latest.clone();
+        let result = async {
+            if self.form == "dev" {
+                return Err("开发模式下请使用安装包测试更新".into());
+            }
+            self.change(app, |state| {
+                state.package = None;
+                state.phase = "downloading";
+                state.error.clear();
+                state.progress = None;
+            });
+            let release = match (tag, latest) {
+                (None, Some(release)) => release,
+                _ => self.release(&config.repo, tag).await?,
+            };
+            self.prepare(app, &config, &release).await
+        }
+        .await;
+        if let Err(err) = result {
+            self.phase(app, "error", format!("下载更新失败：{err}"));
+        }
+        self.snapshot()
+    }
+
+    async fn prepare(&self, app: &AppHandle, config: &Config, release: &Release) -> Result<()> {
+        let (asset, expected) = release
+            .asset(&config.repo, self.form == "portable")
+            .ok_or("未找到已校验的适用安装包")?;
+        fs::create_dir_all(&self.dir).await.map_err(error)?;
+        let file = self.dir.join(format!("{}-{}", &expected[..16], asset.name));
+        let part = suffix(&file, ".part");
+        self.change(app, |data| {
+            data.phase = "downloading";
+            data.progress = Some(json!({ "received": 0, "total": asset.size, "speed": 0 }));
+        });
+        if !fs::metadata(&file)
+            .await
+            .is_ok_and(|m| m.len() == asset.size)
+            || hash_file(&file).await? != expected
+        {
+            if file.exists() {
+                fs::remove_file(&file).await.map_err(error)?;
+            }
+            let mut last = "所有下载通道均不可用".to_string();
+            let mut downloaded = false;
+            'attempts: for _ in 0..2 {
+                for (id, prefix) in Self::channels(config) {
+                    match self
+                        .transfer(
+                            app,
+                            &id,
+                            &format!("{prefix}{}", asset.browser_download_url),
+                            asset.size,
+                            &part,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            if hash_file(&part).await? == expected {
+                                fs::rename(&part, &file).await.map_err(error)?;
+                                self.change(app, |data| {
+                                    data.config.last_good_channel = id;
+                                    let _ = self.save_config(&data.config);
+                                });
+                                downloaded = true;
+                                break 'attempts;
+                            }
+                            fs::remove_file(&part).await.map_err(error)?;
+                            last = "安装包 SHA256 校验失败".into();
+                        }
+                        Err(err) => last = format!("{id}：{err}"),
+                    }
+                }
+            }
+            if !downloaded {
+                return Err(last);
+            }
+        }
+        self.change(app, |data| {
+            data.package = Some(Package {
+                path: file,
+                tag: release.tag_name.clone(),
+                name: asset.name.clone(),
+                digest: expected,
+                repo: config.repo.clone(),
+            });
+            data.phase = "restart-required";
+            data.progress = None;
+        });
+        Ok(())
+    }
+
+    async fn transfer(
+        &self,
+        app: &AppHandle,
+        channel: &str,
+        url: &str,
+        total: u64,
+        file: &Path,
+    ) -> Result<()> {
+        let mut offset = fs::metadata(file).await.map_or(0, |m| m.len());
+        if offset == total {
+            return Ok(());
+        }
+        if offset > total {
+            offset = 0;
+        }
+        let mut request = self.client.get(url);
+        if offset > 0 {
+            request = request.header(RANGE, format!("bytes={offset}-"));
+        }
+        let mut resp: Response = request
+            .send()
+            .await
+            .map_err(error)?
+            .error_for_status()
+            .map_err(error)?;
+        if resp.status() == StatusCode::PARTIAL_CONTENT {
+            let valid = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|range| range == format!("bytes {offset}-{}/{total}", total - 1));
+            if !valid {
+                return Err("服务器返回了无效的断点范围".into());
+            }
+        } else {
+            offset = 0;
+        }
+        let mut output = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(offset > 0)
+            .truncate(offset == 0)
+            .open(file)
+            .await
+            .map_err(error)?;
+        let mut received = offset;
+        let mut last = Instant::now();
+        let mut last_bytes = offset;
+        while let Some(chunk) = resp.chunk().await.map_err(error)? {
+            received += chunk.len() as u64;
+            if received > total {
+                return Err("安装包大小超过发布清单中的值".into());
+            }
+            output.write_all(&chunk).await.map_err(error)?;
+            let elapsed = last.elapsed();
+            if elapsed >= Duration::from_millis(300) || received == total {
+                let speed =
+                    ((received - last_bytes) as f64 / elapsed.as_secs_f64().max(0.001)) as u64;
+                self.change(app, |data| {
+                    data.channel = channel.to_string();
+                    data.progress =
+                        Some(json!({ "received": received, "total": total, "speed": speed }));
+                });
+                last = Instant::now();
+                last_bytes = received;
+            }
+        }
+        output.sync_all().await.map_err(error)?;
+        if received == total {
+            Ok(())
+        } else {
+            Err("安装包下载不完整，已保留断点".into())
+        }
+    }
+
+    pub async fn history(&self, app: &AppHandle) -> Result<Vec<Value>> {
+        let config = self.state().config.clone();
+        let mut url = Self::api_url(&config.repo)?;
+        url.query_pairs_mut().append_pair("per_page", "25");
+        let releases: Vec<Release> = self.official(url).await?;
+        let history: Vec<_> = releases
+            .iter()
+            .filter(|r| r.asset(&config.repo, self.form == "portable").is_some())
+            .take(10)
+            .map(Release::info)
+            .collect();
+        self.change(app, |state| {
+            if state.config.repo == config.repo {
+                state.history = history.clone();
+            }
+        });
+        Ok(history)
+    }
+
+    pub async fn probe(&self) -> Result<Vec<Value>> {
+        let config = self.state().config.clone();
+        let mut url = Self::api_url(&config.repo)?;
+        url.path_segments_mut().unwrap().push("latest");
+        let mut probes = Vec::new();
+        for (id, prefix) in Self::channels(&config) {
+            let start = Instant::now();
+            let result = self
+                .client
+                .get(format!("{prefix}{url}"))
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await
+                .and_then(Response::error_for_status);
+            probes.push(json!({ "id": id, "prefix": prefix, "ok": result.is_ok(), "ms": start.elapsed().as_millis(), "error": result.err().map(error) }));
+        }
+        Ok(probes)
+    }
+
+    pub fn open_dir(&self) -> bool {
+        std::fs::create_dir_all(&self.dir).is_ok()
+            && std::process::Command::new("explorer.exe")
+                .arg(&self.dir)
+                .spawn()
+                .is_ok()
+    }
+
+    pub async fn install(&self, app: &AppHandle, restore: bool) -> Value {
+        let Ok(_lock) = self.operation.try_lock() else {
+            return self.snapshot();
+        };
+        self.phase(app, "applying", String::new());
+        if let Err(err) = self.launch_helper(app, restore).await {
+            self.phase(app, "error", format!("无法重启安装：{err}"));
+        } else if app
+            .get_webview_window("main")
+            .is_none_or(|window| window.close().is_err())
+        {
+            app.state::<super::core::Core>().shutdown().await;
+            app.exit(0);
+        }
+        self.snapshot()
+    }
+
+    async fn launch_helper(&self, app: &AppHandle, restore: bool) -> Result<()> {
+        let target = self.target.as_deref().ok_or("当前运行状态不可安装更新")?;
+        let package = self.state().package.clone();
+        let backup = suffix(target, ".pfold");
+        let (source, expected) = if restore && self.form == "portable" {
+            (backup.as_path(), hash_file(&backup).await?)
+        } else {
+            let package = package.as_ref().ok_or("更新包尚未下载")?;
+            (package.path.as_path(), package.digest.clone())
+        };
+        let helper = self
+            .dir
+            .join(format!("pf-update-helper-{}.exe", std::process::id()));
+        fs::create_dir_all(&self.dir).await.map_err(error)?;
+        fs::copy(
+            app.path()
+                .resource_dir()
+                .map_err(error)?
+                .join("pf-core/pf-update-helper.exe"),
+            &helper,
+        )
+        .await
+        .map_err(error)?;
+        let mut args = Vec::new();
+        if self.form == "portable" {
+            let stage = suffix(target, ".pfnew");
+            fs::copy(source, stage).await.map_err(error)?;
+        } else {
+            args.extend(["--install".into(), source.as_os_str().to_owned()]);
+        }
+        args.extend([
+            target.as_os_str().to_owned(),
+            std::process::id().to_string().into(),
+            expected.into(),
+        ]);
+        let mut cmd = Command::new(helper);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000 | 0x00000200);
+        let mut process = cmd.spawn().map_err(error)?;
+        let mut stdout = BufReader::new(process.stdout.take().unwrap()).lines();
+        let ready = matches!(timeout(Duration::from_secs(8), stdout.next_line()).await, Ok(Ok(Some(line))) if line == "ready");
+        if !ready {
+            let _ = process.kill().await;
+            return Err("更新辅助进程未就绪".into());
+        }
+        if self.form == "portable" {
+            let marker = suffix(target, &format!(".pfrestart-{}", std::process::id()));
+            if let Err(err) = fs::write(&marker, b"").await {
+                let _ = process.kill().await;
+                return Err(error(err));
+            }
+        }
+        if restore
+            || package
+                .as_ref()
+                .and_then(|p| version(&p.tag))
+                .is_some_and(|v| v < self.version)
+        {
+            let result = (|| {
+                let mut state = self.state();
+                let mut config = state.config.clone();
+                config.auto_download = false;
+                self.save_config(&config)?;
+                state.config = config;
+                Ok::<(), String>(())
+            })();
+            if let Err(err) = result {
+                let _ = process.kill().await;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn hash_file(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path).await.map_err(error)?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 128 * 1024];
+    loop {
+        let count = file.read(&mut buffer).await.map_err(error)?;
+        if count == 0 {
+            return Ok(format!("{:x}", hash.finalize()));
+        }
+        hash.update(&buffer[..count]);
+    }
+}

@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "useLocalToolsDir": true,
+    "resources": {
+      "../../core/target/release/pf-core.exe": "pf-core/pf-core.exe",
+      "../../core/target/release/pf-update-helper.exe": "pf-core/pf-update-helper.exe",
+      "../../core/vendor/mpv/libmpv-2.dll": "pf-core/libmpv-2.dll"
+    }
+  }
+}

@@ -1,21 +1,4 @@
-/**
- * P33 视频维度聚合
- *
- * 媒体库「下载内容」原来是一条任务一张卡：同一部剧看了 6 集就有 6 张卡，
- * 各自一张封面，既重复又看不出「这是同一部片」。这里把任务归并到「视频」这一维。
- *
- * ## 聚合键只有四级证据，不做无证据的猜测
- *
- * 1. `fav:<favoriteId>` —— 任务的 URL 精确命中某条收藏剧集（最强）；
- * 2. `fav:<favoriteId>` —— 标题归一后与某个收藏名完全相同（次强，靠名称而非猜测）；
- * 3. `hist:<hkey>` —— URL 命中播放历史（同一集）；
- * 4. `dir:<host><dir>` —— URL 的**集数目录**相同（`/S01/E02/`、`/第03集/`），
- *    这是纯结构证据，只对「目录末段确实是集数标记」的地址启用；
- * 5. 以上都不成立 → `url:<归一化 URL>`，一个任务独立成组。
- *
- * 刻意不做「模糊标题聚类」：P32 的教训是靠标题猜剧名会把《流浪地球》和
- * 《流浪地球2》并成一部，错并比不并更难发现。宁可留成两张卡。
- */
+/** 使用剧集归属、收藏、播放记录和明确的集数标记归并缓存任务。 */
 
 import type { Favorite, FavoriteSource, PlayHistoryItem, Task } from '@polyframe/shared'
 import { thumbKey } from './thumb-loader'
@@ -29,7 +12,7 @@ export interface VideoThumb {
   source: string
 }
 
-export type GroupOrigin = 'favorite' | 'history' | 'series-dir' | 'single'
+export type GroupOrigin = 'favorite' | 'series' | 'history' | 'series-dir' | 'single'
 
 export interface VideoGroup {
   key: string
@@ -105,20 +88,56 @@ export function seriesDirKey(url: string): string | null {
   if (!EPISODE_SEG.test(last) && !SEASON_EP.test(last)) return null
   const parent = dir.slice(0, -1)
   if (!parent.length) return null
+  const season = last.match(/^s(\d{1,2})e\d{1,3}$/i)?.[1]
+  if (season) parent.push('s' + Number(season))
   return `${u.host.toLowerCase()}/${parent.join('/')}`
 }
 
-/** 标题归一：去集数/清晰度/方括号广告位，用于「与收藏名完全相同」这一级判定 */
+const VARIANT = /^(?:hd|fhd|uhd|4k|8k|2160p|1080p|720p|480p|hdr|bluray|web-?dl|hdtv|国语(?:版)?|粤语(?:版)?|普通话(?:版)?|国粤双语|中字|高清|繁中|简中)$/i
+
+function withoutVariant(value: string): string {
+  let title = value.normalize('NFKC').trim()
+  for (;;) {
+    const tagged = title.match(/[\[(【]([^\])】]+)[\])】]$/u) ?? title.match(/[\s·:—_-]+([^\s]+)$/u)
+    if (!tagged || !VARIANT.test(tagged[1].trim())) return title
+    title = title.slice(0, tagged.index).trimEnd()
+  }
+}
+
+/** 统一季数的常见写法，保留剧场版、续作数字等标题信息。 */
 export function normalizeTitle(s: string): string {
-  return (s || '')
-    .replace(/【[^】]*】|\[[^\]]*\]|\([^)]*\)|（[^）]*）/g, ' ')
-    .replace(/第\s*\d{1,4}\s*[集话期回]/g, ' ')
-    .replace(/\b(?:ep?|e)\d{1,4}\b/gi, ' ')
-    .replace(/\b(?:s\d{1,2}e\d{1,3})\b/gi, ' ')
-    .replace(/\b(?:hd|fhd|uhd|4k|8k|2160p|1080p|720p|480p|hdr|bluray|web-?dl|hdtv)\b/gi, ' ')
-    .replace(/[·・,，.。:：;；\-_/\\|]+/g, ' ')
-    .replace(/\s+/g, '')
+  return withoutVariant(s || '')
     .toLowerCase()
+    .replace(/(?:第\s*)?([零一二两三四五六七八九十]+|\d{1,2})\s*季$/u, (original, raw: string) => {
+      const digit = (value: string) => '零一二三四五六七八九'.indexOf(value === '两' ? '二' : value)
+      const [tens, ones] = raw.split('十')
+      const number = /^\d+$/.test(raw) ? Number(raw) : ones === undefined ? digit(raw) :
+        (tens ? digit(tens) : 1) * 10 + (ones ? digit(ones) : 0)
+      return number > 0 ? '第' + number + '季' : original
+    })
+    .replace(/(^|[\s·:_\-\p{Script=Han}])(?:season\s*|s)(\d{1,2})$/u,
+      (_, before: string, n: string) => before + '第' + Number(n) + '季')
+    .replace(/[^\p{L}\p{N}]+/gu, '')
+}
+
+export function episodeTitle(value: string): string | undefined {
+  const title = withoutVariant(value)
+  if (!title || /^https?:/i.test(title)) return
+  const season = title.match(/^(.*?)[\s·:—_-]+s(\d{1,2})\s*e\d{1,4}$/i)
+  if (season?.[1].trim()) return season[1].trim() + ' 第' + Number(season[2]) + '季'
+  const result = title.replace(/(?:[\s·:—_-]*第\s*\d{1,4}\s*[集话話期回]|[\s·:—_-]+(?:ep(?:isode)?|e)\s*\d{1,4})$/i, '').trim()
+  if (result && result !== title) return result
+}
+
+export function workYear(value: string | null | undefined): string {
+  return value?.normalize('NFKC').trim().match(/^((?:18|19|20|21)\d{2})\s*年?$/)?.[1] ?? ''
+}
+
+export function workKind(value?: string | null): string {
+  if (/(动漫|動漫|動畫|动画|cartoon|anime)/i.test(value ?? '')) return 'anime'
+  if (/(连续剧|連續劇|電視劇|电视剧|国产剧|港剧|台剧|韩剧|日剧|欧美剧|海外剧|短剧|泰剧)/.test(value ?? '')) return 'tv'
+  if (/(电影|電影|片$)/.test(value ?? '')) return 'movie'
+  return ''
 }
 
 function pushThumb(list: VideoThumb[], url: string | undefined, source: string): void {
@@ -154,21 +173,14 @@ function mergeStatus(tasks: Task[]): VideoGroup['status'] {
  * 组标题如果照抄第一条任务的「某剧 第 3 集」，卡片上写着「3 集」却只显示「第 3 集」，
  * 看起来像这一集单独成卡。多集组的标题应该是剧名。
  */
-function stripEpisodeTag(s: string): string {
-  return s
-    .replace(/\s*(?:第\s*\d{1,4}\s*[集话期回]|\bep?\s*\d{1,4}\b|\bs\d{1,2}\s*e\d{1,3}\b)\s*$/i, '')
-    .replace(/\s*(?:hd|fhd|uhd|4k|1080p|720p|480p)\s*$/i, '')
-    .replace(/\s+$/, '')
-}
-
 function pickTitle(tasks: Task[], fallback: string): string {
   const raw = tasks.map((t) => (t.title || '').trim()).filter((s) => s && !/^https?:/i.test(s))
   if (!raw.length) return (tasks[0]?.title || fallback || '').trim()
   const first = raw[0]
   // 仅当组内所有任务的标题去掉集数后完全一致，才认为它们共享一个片名
   if (raw.length > 1) {
-    const base = stripEpisodeTag(first)
-    if (base && raw.every((s) => stripEpisodeTag(s) === base)) return base
+    const base = episodeTitle(first)
+    if (base && raw.every((s) => normalizeTitle(episodeTitle(s) ?? s) === normalizeTitle(base))) return base
   }
   return first
 }
@@ -187,22 +199,48 @@ export function buildVideoGroups(input: BuildGroupsInput): VideoGroup[] {
     }
   }
 
-  // ---------- 索引 2：播放历史（URL → 条目；影片键 → 最新条目） ----------
+  // ---------- 索引 2：播放历史（URL → 最新条目） ----------
   const urlToHist = new Map<string, PlayHistoryItem>()
-  const keyToHist = new Map<string, PlayHistoryItem>()
   for (const it of history) {
     const k = mediaKey(it.episodeUrl)
-    if (k) urlToHist.set(k, it)
-    const prev = keyToHist.get(it.key)
-    if (!prev || prev.playedAt < it.playedAt) keyToHist.set(it.key, it)
+    const prev = urlToHist.get(k)
+    if (k && (!prev || prev.playedAt < it.playedAt)) urlToHist.set(k, it)
   }
 
-  // ---------- 索引 3：收藏名（归一）→ 收藏 ----------
-  const nameToFav = new Map<string, Favorite>()
-  for (const fav of favorites) {
-    const n = normalizeTitle(fav.name)
-    if (n && !nameToFav.has(n)) nameToFav.set(n, fav)
+  const names = new Map<string, Favorite[]>()
+  const years = new Map<string, Set<string>>()
+  const note = (index: Map<string, Set<string>>, key: string, value: string) => {
+    if (!key || !value) return
+    if (!index.has(key)) index.set(key, new Set())
+    index.get(key)!.add(value)
   }
+  for (const fav of favorites) {
+    const key = normalizeTitle(fav.name)
+    if (!key) continue
+    if (!names.has(key)) names.set(key, [])
+    names.get(key)!.push(fav)
+    note(years, key, workYear(fav.year))
+  }
+  const records = tasks.map((task) => {
+    const url = mediaKey(task.url)
+    const fav = urlToFav.get(url)?.fav
+    const hist = urlToHist.get(url)
+    const title = fav?.name || task.series?.title?.trim() ||
+      (hist?.vodId && EPISODE_SEG.test(hist.episodeName) ? hist.title : '') ||
+      episodeTitle(task.title || '') || ''
+    const exactTitle = normalizeTitle(task.title || '')
+    const year = workYear(fav?.year) || workYear(task.series?.year)
+    const kind = workKind(fav?.typeName) || workKind(task.series?.typeName)
+    const key = normalizeTitle(title) || (names.has(exactTitle) ? exactTitle : '')
+    note(years, key, year)
+    return { task, url, fav, hist, title, key, year, kind }
+  })
+  const sole = (set?: Set<string>) => set?.size === 1 ? [...set][0] : ''
+  const yearFor = (key: string, year: string) => year || sole(years.get(key))
+  const kinds = new Map<string, Set<string>>()
+  const kindKey = (key: string, year: string) => JSON.stringify([key, yearFor(key, year)])
+  for (const [key, list] of names) for (const fav of list) note(kinds, kindKey(key, workYear(fav.year)), workKind(fav.typeName))
+  for (const r of records) note(kinds, kindKey(r.key, r.year), r.kind)
 
   const groups = new Map<string, VideoGroup>()
   const groupOf = (key: string, origin: GroupOrigin, title: string): VideoGroup => {
@@ -223,36 +261,32 @@ export function buildVideoGroups(input: BuildGroupsInput): VideoGroup[] {
     return g
   }
 
-  for (const t of tasks) {
-    const url = mediaKey(t.url)
-    const hitFav = urlToFav.get(url)
+  for (const { task: t, fav, hist, title, key, year: documentedYear, kind: documentedKind } of records) {
     let group: VideoGroup
-    let favoriteId: string | undefined
+    const year = yearFor(key, documentedYear)
+    const matchingKinds = kinds.get(kindKey(key, year))
+    const kind = documentedKind || sole(matchingKinds)
+    const unambiguous = key && (year || (years.get(key)?.size ?? 0) <= 1) && (kind || (matchingKinds?.size ?? 0) <= 1)
+    const matchingFav = fav ?? (unambiguous
+      ? names.get(key)?.find((f) => yearFor(key, workYear(f.year)) === year && (!workKind(f.typeName) || workKind(f.typeName) === kind))
+      : undefined)
 
-    if (hitFav) {
-      favoriteId = hitFav.fav.id
-      group = groupOf(`fav:${hitFav.fav.id}`, 'favorite', hitFav.fav.name)
+    if (unambiguous) {
+      group = groupOf('work:' + JSON.stringify([key, year, kind]), matchingFav ? 'favorite' : 'series', matchingFav?.name || title || pickTitle([t], t.url))
+    } else if (fav) {
+      group = groupOf('fav:' + fav.id, 'favorite', fav.name)
+    } else if (t.series) {
+      group = groupOf('series:' + t.series.id, 'series', title || pickTitle([t], t.url))
+    } else if (hist?.vodId) {
+      group = groupOf('hist:' + hist.key, 'history', hist.title)
     } else {
-      const byName = nameToFav.get(normalizeTitle(t.title || ''))
-      if (byName) {
-        favoriteId = byName.id
-        group = groupOf(`fav:${byName.id}`, 'favorite', byName.name)
-      } else {
-        const hist = urlToHist.get(url)
-        if (hist) {
-          // 历史里带 api/vodId 的片（来自采集站）用影片键；直链类用归一化 URL 兜底
-          const histKey = hist.vodId ? `hist:${hist.key}` : `hist:${mediaKey(hist.episodeUrl)}`
-          group = groupOf(histKey, 'history', hist.title)
-        } else {
-          const dirKey = seriesDirKey(t.url)
-          if (dirKey) group = groupOf(`dir:${dirKey}`, 'series-dir', pickTitle([t], t.url))
-          else group = groupOf(`url:${url}`, 'single', pickTitle([t], t.url))
-        }
-      }
+      const dirKey = seriesDirKey(t.url)
+      if (dirKey) group = groupOf('dir:' + dirKey, 'series-dir', title || pickTitle([t], t.url))
+      else group = groupOf('task:' + t.id, 'single', pickTitle([t], t.url))
     }
 
     group.tasks.push(t)
-    if (favoriteId && !group.favoriteId) group.favoriteId = favoriteId
+    if (matchingFav && !group.favoriteId) group.favoriteId = matchingFav.id
     const ts = new Date(t.createdAt).getTime()
     if (Number.isFinite(ts) && ts > group.updatedAt) group.updatedAt = ts
   }
@@ -262,7 +296,7 @@ export function buildVideoGroups(input: BuildGroupsInput): VideoGroup[] {
     g.tasks.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
     // 收藏组用收藏名（跨站统一）；其余组在任务收齐后重算一次 ——
     // 第一轮建组时只知道一条任务，标题必然是「某剧 第 1 集」，多集组要退回片名。
-    if (!g.favoriteId) g.title = pickTitle(g.tasks, g.title)
+    if (g.origin === 'single' || g.origin === 'series-dir') g.title = pickTitle(g.tasks, g.title)
 
     const thumbs: VideoThumb[] = []
     if (g.favoriteId) {
@@ -272,24 +306,11 @@ export function buildVideoGroups(input: BuildGroupsInput): VideoGroup[] {
       for (const src of sourcesByFav[g.favoriteId] ?? []) {
         pushThumb(thumbs, src.poster, src.siteName || '片源')
       }
-      // 该片的历史封面也算一张（有些片收藏时无封面，靠播放时补上）
-      for (const it of keyToHist.values()) {
-        if (normalizeTitle(it.title) === normalizeTitle(fav?.name ?? '')) {
-          pushThumb(thumbs, it.poster, it.siteName || '播放记录')
-        }
-      }
-    } else {
-      for (const t of g.tasks) {
-        const hist = urlToHist.get(mediaKey(t.url))
-        if (hist) pushThumb(thumbs, hist.poster, hist.siteName || '播放记录')
-      }
-      if (!thumbs.length) {
-        // 同组其它集的历史也可能带封面
-        for (const t of g.tasks) {
-          const hist = urlToHist.get(mediaKey(t.url))
-          if (hist?.poster) pushThumb(thumbs, hist.poster, '播放记录')
-        }
-      }
+    }
+    for (const t of g.tasks) {
+      const hist = urlToHist.get(mediaKey(t.url))
+      pushThumb(thumbs, t.series?.poster ?? undefined, hist?.siteName || '剧集封面')
+      if (hist) pushThumb(thumbs, hist.poster, hist.siteName || '播放记录')
     }
     g.thumbs = thumbs
 

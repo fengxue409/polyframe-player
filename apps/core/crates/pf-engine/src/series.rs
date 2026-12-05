@@ -93,6 +93,14 @@ pub fn pick_next_episode(eps: &[EpisodeSnap], current: &str) -> Option<String> {
         .map(|e| e.task_id.clone())
 }
 
+pub(crate) fn episode_task_title(series: Option<&str>, episode: &str) -> String {
+    let episode = episode.trim();
+    match series.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) if !episode.starts_with(name) => format!("{name} · {episode}"),
+        _ => episode.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

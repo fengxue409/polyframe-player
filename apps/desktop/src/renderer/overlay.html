@@ -5,11 +5,11 @@
     <!--
       P17 弹幕覆盖层：透明窗口内只跑弹幕引擎，不加载 Vue 应用。
       img-src 放开 http/https/data —— 图片弹幕来自任意图床；
-      connect-src 全禁 —— 本页不联网，弹幕数据全部经 IPC 注入。
+      连线只用于 Tauri IPC。
     -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src http: https: data:; font-src 'self'"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src http: https: data:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:1420"
     />
     <title>danmaku-overlay</title>
     <style>

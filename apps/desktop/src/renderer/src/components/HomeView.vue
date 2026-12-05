@@ -9,11 +9,14 @@
  * + 结果栏（标题 / 数量 / 排序）+ 卡片流。
  * 组合语义见 lib/catalog-filters.ts 顶部注释，UI 底部同样写明，两边不许不一致。
  */
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { RpcMethod, type CatalogCard, type CatalogStats, type Favorite } from '@polyframe/shared'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { Button as AButton, Input as AInput } from '@arco-design/web-vue'
+import { IconMinusCircle, IconPlayArrow, IconRefresh, IconSearch } from '@arco-design/web-vue/es/icon'
+import { RpcMethod, type CatalogCard, type CatalogStats, type Favorite, type PlayHistoryItem } from '@polyframe/shared'
 import { usePlayerStore } from '../stores/player'
 import { mergeCards, useCatalogStore } from '../stores/catalog'
-import { historyDone, historyPct, useHistoryStore } from '../stores/history'
+import { historyPct, useHistoryStore } from '../stores/history'
+import { continueCards, type ContinueCard } from '../lib/continue-watching'
 import { BANNERS, REAL_VIDEOS, COVER_GRADS, formatViews, type VideoItem } from '../homeData'
 import {
   AREA_OPTIONS,
@@ -237,7 +240,7 @@ async function load() {
   loading.value = true
   searchCards.value = null
   failures.value = []
-  if (player.mode !== 'electron') {
+  if (player.mode !== 'desktop') {
     dataMode.value = 'demo'
     hasMore.value = false
     loading.value = false
@@ -281,7 +284,7 @@ async function load() {
 /** 追加下一页（浏览态走 category、搜索态走 search；演示数据没有下一页） */
 async function loadMore() {
   if (moreLoading.value || loading.value || !hasMore.value) return
-  if (player.mode !== 'electron' || dataMode.value !== 'real') return
+  if (player.mode !== 'desktop' || dataMode.value !== 'real') return
   moreLoading.value = true
   const token = loadToken
   const nextPg = page.value + 1
@@ -325,7 +328,7 @@ async function doSearch() {
   if (view.value === 'favorites') return // 收藏走本地匹配，列表 computed 直接生效
   const token = ++loadToken
   loading.value = true
-  if (player.mode === 'electron') {
+  if (player.mode === 'desktop') {
     try {
       const r = (await catalog.rpc(RpcMethod.CatalogSearch, { q, pg: 1, similar: true })) as {
         cards: CatalogCard[]
@@ -473,13 +476,11 @@ const showCarousel = computed(
 
 // ---------- 继续观看 ----------
 //
-// 数据来自 `play_history`（按片去重，一条记录同时是「最近看的」和「看到哪」）。
+// 数据来自 `play_history`，首页再按作品合并跨片源记录。
 // 只在片库默认态出现：搜索/筛选中它只会把结果往下推，用户此刻要的是结果不是导航。
 const continueItems = computed(() => {
   if (view.value !== 'library' || filtered.value || query.value) return []
-  return history.items
-    .filter((it) => it.positionSec > 15 && !historyDone(it))
-    .slice(0, 12)
+  return continueCards(history.items, player.tasks, new Set(history.dismissedContinue))
 })
 /** 继续观看是用户自己的进度，属于内容而非装饰：不再按屏高砍掉（矮窗口/手机上更要能续播） */
 const showContinue = computed(() => continueItems.value.length > 0)
@@ -492,13 +493,105 @@ function leftText(it: { positionSec: number; durationSec: number }): string {
   const m = Math.round(left / 60)
   return m >= 60 ? `剩 ${Math.floor(m / 60)} 小时` : `剩 ${Math.max(1, m)} 分钟`
 }
-async function resumeItem(it: (typeof history.items)[number]): Promise<void> {
+async function resumeItem(it: PlayHistoryItem, restart = false): Promise<void> {
   try {
-    await history.resume(it)
+    await history.resume(it, restart)
   } catch (e) {
-    notify(`续播失败：${(e as Error).message}`)
+    notify(`播放失败：${(e as Error).message}`)
   }
 }
+
+const continueMenu = ref<{ card: ContinueCard; left: number; top: number; positioned: boolean } | null>(null)
+const continueMenuEl = ref<HTMLElement | null>(null)
+let continueMenuAnchor: HTMLElement | null = null
+
+async function openContinueMenu(card: ContinueCard, anchor: HTMLElement, x: number, y: number): Promise<void> {
+  continueMenuAnchor = anchor
+  continueMenu.value = { card, left: x, top: y, positioned: false }
+  const menu = continueMenu.value
+  await nextTick()
+  const el = continueMenuEl.value
+  if (continueMenu.value !== menu || !el) return
+  const inset = 8
+  menu.left = Math.max(inset, Math.min(x, window.innerWidth - el.offsetWidth - inset))
+  menu.top = Math.max(inset, Math.min(y, window.innerHeight - el.offsetHeight - inset))
+  menu.positioned = true
+  await nextTick()
+  if (continueMenu.value === menu) el.querySelector('button')?.focus({ preventScroll: true })
+}
+
+function onContinueContext(event: MouseEvent, card: ContinueCard): void {
+  void openContinueMenu(card, event.currentTarget as HTMLElement, event.clientX, event.clientY)
+}
+
+function onContinueCardKey(event: KeyboardEvent, card: ContinueCard): void {
+  if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
+  event.preventDefault()
+  const anchor = event.currentTarget as HTMLElement
+  const bounds = anchor.getBoundingClientRect()
+  void openContinueMenu(card, anchor, bounds.left + 12, bounds.top + 12)
+}
+
+function closeContinueMenu(restoreFocus = false): void {
+  const anchor = continueMenuAnchor
+  continueMenuAnchor = null
+  continueMenu.value = null
+  if (restoreFocus) anchor?.focus({ preventScroll: true })
+}
+
+function onContinuePointerDown(event: PointerEvent): void {
+  if (continueMenu.value && !continueMenuEl.value?.contains(event.target as Node)) closeContinueMenu()
+}
+
+function onContinueMenuFocusOut(event: FocusEvent): void {
+  if (event.relatedTarget && !continueMenuEl.value?.contains(event.relatedTarget as Node)) closeContinueMenu()
+}
+
+function onContinueMenuKey(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeContinueMenu(true)
+    return
+  }
+  if (event.key === 'Tab') {
+    closeContinueMenu(true)
+    return
+  }
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+  const buttons = Array.from(continueMenuEl.value?.querySelectorAll('button') ?? [])
+  if (!buttons.length) return
+  const current = buttons.findIndex((button) => button === document.activeElement)
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+    : (current + (event.key === 'ArrowUp' ? -1 : 1) + buttons.length) % buttons.length
+  event.preventDefault()
+  buttons[next]?.focus({ preventScroll: true })
+}
+
+async function selectContinueAction(action: 'resume' | 'restart' | 'dismiss'): Promise<void> {
+  const card = continueMenu.value?.card
+  const anchor = continueMenuAnchor
+  if (!card) return
+  closeContinueMenu(action !== 'dismiss')
+  if (action === 'dismiss') {
+    const nextCard = anchor?.nextElementSibling ?? anchor?.previousElementSibling
+    history.dismissFromContinue(card.historyKeys)
+    notify('已从继续观看移除')
+    await nextTick()
+    if (nextCard instanceof HTMLElement) nextCard.focus({ preventScroll: true })
+    return
+  }
+  await resumeItem(card.item, action === 'restart')
+}
+
+function closeContinueMenuOnLayoutChange(): void {
+  if (continueMenu.value) closeContinueMenu()
+}
+watch([() => player.route, () => player.homeTab], closeContinueMenuOnLayoutChange)
+watch(continueItems, (cards) => {
+  const active = continueMenu.value?.card.item.key
+  if (active && !cards.some(({ item }) => item.key === active)) closeContinueMenu()
+})
 
 /**
  * 历史刷新：起播/播完都会改记录，但首页是保活页（onMounted 只跑一次）。
@@ -506,7 +599,7 @@ async function resumeItem(it: (typeof history.items)[number]): Promise<void> {
  */
 let histTimer: ReturnType<typeof window.setTimeout> | null = null
 function refreshHistorySoon(): void {
-  if (player.mode !== 'electron' || histTimer !== null) return
+  if (player.mode !== 'desktop' || histTimer !== null) return
   histTimer = window.setTimeout(() => {
     histTimer = null
     void history.refresh().catch(() => {})
@@ -705,50 +798,44 @@ onMounted(() => {
   restartSlideTimer()
   syncViewportHeight()
   window.addEventListener('resize', syncViewportHeight)
+  window.addEventListener('resize', closeContinueMenuOnLayoutChange)
+  window.addEventListener('blur', closeContinueMenuOnLayoutChange)
+  document.addEventListener('pointerdown', onContinuePointerDown)
+  document.addEventListener('scroll', closeContinueMenuOnLayoutChange, true)
   // 页头要显示「N 个源站」，发现页没进过也得有数
   if (!catalog.sources.length) catalog.refreshSources().catch(() => {})
   // 继续观看：首页保活，进过一次就要有数据；之后靠 playSeq 增量刷新
-  if (player.mode === 'electron') void history.refresh().catch(() => {})
+  if (player.mode === 'desktop') void history.refresh().catch(() => {})
   void load()
 })
 onBeforeUnmount(() => {
   if (slideTimer) clearInterval(slideTimer)
   if (histTimer !== null) window.clearTimeout(histTimer)
   window.removeEventListener('resize', syncViewportHeight)
+  window.removeEventListener('resize', closeContinueMenuOnLayoutChange)
+  window.removeEventListener('blur', closeContinueMenuOnLayoutChange)
+  document.removeEventListener('pointerdown', onContinuePointerDown)
+  document.removeEventListener('scroll', closeContinueMenuOnLayoutChange, true)
 })
 </script>
 
 <template>
   <section class="home-view">
     <!-- 工具条：搜索（核心动作）+ 类型快捷筛选 + 高级筛选，宽屏一行、窄屏自动折行 -->
-    <div class="toolbar">
-      <div class="search-bar">
-        <span class="search-ico" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
-            <circle cx="10.8" cy="10.8" r="6.4" />
-            <path d="m15.6 15.6 4.4 4.4" />
-          </svg>
-        </span>
-        <input
+    <div class="toolbar" data-tauri-drag-region="deep">
+      <div class="search-bar" data-tauri-drag-region="false">
+        <AInput
           v-model="query"
           class="search-input"
-          type="text"
-          :placeholder="view === 'favorites' ? '在收藏里搜片名' : '搜索影片名，聚合全部启用的源站，回车确认'"
-          @keyup.enter="doSearch"
-        />
-        <button v-if="query" class="search-clear" title="清空搜索" aria-label="清空搜索" @click="clearAll">
-          <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-            <path d="M6 6l12 12M18 6L6 18" />
-          </svg>
-        </button>
-        <button
-          class="btn ghost search-go"
-          :disabled="loading"
-          aria-label="搜索"
-          @click="doSearch"
+          :placeholder="view === 'favorites' ? '搜索收藏' : '搜索影片、剧集'"
+          aria-label="搜索影片或剧集"
+          allow-clear
+          @press-enter="doSearch"
+          @clear="clearAll"
         >
-          搜索
-        </button>
+          <template #prefix><IconSearch /></template>
+        </AInput>
+        <AButton class="search-go" :loading="loading" @click="doSearch">搜索</AButton>
       </div>
 
       <!-- 快捷分类条：类型常驻（最高频的一维），高级筛选收进按钮 -->
@@ -877,7 +964,6 @@ onBeforeUnmount(() => {
                 <span class="play-tri" aria-hidden="true"></span>
                 {{ bootKey === b.card.key || playingKey === b.card.key ? `起播中 ${bootElapsed || 0}s` : '立即播放' }}
               </button>
-              <span class="slide-idx mono">{{ i + 1 }} / {{ banners.length }}</span>
             </div>
           </div>
           <img v-if="b.img" :src="b.img" class="slide-poster" alt="" @error="onBannerImgErr" />
@@ -899,41 +985,77 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 继续观看：接着上次的地方看，不用先找片 -->
-    <section v-if="showContinue" class="row-block" aria-label="继续观看">
+    <section v-if="showContinue" class="row-block" aria-label="继续观看" @contextmenu.prevent>
       <div class="row-head">
         <h3>继续观看</h3>
         <span class="row-sub">上次看到的位置</span>
       </div>
       <div class="row-track">
         <article
-          v-for="it in continueItems"
-          :key="it.key"
+          v-for="card in continueItems"
+          :key="card.item.key"
           class="c-card"
           role="button"
           tabindex="0"
-          :aria-label="`继续观看 ${it.title}`"
-          :aria-busy="catalog.boot?.key === it.key"
-          @click="resumeItem(it)"
-          @keydown.enter.prevent="resumeItem(it)"
-          @keydown.space.prevent="resumeItem(it)"
+          :aria-label="`继续观看 ${card.title}`"
+          :aria-busy="catalog.boot?.key === card.item.key"
+          aria-haspopup="menu"
+          :aria-expanded="continueMenu?.card.item.key === card.item.key"
+          @click="resumeItem(card.item)"
+          @keydown.enter.prevent="resumeItem(card.item)"
+          @keydown.space.prevent="resumeItem(card.item)"
+          @keydown="onContinueCardKey($event, card)"
+          @contextmenu.prevent="onContinueContext($event, card)"
         >
           <div class="c-poster">
-            <img v-if="it.poster" :src="posterOf(it.poster)" class="c-img" loading="lazy" alt="" @error="onPosterErr" />
+            <img v-if="card.poster" :src="posterOf(card.poster)" class="c-img" loading="lazy" draggable="false" alt="" @error="onPosterErr" />
             <span v-else class="c-ph" aria-hidden="true">▶</span>
             <span class="c-resume" aria-hidden="true">
               <span class="play-tri"></span>
             </span>
-            <span class="c-bar"><i :style="{ width: historyPct(it) + '%' }"></i></span>
+            <span class="c-bar"><i :style="{ width: historyPct(card.item) + '%' }"></i></span>
           </div>
           <div class="c-meta">
-            <div class="c-title" :title="it.title">{{ it.title }}</div>
+            <div class="c-title" :title="card.title">{{ card.title }}</div>
             <div class="c-sub">
-              <span class="c-ep">{{ it.episodeName || '上次进度' }}</span>
-              <span class="c-left">{{ catalog.boot?.key === it.key ? '正在续播…' : leftText(it) }}</span>
+              <span class="c-ep">{{ card.episodeName || '上次进度' }}</span>
+              <span class="c-left">{{ catalog.boot?.key === card.item.key ? '正在续播…' : leftText(card.item) }}</span>
             </div>
           </div>
         </article>
       </div>
+      <Teleport to="body">
+        <div
+          v-if="continueMenu"
+          ref="continueMenuEl"
+          class="c-menu"
+          role="menu"
+          :aria-label="continueMenu.card.title"
+          :style="{
+            left: continueMenu.left + 'px',
+            top: continueMenu.top + 'px',
+            visibility: continueMenu.positioned ? 'visible' : 'hidden'
+          }"
+          @keydown="onContinueMenuKey"
+          @focusout="onContinueMenuFocusOut"
+          @contextmenu.prevent
+        >
+          <div class="c-menu-heading" aria-hidden="true">
+            <strong>{{ continueMenu.card.title }}</strong>
+            <span v-if="continueMenu.card.episodeName">{{ continueMenu.card.episodeName }}</span>
+          </div>
+          <button class="c-menu-item" type="button" role="menuitem" tabindex="-1" @click="selectContinueAction('resume')">
+            <IconPlayArrow /> 继续播放
+          </button>
+          <button class="c-menu-item" type="button" role="menuitem" tabindex="-1" @click="selectContinueAction('restart')">
+            <IconRefresh /> 从本集开头播放
+          </button>
+          <div class="c-menu-divider" role="separator"></div>
+          <button class="c-menu-item" type="button" role="menuitem" tabindex="-1" @click="selectContinueAction('dismiss')">
+            <IconMinusCircle /> 从继续观看移除
+          </button>
+        </div>
+      </Teleport>
     </section>
 
     <!-- 结果栏：标题说清当前条件，排序放右侧 -->
@@ -1094,7 +1216,7 @@ onBeforeUnmount(() => {
   flex: 1 1 300px;
   min-width: 220px;
   max-width: 520px;
-  padding: 5px 5px 5px 14px;
+  padding: 4px;
   border: 1px solid var(--line);
   border-radius: var(--r-pill);
   background: var(--panel);
@@ -1104,59 +1226,23 @@ onBeforeUnmount(() => {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
-.search-ico {
-  display: grid;
-  place-items: center;
-  flex: none;
-  color: var(--text-faint);
-  transition: color var(--t-base) var(--ease);
-}
-.search-bar:focus-within .search-ico {
-  color: var(--accent);
-}
-.search-input {
+.search-input.arco-input-wrapper {
   flex: 1;
   min-width: 0;
   height: 32px;
-  padding: 0 2px;
-  border: none;
-  background: transparent;
-  font-size: var(--fs-sm);
-  color: var(--text);
-}
-.search-input:hover:not(:disabled),
-.search-input:focus {
   border: none;
   background: transparent;
   box-shadow: none;
 }
-.search-input::placeholder {
-  color: var(--text-faint);
-}
-.search-clear {
-  width: 24px;
-  height: 24px;
-  min-height: 24px;
-  padding: 0;
-  display: grid;
-  place-items: center;
-  border: none;
-  border-radius: 50%;
-  background: var(--btn-hover);
-  color: var(--text-dim);
-  box-shadow: none;
-  flex: none;
-}
-.search-clear:hover:not(:disabled) {
-  background: var(--btn-active);
-  color: var(--text);
-  transform: none;
-}
+.search-input :deep(.arco-input) { padding: 0; border: 0; background: transparent; box-shadow: none; color: var(--text); }
+.search-input :deep(.arco-input::placeholder), .search-input :deep(.arco-input-prefix) { color: var(--text-faint); }
 .search-go {
   flex: none;
   min-height: 32px;
   padding: 0 20px;
   border-radius: var(--r-pill);
+  background: var(--panel-3);
+  color: var(--text);
 }
 
 /* ---- 工具条：搜索 + 类型 + 筛选 ---- */
@@ -1164,7 +1250,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  margin-bottom: var(--sp-3);
+  margin-inline: calc(-1 * var(--content-padding-inline));
+  padding: 0 var(--content-padding-inline) var(--sp-3);
   flex-wrap: wrap;
 }
 .qb-types {
@@ -1391,7 +1478,7 @@ onBeforeUnmount(() => {
 /* ---- 推荐位 ---- */
 .hero {
   position: relative;
-  height: clamp(180px, 23vh, 296px);
+  height: clamp(195px, 29vh, 310px);
   margin-bottom: var(--sp-4);
   border: 1px solid var(--line);
   border-radius: var(--r-xl);
@@ -1406,6 +1493,7 @@ onBeforeUnmount(() => {
 .slide {
   position: relative;
   min-width: 100%;
+  overflow: hidden;
   height: 100%;
   display: flex;
   align-items: center;
@@ -1458,7 +1546,7 @@ onBeforeUnmount(() => {
 .slide-info h2 {
   margin: 0 0 6px;
   color: #fff;
-  font-size: var(--fs-2xl);
+  font-size: clamp(26px, 3.1vw, 44px);
   font-weight: 700;
   line-height: 1.2;
   letter-spacing: -0.3px;
@@ -1492,11 +1580,6 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 7px;
   box-shadow: 0 10px 24px -12px var(--accent);
-}
-.slide-idx {
-  color: rgb(255 255 255 / 0.55);
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
 }
 /* 右海报：竖版，让「这是什么片」一眼可辨 */
 .slide-poster {
@@ -1642,6 +1725,66 @@ onBeforeUnmount(() => {
   scroll-snap-align: start;
   min-width: 0;
   cursor: pointer;
+}
+.c-menu {
+  position: fixed;
+  z-index: 90;
+  width: min(204px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 5px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-md);
+  background: var(--panel-2);
+  color: var(--text);
+  box-shadow: var(--shadow-3);
+}
+.c-menu-heading {
+  display: grid;
+  gap: 3px;
+  padding: 7px 9px;
+  color: var(--text-faint);
+  font-size: var(--fs-2xs);
+}
+.c-menu-heading strong,
+.c-menu-heading span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.c-menu-heading strong {
+  color: var(--text);
+  font-size: var(--fs-xs);
+}
+.c-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: var(--fs-xs);
+  text-align: left;
+  cursor: pointer;
+}
+.c-menu-item:hover,
+.c-menu-item:focus-visible {
+  outline: none;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.c-menu-item svg {
+  flex: none;
+  font-size: 15px;
+}
+.c-menu-divider {
+  margin: 4px 3px;
+  border-top: 1px solid var(--line);
 }
 .c-poster {
   position: relative;

@@ -20,6 +20,8 @@ import {
   type FavoriteRefreshItem,
   type FavoriteSource,
   type PlayHistoryItem,
+  type PreparedTaskPlayback,
+  type SavedSeriesOrigin,
   type SeriesPrefetchStatus,
   type Task,
   type TmdbInfo,
@@ -32,17 +34,35 @@ const PROBE_BATCH = 12
 
 /**
  * 翻页追加去重（P43）。内核每页现算聚合表，跨页没有记忆：站内更新流抖动、
- * 或干脆忽略 `pg` 的站，都会把同一条再给一遍。按 `key`（片名|年份）合并，
- * 已有的保留先到的那条（封面/评分更可能已就绪）。
+ * 翻页时合并同一作品的片源，保留已有卡片的位置与封面。
  */
 export function mergeCards(base: CatalogCard[], extra: CatalogCard[]): CatalogCard[] {
   if (!extra.length) return base
-  const seen = new Set(base.map((c) => c.key))
+  const positions = new Map(base.map((c, index) => [c.key, index]))
   const out = base.slice()
   for (const c of extra) {
-    if (seen.has(c.key)) continue
-    seen.add(c.key)
-    out.push(c)
+    const index = positions.get(c.key)
+    if (index === undefined) {
+      positions.set(c.key, out.length)
+      out.push(c)
+      continue
+    }
+    const previous = out[index]
+    const refs = new Set(previous.entries.map((entry) => JSON.stringify([entry.api, entry.vodId])))
+    const entries = previous.entries.slice()
+    for (const entry of c.entries) {
+      const key = JSON.stringify([entry.api, entry.vodId])
+      if (refs.has(key)) continue
+      refs.add(key)
+      entries.push(entry)
+    }
+    out[index] = {
+      ...previous,
+      entries,
+      sourceCount: new Set(entries.map((entry) => entry.api)).size,
+      poster: previous.poster || c.poster,
+      remarks: previous.remarks || c.remarks
+    }
   }
   return out
 }
@@ -93,10 +113,10 @@ function episodeNumber(name: string): number | undefined {
   return match ? Number(match[1]) : undefined
 }
 
-function historyEpisodeIndex(episodes: CatalogEpisode[], item: PlayHistoryItem): number {
-  const byUrl = episodes.findIndex((episode) => episode.url === item.episodeUrl)
+function episodeIndexFor(episodes: CatalogEpisode[], url: string, episodeName: string): number {
+  const byUrl = episodes.findIndex((episode) => episode.url === url)
   if (byUrl >= 0) return byUrl
-  const name = normalizedLabel(item.episodeName || '')
+  const name = normalizedLabel(episodeName || '')
   if (!name) return -1
   const byName = episodes.findIndex((episode) => normalizedLabel(episode.name || '') === name)
   if (byName >= 0) return byName
@@ -104,6 +124,19 @@ function historyEpisodeIndex(episodes: CatalogEpisode[], item: PlayHistoryItem):
   return number === undefined
     ? -1
     : episodes.findIndex((episode) => episodeNumber(episode.name || '') === number)
+}
+
+export function parseHistoryGroups(raw: string): CatalogEpisodeGroup[] {
+  try {
+    const groups: unknown = JSON.parse(raw || '[]')
+    if (!Array.isArray(groups)) return []
+    return groups.filter(
+      (group): group is CatalogEpisodeGroup =>
+        !!group && Array.isArray(group.episodes) && group.episodes.length > 0
+    )
+  } catch {
+    return []
+  }
 }
 
 function cardSources(card: CatalogCard): PlaySourceRef[] {
@@ -1000,6 +1033,111 @@ export const useCatalogStore = defineStore('catalog', {
       return r.detail
     },
 
+    restoreSavedTaskContext({ task, series, history: savedHistory }: PreparedTaskPlayback): SavedSeriesOrigin | undefined {
+      this.pendingSeek = 0
+      const savedSource = series?.origin?.source
+      const history = !savedSource || (savedHistory?.api && sameApi(savedHistory.api, savedSource.api)
+        && savedHistory.vodId === savedSource.vodId) ? savedHistory : null
+      if (!series && !history) {
+        this.setLooseContext(task.title || '', '本地任务')
+        return
+      }
+
+      const historyGroups = history ? parseHistoryGroups(history.groups) : []
+      const historyGroupIndex = preferredGroupFirst(historyGroups, history?.groupIndex ?? 0)
+        .find((index) => historyGroups[index].episodes.some((episode) => episode.url === task.url))
+      const source = savedSource ?? (history?.api && history.vodId
+        ? { api: history.api, vodId: history.vodId, siteName: history.siteName ?? '' }
+        : undefined)
+      const origin = source ? {
+        ...series?.origin,
+        source,
+        line: series?.origin?.line ?? (historyGroupIndex === undefined ? undefined : historyGroups[historyGroupIndex].from),
+        groupIndex: series?.origin?.groupIndex ?? historyGroupIndex
+      } : undefined
+      const savedEpisodes = series?.episodes ?? []
+      let groupIndex = historyGroupIndex ?? 0
+      let groups = historyGroupIndex === undefined ? [{
+        from: origin?.line ?? '原始线路',
+        episodes: savedEpisodes.map((ep) => ({ name: ep.name || `第${ep.index + 1}集`, url: ep.url }))
+      }] : historyGroups
+      let episodes = groups[groupIndex].episodes
+      let index = episodes.findIndex((episode) => episode.url === task.url)
+      if (index < 0) {
+        index = savedEpisodes.findIndex((episode) => episode.index === series?.index)
+        if (index >= 0) {
+          episodes[index].url = task.url
+        } else {
+          groupIndex = 0
+          index = 0
+          episodes = [{ name: history?.episodeName || task.title || '当前集', url: task.url }]
+          groups = [{ from: origin?.line ?? '原始线路', episodes }]
+        }
+      }
+      const title = series?.title || history?.title || task.title || '本地任务'
+      this.prefetch = null
+      this.setPlaybackQueue(episodes, index, title, '', {
+        poster: history?.poster,
+        ...origin?.metadata,
+        title,
+        api: source?.api,
+        vodId: source?.vodId,
+        siteName: source?.siteName || '本地任务',
+        groups,
+        groupIndex,
+        sources: source ? [source] : []
+      })
+      return origin
+    },
+
+    async loadSavedTaskDetail(task: Task, origin: SavedSeriesOrigin | undefined): Promise<void> {
+      const player = usePlayerStore()
+      const playback = player.playSeq
+      const selection = this.playSeq
+      const initial = this.playCtx
+      const isCurrent = () => player.playSeq === playback && player.sourceTaskId === task.id
+        && this.playSeq === selection && this.playCtx === initial
+      void this.refreshPrefetchStatus(task.id, true)
+      if (!origin || !initial) return
+      const { source } = origin
+      try {
+        const detail = await withTimeout(this.fetchDetail(source.api, source.vodId, source.sourceId), BOOT_DETAIL_MS, '读取剧集详情')
+        if (!isCurrent()) return
+        const context = this.contextFromDetail({
+          ...detail,
+          poster: detail.poster ?? initial.poster,
+          content: detail.content ?? initial.content,
+          year: detail.year ?? initial.year,
+          typeName: detail.typeName ?? initial.typeName,
+          remarks: detail.remarks ?? initial.remarks,
+          actor: detail.actor ?? initial.actor,
+          director: detail.director ?? initial.director
+        }, 0, [source])
+        const groups = context.groups ?? []
+        const preferred = groups[origin.groupIndex ?? -1]?.from === origin.line
+          ? origin.groupIndex ?? -1
+          : groups.findIndex((group) => group.from === origin.line)
+        const exact = preferredGroupFirst(groups, preferred)
+          .find((index) => groups[index].episodes.some((ep) => ep.url === task.url))
+        const groupIndex = exact ?? (preferred >= 0 ? preferred : groups.length === 1 ? 0 : -1)
+        const group = groups[groupIndex]
+        const index = group ? episodeIndexFor(group.episodes, task.url, initial.subtitle ?? '') : -1
+        if (index < 0) {
+          this.playCtx = { ...initial, ...context, groups: initial.groups, groupIndex: initial.groupIndex }
+          return
+        }
+        // The selected episode keeps the saved task URL while other episodes use the refreshed line.
+        const episodes = group.episodes.map((episode, i) => i === index ? { ...episode, url: task.url } : episode)
+        groups[groupIndex] = { ...group, episodes }
+        this.setPlaybackQueue(episodes, index, detail.name, '', {
+          ...initial, ...context, groups, groupIndex
+        })
+        await this.syncSeriesPrefetch(task.id)
+      } catch {
+        // Playback and the saved lineup remain usable while the source is unavailable.
+      }
+    },
+
     /** 点卡片直接起播：限制并行试播数，首个成功的线路接管播放。 */
     async playCard(card: CatalogCard, uiKey?: string): Promise<void> {
       if (this.boot) return
@@ -1028,7 +1166,7 @@ export const useCatalogStore = defineStore('catalog', {
       resume?: HistoryPlayback
     ): Promise<void> {
       const player = usePlayerStore()
-      if (player.mode !== 'electron') throw new Error('浏览器调试模式不支持')
+      if (player.mode !== 'desktop') throw new Error('浏览器调试模式不支持')
       const playerSeq = player.playSeq
       const playIntent = ++this.playSeq
       const seq = ++this.bootSeq
@@ -1064,7 +1202,7 @@ export const useCatalogStore = defineStore('catalog', {
         for (const groupIndex of groupOrder) {
           if (!canTry(until)) break
           const group = groups[groupIndex]
-          const episodeIndex = resume ? historyEpisodeIndex(group.episodes, resume.item) : 0
+          const episodeIndex = resume ? episodeIndexFor(group.episodes, resume.item.episodeUrl, resume.item.episodeName) : 0
           const episode = group.episodes[episodeIndex]
           if (!episode?.url || triedUrls.has(episode.url)) continue
           triedUrls.add(episode.url)
@@ -1301,7 +1439,7 @@ export const useCatalogStore = defineStore('catalog', {
     /** 选集起播：task.create（在线模式直达）→ playTask 跨页起播 */
     async playEpisode(url: string, title: string) {
       const player = usePlayerStore()
-      if (player.mode !== 'electron') throw new Error('浏览器调试模式不支持')
+      if (player.mode !== 'desktop') throw new Error('浏览器调试模式不支持')
       const seq = ++this.playSeq
       // 内核按 URL 复用任务：这条 URL 已经有任务时，本次拿回的可能就是别人的任务，
       // 过期分支绝不能删它（曾经把用户正在播的那条删掉，表现为「点了变黑」）。
@@ -1344,41 +1482,50 @@ export const useCatalogStore = defineStore('catalog', {
      * 首页悬停/详情页浏览都不算。换集、换线路会再调一次（集序与 URL 一起刷新）。
      */
     async syncSeriesPrefetch(taskId: string): Promise<void> {
-      if (!taskId || this.queue.length < 2) {
+      if (!taskId || !this.queue.length) {
         this.prefetch = null
         return
       }
       const ctx = this.playCtx
       const src = ctx?.sources?.[ctx?.sourceIndex ?? 0]
-      // 剧集身份：同一部片在不同站是不同任务，必须带片源维度
-      const sid = src ? `${src.sourceId || src.api}:${src.vodId}` : ''
-      if (!sid || sid.endsWith(':') || !src?.vodId) {
+      if (!ctx || !src?.api || !src.vodId) {
         this.prefetch = null
         return
       }
+      const line = ctx.groups[ctx.groupIndex]?.from
+      const sid = JSON.stringify([src.sourceId || src.api, src.vodId, ctx.groupIndex, line])
+      const { poster, content, year, typeName, remarks, actor, director } = ctx
+      const origin: SavedSeriesOrigin = {
+        source: { ...src }, line, groupIndex: ctx.groupIndex,
+        metadata: { poster, content, year, typeName, remarks, actor, director }
+      }
+      const queue = this.queue
+      const index = this.queueIndex
       try {
         const st = (await this.rpc(RpcMethod.SeriesAttach, {
           seriesId: sid,
           title: ctx?.title || this.queueTitle,
           taskId,
-          index: this.queueIndex,
-          episodes: this.queue.map((e, i) => ({ index: i, name: e.name, url: e.url }))
+          index,
+          origin,
+          episodes: queue.map((e, i) => ({ index: i, name: e.name, url: e.url }))
         })) as SeriesPrefetchStatus
-        // 期间用户可能又换了集：只认最后那次的窗口
-        if (this.queueIndex >= 0) this.prefetch = st
+        if (this.queue === queue && this.queueIndex === index) this.prefetch = st
       } catch {
-        // 预缓存是增强能力，失败不打扰用户（P36：fire-and-forget 失败无声）
-        this.prefetch = null
+        if (this.queue === queue && this.queueIndex === index) this.prefetch = null
       }
     },
 
     /** P46 侧栏 5s 刷新窗口进度（只读，不触发调度） */
-    async refreshPrefetchStatus(taskId: string): Promise<void> {
-      if (!taskId || !this.prefetch) return
+    async refreshPrefetchStatus(taskId: string, initialize = false): Promise<void> {
+      if (!taskId || (!this.prefetch && !initialize)) return
+      const player = usePlayerStore()
+      const seq = player.playSeq
       try {
-        this.prefetch = (await this.rpc(RpcMethod.SeriesPrefetchStatus, {
+        const status = (await this.rpc(RpcMethod.SeriesPrefetchStatus, {
           taskId
         })) as SeriesPrefetchStatus
+        if (player.playSeq === seq && player.sourceTaskId === taskId) this.prefetch = status
       } catch {
         /* 内核忙/未挂接时忽略 */
       }

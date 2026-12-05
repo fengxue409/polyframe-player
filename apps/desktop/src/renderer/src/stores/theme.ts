@@ -19,11 +19,6 @@ export type ThemeMode = 'dark' | 'light'
 export const THEME_KEY = 'pf.theme'
 const DEFAULT_MODE: ThemeMode = 'dark'
 
-/** 与 App.vue 的 `--bg` 一致：主进程拿它填窗口空白区 */
-const SHELL_BG: Record<ThemeMode, string> = {
-  dark: '#0b0e14',
-  light: '#f2f4f9'
-}
 
 function readStored(): ThemeMode {
   try {
@@ -35,23 +30,15 @@ function readStored(): ThemeMode {
   }
 }
 
-function notifyMain(mode: ThemeMode): void {
-  // 浏览器调试模式下没有 preload，静默跳过
-  const w = window as unknown as { polyframe?: { setAppearance?: (t: string, bg: string) => void } }
-  try {
-    w.polyframe?.setAppearance?.(mode, SHELL_BG[mode])
-  } catch {
-    /* 主进程未就绪不应影响 UI 切换 */
-  }
-}
-
 export const useThemeStore = defineStore('theme', () => {
   const mode = ref<ThemeMode>(readStored())
   const isDark = computed(() => mode.value === 'dark')
 
   function apply(next: ThemeMode): void {
     document.documentElement.dataset['theme'] = next
-    notifyMain(next)
+    if (next === 'dark') document.body.setAttribute('arco-theme', 'dark')
+    else document.body.removeAttribute('arco-theme')
+    window.polyframe?.setAppearance?.(next)
   }
 
   function set(next: ThemeMode): void {
