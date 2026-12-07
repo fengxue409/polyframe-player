@@ -1671,8 +1671,22 @@ pub async fn handle(
             }
         }
 
-        "history.delete" => {
-            let Some(key) = str_param(params, "key").map(str::to_string) else {
+        // 单条历史（按 key 精确取）：供「打开卡片即续播」用，
+        // key 与 history.record 同构 —— vod|{api}|{vodId}，同源同片才算同一条
+        "history.get" => {
+            let Some(key) = str_param(params, "key") else {
+                return Some(error_response(id, -32602, "invalid params: key required"));
+            };
+            match store.get_play_history(key) {
+                Ok(row) => match row {
+                    Some(r) => Ok(json!({ "item": serde_json::to_value(r).unwrap_or(json!(null)) })),
+                    None => Ok(json!({ "item": Value::Null })),
+                },
+                Err(e) => Err((-32000, e)),
+            }
+        }
+
+        "history.delete" => {            let Some(key) = str_param(params, "key").map(str::to_string) else {
                 return Some(error_response(id, -32602, "invalid params: key required"));
             };
             match store.delete_play_history(&key) {

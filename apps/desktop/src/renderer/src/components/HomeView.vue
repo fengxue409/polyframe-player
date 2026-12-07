@@ -14,7 +14,7 @@ import { Button as AButton, Input as AInput } from '@arco-design/web-vue'
 import { IconMinusCircle, IconPlayArrow, IconRefresh, IconSearch } from '@arco-design/web-vue/es/icon'
 import { RpcMethod, type CatalogCard, type CatalogStats, type Favorite, type PlayHistoryItem } from '@polyframe/shared'
 import { usePlayerStore } from '../stores/player'
-import { mergeCards, useCatalogStore } from '../stores/catalog'
+import { mergeCards, readHomeCache, useCatalogStore, writeHomeCache } from '../stores/catalog'
 import { historyPct, useHistoryStore } from '../stores/history'
 import { continueCards, type ContinueCard } from '../lib/continue-watching'
 import { BANNERS, REAL_VIDEOS, COVER_GRADS, formatViews, type VideoItem } from '../homeData'
@@ -246,6 +246,28 @@ async function load() {
     loading.value = false
     return
   }
+
+  // 只有「片库 + 默认筛选 + 默认排序」的第一页读写本地缓存，其余条件不进缓存以免串味
+  const cacheable =
+    view.value === 'library' && !hasFilters(filters) && filters.sort === DEFAULT_FILTERS.sort
+  /** 本次结果来自缓存：静默刷新失败时保留旧数据，不回落演示数据 */
+  let fromCache = false
+  if (cacheable && !realCards.value.length) {
+    const hit = readHomeCache()
+    if (hit) {
+      fromCache = true
+      realCards.value = hit.cards
+      failures.value = hit.failures ?? []
+      stats.value = hit.stats ?? null
+      page.value = hit.page || 1
+      hasMore.value = hit.hasMore
+      if (!bannerCards.value.length) bannerCards.value = hit.cards
+      dataMode.value = 'real'
+      // TTL 内：缓存即最终结果，不联网；过期：缓存先顶着，下面继续静默更新
+      loading.value = false
+      if (!hit.expired) return
+    }
+  }
   try {
     if (view.value === 'favorites') {
       await catalog.refreshFavorites()
@@ -271,8 +293,18 @@ async function load() {
     // 首次无筛选的那一批就是热门榜，留给轮播（筛选后再拉也不覆盖）
     if (!bannerCards.value.length && !hasFilters(filters)) bannerCards.value = r.cards
     dataMode.value = 'real'
+    if (cacheable && r.cards.length) {
+      writeHomeCache({
+        cards: r.cards,
+        hasMore: !!r.hasMore,
+        page: r.page ?? 1,
+        failures: r.failures,
+        stats: stats.value
+      })
+    }
   } catch (e) {
     if (token !== loadToken) return
+    if (fromCache) return
     dataMode.value = 'demo'
     hasMore.value = false
     notify(`真实片库加载失败（${(e as Error).message}），已回落演示数据`)

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { isTauri } from '@tauri-apps/api/core'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { RpcMethod, type CacheMode } from '@polyframe/shared'
 import { usePlayerStore } from '../stores/player'
 import { useCatalogStore } from '../stores/catalog'
@@ -200,6 +202,23 @@ function onPickGroupSelect(ev: Event): void {
   })
 }
 
+/** 手动刷新片源列表（自动补齐失败 / 刚增删了采集站时用） */
+function refreshPlaySources(): void {
+  void catalog.syncPlaySources(true)
+}
+
+/** 片源显示名：同名采集站（镜像/同名站）补上域名，避免下拉里出现两个一模一样的名字 */
+function sourceLabel(source: { api: string; siteName: string }): string {
+  const list = playCtx.value?.sources ?? []
+  const base = source.siteName || '未知站点'
+  if (list.filter((s) => s.siteName === source.siteName).length < 2) return base
+  try {
+    return `${base} · ${new URL(source.api).host}`
+  } catch {
+    return base
+  }
+}
+
 /** 下拉跨站换源：拉目标站详情后按集名对齐续播 */
 async function onPickSource(ev: Event): Promise<void> {
   const el = ev.target as HTMLSelectElement
@@ -239,6 +258,8 @@ watch(
   () => {
     contentExpanded.value = false
     epExpanded.value = false
+    // 侧栏「播放源」自动补齐：同一部片在全部采集站的条目（只影响下拉，不动播放）
+    void catalog.syncPlaySources()
   }
 )
 
@@ -281,8 +302,18 @@ watch(
       groups: ctx?.groups?.length ? ctx.groups : undefined,
       groupIndex: ctx?.groupIndex ?? 0
     })
+    // 起播后补一次片源列表：收藏/历史/本地任务起播时上下文里往往只有 1 个片源
+    void catalog.syncPlaySources()
   },
   { flush: 'post' }
+)
+
+// 回到播放页时再补一次（上次同步失败 / 站点刚增减），已同步过则直接跳过
+watch(
+  () => store.route === 'player',
+  (visible) => {
+    if (visible) void catalog.syncPlaySources()
+  }
 )
 
 onMounted(() => {
@@ -591,10 +622,6 @@ watch(
 
 // ---- P15 倍速 ----
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3]
-function onRateChange(ev: Event): void {
-  const v = Number((ev.target as HTMLSelectElement).value)
-  if (Number.isFinite(v) && v > 0) void store.setPlaybackRate(v).catch(() => {})
-}
 // hls 内核：倍速变化 / 内核切换时应用到 video 元素（mpv 侧由 store 写 speed 属性）
 watch(
   [() => store.playbackRate, () => store.engine] as const,
@@ -930,16 +957,18 @@ const fsAny = ref(false)
 /** 全屏选集面板是否展开 */
 const fsEpOpen = ref(false)
 /**
- * P58 全屏弹层：速度 / 清晰度（null = 全关）。同一时刻只开一个，
- * 且与选集面板互斥 —— 三者都挂在控制条上方同一片区域，叠起来谁也点不准。
+ * 控制条弹层：倍速 / 清晰度 / 音量（null = 全关），同一时刻只开一个，
+ * 且与选集面板互斥 —— 它们都挂在控制条上方同一片区域，叠起来谁也点不准。
+ * 窗口 / 最大化 / 全屏共用这一套状态（三态共用同一条控制条）。
  */
-const fsMenu = ref<'speed' | 'quality' | null>(null)
+const vcMenu = ref<'speed' | 'quality' | 'volume' | null>(null)
 const fsEpListEl = ref<HTMLElement | null>(null)
 /**
- * 全屏底部控制条高度（px）。**必须与 CSS 的 `--pf-fs-bar` 一致**：
- * mpv 子窗口只裁掉控制栏覆盖的区域，保持渲染尺寸稳定。弹幕层与快进提示也按它让位。
+ * 控制条占用的高度（px）。窗口与全屏共用同一条 `.wc-bar`（P58 起两态统一），
+ * mpv 是原生子窗口，DOM 浮层压不住它，只能把子窗口下沿裁掉这一段
+ * （18px 上留白 + 30px 控制行 + 4px 下留白）。
  */
-const FS_BAR_H = 72
+const VC_BAR_H = 52
 let fullscreenChanging = false
 let restoreMaximizedAfterFullscreen = false
 let restoringFullscreenWindow = false
@@ -989,8 +1018,8 @@ function onFullscreenChange(): void {
   fsAny.value = !!el
   isFullscreen.value = !!videoWrapEl.value && el === videoWrapEl.value
   if (!isFullscreen.value) fsEpOpen.value = false
-  // P58：退出全屏时弹层一起收（它们只在全屏里存在）
-  if (!isFullscreen.value) fsMenu.value = null
+  // 切换全屏时弹层一起收：条子会重建，状态不能留
+  vcMenu.value = null
   // 进出全屏都要丢掉拖动/悬停残留：控制条会重建，留着只会是上一个布局的幽灵状态
   fsScrubbing.value = false
   fsHoverPos.value = null
@@ -1000,7 +1029,6 @@ function onFullscreenChange(): void {
     fsLastActive = 0
     fsIdle.value = false
     fsBarHover.value = false
-    fsAnim.value = false
   }
   // 全屏切换同时改了视频区的尺寸和位置：mpv 子窗口必须跟着搬一次
   //（ResizeObserver 只看尺寸，位置变化它看不到）
@@ -1026,11 +1054,6 @@ function onFullscreenChange(): void {
     fsLastPt = { x: -1, y: -1 }
     fsBarHover.value = false
     noteActivity()
-    // 等全屏布局落定再开过渡（用定时器而不是 rAF：隐藏窗口里 rAF 不回调，
-    // 而这里只需要「一帧之后」，120ms 足够，且两种窗口都可靠）
-    window.setTimeout(() => {
-      if (isFullscreen.value) fsAnim.value = true
-    }, 120)
   } else {
     reclaimVideoFocus()
   }
@@ -1091,17 +1114,18 @@ function swallowNextVideoClick(): void {
   window.setTimeout(() => (fsSwallowClick = false), 400)
 }
 
-function toggleFsMenu(which: 'speed' | 'quality'): void {
-  const next = fsMenu.value === which ? null : which
-  fsMenu.value = next
-  if (next === 'quality') void ensureVariants()
-  // 收起选集面板：两个弹层共用控制条上方这片空间
+function toggleVcMenu(which: 'speed' | 'quality' | 'volume'): void {
+  const next = vcMenu.value === which ? null : which
+  vcMenu.value = next
+  // 同一时刻只开一个弹层：开档位就收起选集
   if (next) fsEpOpen.value = false
+  // 没有在播的源就没有档位表：别空 fetch（菜单会兜底成「原画」而不是报错）
+  if (next === 'quality' && (store.playing || store.sourceTaskId)) void ensureVariants()
 }
 
-function toggleFsPanel(): void {
-  fsMenu.value = null
-  fsEpOpen.value = !fsEpOpen.value
+function pickVcRate(r: number): void {
+  vcMenu.value = null
+  pickFsRate(r)
 }
 
 // ---- 倍速 ----
@@ -1112,7 +1136,7 @@ const fsRateLabel = computed(() => {
 })
 
 function pickFsRate(r: number): void {
-  fsMenu.value = null
+  vcMenu.value = null
   void store.setPlaybackRate(r).catch(() => {})
 }
 
@@ -1301,7 +1325,7 @@ const fsQualityOpts = computed<FsMenuOpt[]>(() => {
  */
 async function pickFsQuality(idx: number): Promise<void> {
   const v = fsVariants.value[idx]
-  fsMenu.value = null
+  vcMenu.value = null
   if (!v || idx === fsVariantCurrent.value || picking.value >= 0) return
   const at = playPos.value
   const dur = fsDur.value
@@ -1331,7 +1355,7 @@ watch(
     fsVariantsErr.value = ''
     fsVariantsBusy.value = false
     mediaH.value = 0
-    fsMenu.value = null
+    vcMenu.value = null
   }
 )
 /*
@@ -1526,27 +1550,6 @@ function fsToggleMute(): void {
   noteActivity()
 }
 
-/** 音量滑杆的指针纵坐标无关，横坐标映射 0–100 */
-function volPos(e: PointerEvent): number {
-  const el = e.currentTarget as HTMLElement | null
-  if (!el) return 0
-  const r = el.getBoundingClientRect()
-  if (r.width <= 0) return 0
-  return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * 100
-}
-function onVolDown(e: PointerEvent): void {
-  if (e.button !== 0) return
-  fsVolDragging.value = true
-  ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
-  e.preventDefault()
-  setVolume(volPos(e))
-  noteActivity()
-}
-function onVolMove(e: PointerEvent): void {
-  if (!fsVolDragging.value) return
-  setVolume(volPos(e))
-  noteActivity()
-}
 function onVolUp(e: PointerEvent): void {
   if (!fsVolDragging.value) return
   const el = e.currentTarget as HTMLElement
@@ -1559,6 +1562,30 @@ function onVolUp(e: PointerEvent): void {
 }
 /** 取消静音要回到的音量（滑杆填充与 0 对齐，因为静音 = 无声） */
 const fsVolFillPct = computed(() => (fsMuted.value ? 0 : fsVolume.value))
+
+/**
+ * 窗口模式音量弹层里的**竖向**滑杆：与横向那套同一套状态与动作，
+ * 只是把「x 从左边量」换成「y 从下边量」（滑块在上 = 音量大）。
+ * 之所以要竖版：横条常驻会吃掉进度条的长度，改成点图标才弹出。
+ */
+function volVPos(e: PointerEvent): number {
+  const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  if (r.height <= 0) return 0
+  return Math.min(1, Math.max(0, (r.bottom - e.clientY) / r.height)) * 100
+}
+function onVolVDown(e: PointerEvent): void {
+  if (e.button !== 0) return
+  fsVolDragging.value = true
+  ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+  e.preventDefault()
+  setVolume(volVPos(e))
+  noteActivity()
+}
+function onVolVMove(e: PointerEvent): void {
+  if (!fsVolDragging.value) return
+  setVolume(volVPos(e))
+  noteActivity()
+}
 
 // ---- P56 控制条自动隐藏 ----
 
@@ -1577,13 +1604,27 @@ const FS_IDLE_HOVER_MS = 4200
 const FS_IDLE_TICK_MS = 400
 /** 控制条已收起（画面同时铺满整屏，见 CSS 的 .fs-idle） */
 const fsIdle = ref(false)
-/** 全屏布局稳定后置 true：只有这时才允许画面高度做过渡（否则进全屏会长大一次） */
-const fsAnim = ref(false)
 let fsIdleTick: number | null = null
 /** 最后一次交互的时刻（performance.now），0 = 还没进过全屏 */
 let fsLastActive = 0
 /** 指针正停在控制条上：只是延长阈值，不再阻止收起 */
 const fsBarHover = ref(false)
+
+/**
+ * 窗口是否最大化：决定「窗口模式」要不要像全屏那样收控制条、要不要显示顶部信息条。
+ * 依赖 Tauri 的 isMaximized + onResized（与标题栏的 WindowControls 同一套 API）。
+ */
+const winMaximized = ref(false)
+let winMaxUnlisten: (() => void) | undefined
+onMounted(() => {
+  if (!isTauri()) return
+  const win = getCurrentWindow()
+  const refresh = (): void => {
+    win.isMaximized().then((v) => { winMaximized.value = v }).catch(() => {})
+  }
+  refresh()
+  win.onResized(refresh).then((un) => { winMaxUnlisten = un }).catch(() => {})
+})
 
 /**
  * 什么情况下禁止收起。逐条都是「收起来会让人骂」的场景：
@@ -1596,13 +1637,14 @@ const fsBarHover = ref(false)
  */
 function fsIdleBlocked(): boolean {
   return (
-    !isFullscreen.value ||
+    // 全屏 或 窗口最大化：两种「沉浸播放」都收条；普通小窗面板常显，避免画面一直抖
+    !(isFullscreen.value || winMaximized.value) ||
     fsPaused.value ||
     fsScrubbing.value ||
     fsVolDragging.value ||
     fsEpOpen.value ||
-    // P58：速度/清晰度弹层开着时不能收条 —— 收条会把弹层一起拖走
-    fsMenu.value !== null ||
+    // 倍速/清晰度/音量弹层开着时不能收条 —— 收条会把弹层一起拖走
+    vcMenu.value !== null ||
     picking.value >= 0 ||
     !!store.playerError
   )
@@ -1612,7 +1654,7 @@ function fsIdleBlocked(): boolean {
  * 交互叫醒：立即显示并重置计时窗口。每次 pointermove 都会调，只写两个变量，可忽略。
  */
 function noteActivity(): void {
-  if (!isFullscreen.value) return
+  if (!isFullscreen.value && !winMaximized.value) return
   fsLastActive = performance.now()
   if (fsIdle.value) fsIdle.value = false
 }
@@ -1626,7 +1668,7 @@ function noteActivity(): void {
  * 心跳每拍重算一遍，状态一旦满足就自己开始计时，不依赖「某次事件恰好触发」。
  */
 function tickFsIdle(): void {
-  if (!isFullscreen.value) {
+  if (!isFullscreen.value && !winMaximized.value) {
     fsLastActive = 0
     if (fsIdle.value) fsIdle.value = false
     return
@@ -1659,7 +1701,7 @@ function refreshFsIdle(): void {
 let fsLastPt = { x: -1, y: -1 }
 
 function onFsActivity(e?: Event): void {
-  if (!isFullscreen.value) return
+  if (!isFullscreen.value && !winMaximized.value) return
   // 布局变化（控制条收起、画面长高）之后 Chromium 会给鼠标下方补发一次 pointermove，
   // 坐标与上次完全相同。把它当用户操作就会「收起 → 立刻唤醒」无限循环（每 2.6s 闪一下），
   // 所以坐标没变直接忽略 —— 真移动必然带新坐标。
@@ -1669,7 +1711,7 @@ function onFsActivity(e?: Event): void {
     fsLastPt = { x: pe.clientX, y: pe.clientY }
   }
   const t = e?.target as HTMLElement | null
-  fsBarHover.value = !!t && typeof t.closest === 'function' && !!t.closest('.fs-bar')
+  fsBarHover.value = !!t && typeof t.closest === 'function' && !!t.closest('.wc-bar')
   noteActivity()
 }
 
@@ -1742,7 +1784,7 @@ function fsTogglePlay(): void {
  * 只挂在 <video> 上：控制条、选集面板的点击不会冒泡到它。
  */
 function onVideoClick(): void {
-  if (!isFullscreen.value) return
+  // 窗口模式也关掉原生控制条了（进度条那一行就是 .wc-bar），所以点画面统一播放/暂停
   // P58：这一下点击是用来关弹层的（pointerdown 已处理），别再顺手暂停
   if (fsSwallowClick) {
     fsSwallowClick = false
@@ -1758,18 +1800,42 @@ function onVideoClick(): void {
  */
 function onFsPointerDown(e: PointerEvent): void {
   onFsActivity(e)
-  if (!fsMenu.value) return
   const t = e.target as HTMLElement | null
-  // 点在「胶囊 / 弹层」里：交给它们自己的 click（可能是换另一个弹层）
-  if (t?.closest('.fs-menu-wrap') || t?.closest('.fs-menu')) return
-  fsMenu.value = null
+  // 点在「胶囊 / 弹层 / 音量滑杆」里：交给它们自己的 click（可能是换另一个弹层）
+  if (t?.closest('.fs-menu-wrap') || t?.closest('.fs-menu') || t?.closest('.vc-vol-pop')) return
+  const hadMenu = vcMenu.value !== null || fsEpOpen.value
+  vcMenu.value = null
+  fsEpOpen.value = false
   // 点在画面上（不在控制条内）才需要吞掉随后的 click
-  if (!t?.closest('.fs-bar')) swallowNextVideoClick()
+  if (hadMenu && !t?.closest('.wc-bar')) swallowNextVideoClick()
 }
 
 function onVideoDblClick(): void {
   if (!isFullscreen.value) return
   void toggleFullscreen()
+}
+
+/**
+ * 二级菜单「点哪都收」：选集 / 音量 / 倍速 / 清晰度这些弹层，
+ * 点画面、侧栏、顶栏、切页任何地方都要消失 —— 只靠画面内的 pointerdown 不够。
+ * 用捕获阶段先于按钮自己的 click 跑；点在控制条或弹层自身里则不动，
+ * 交给它们自己的 click 处理（那一下可能是「换开另一个弹层」）。
+ */
+function onGlobalPointerDown(e: PointerEvent): void {
+  if (!vcMenu.value && !fsEpOpen.value) return
+  const t = e.target as HTMLElement | null
+  if (
+    t?.closest('.wc-bar') ||
+    t?.closest('.fs-panel') ||
+    t?.closest('.fs-menu') ||
+    t?.closest('.vc-vol-pop')
+  ) {
+    return
+  }
+  vcMenu.value = null
+  fsEpOpen.value = false
+  // 这一下点击只用来收起弹层，别再顺手把画面暂停
+  if (t?.closest('.video-wrap')) fsSwallowClick = true
 }
 
 /** 指针横坐标 → 目标时间（track 的整条命中区都算，不是只有 5px 的细条） */
@@ -1830,7 +1896,8 @@ function syncMpvRect(): void {
   // 未布局（display:none / 首帧 ref 刚挂）时 rect 全 0，
   // 写进 mpv.move 会把子窗口压成 1×1 —— 画面就再也回不来了
   if (r.width < 2 || r.height < 2) return
-  const clipBottom = isFullscreen.value && !fsIdle.value ? FS_BAR_H : 0
+  // 窗口与全屏共用同一条控制条：只在自动收起（fsIdle）时把底部整段还给画面
+  const clipBottom = fsIdle.value ? 0 : VC_BAR_H
   void store.mpvMoveRect({ left: r.left, top: r.top, width: r.width, height: r.height, clipBottom })
   if (fxOverlayActive.value && overlayAvailable()) {
     overlayRect({ left: r.left, top: r.top, width: r.width, height: Math.max(2, r.height - clipBottom) })
@@ -1902,7 +1969,10 @@ onBeforeUnmount(() => {
   chromeRo?.disconnect()
   chromeRo = null
   if (chromeMeasureFrame !== null) cancelAnimationFrame(chromeMeasureFrame)
+  winMaxUnlisten?.()
   window.removeEventListener('keydown', onDebugEsc)
+  // 二级菜单「点哪都收」的窗口级监听
+  window.removeEventListener('pointerdown', onGlobalPointerDown, true)
   // P48 键盘快进/快退
   window.removeEventListener('keydown', onSeekKey, true)
   // P56 任意按键叫醒控制条
@@ -2218,6 +2288,8 @@ function onPlayerKey(e: KeyboardEvent): void {
 onMounted(() => window.addEventListener('keydown', onPlayerKey, true))
 // 全屏状态（进出 + Esc + 原生全屏按钮统一入口）：同步覆盖 UI，并把焦点收回 <video>
 onMounted(() => document.addEventListener('fullscreenchange', onFullscreenChange))
+// 二级菜单（选集/音量/倍速/清晰度）点窗口任意位置都收起
+onMounted(() => window.addEventListener('pointerdown', onGlobalPointerDown, true))
 /**
  * P56 空闲收起的心跳。用定时器自检而不是「进全屏时排一个 setTimeout」：
  * 收起条件有 6 项，任何一项在进全屏那一刻还没同步（暂停判定、换集、面板）都会让
@@ -2248,8 +2320,8 @@ function reclaimVideoFocus(): void {
 }
 
 function onEngineSwitch(engine: 'hls' | 'mpv'): void {
-  // P58：切内核会重载媒体，弹层里的档位/倍速状态要重读
-  fsMenu.value = null
+  // 切内核会重载媒体，弹层里的档位/倍速状态要重读
+  vcMenu.value = null
   void store.switchEngine(engine, videoEl.value ?? undefined).catch((e) => {
     store.pushLog('error', `切换内核失败：${(e as Error).message}`)
   })
@@ -2326,7 +2398,7 @@ function pct(x: number): string {
         <div
           ref="videoWrapEl"
           class="video-wrap force-dark"
-          :class="{ 'fs-idle': fsIdle, 'fs-anim': fsAnim, 'engine-mpv': store.engine === 'mpv' }"
+          :class="{ 'fs-idle': fsIdle, 'engine-mpv': store.engine === 'mpv' }"
           @pointermove="onFsActivity"
           @pointerdown="onFsPointerDown"
           @wheel.passive="onFsActivity"
@@ -2339,7 +2411,7 @@ function pct(x: number): string {
           -->
           <video
             ref="videoEl"
-            :controls="!isFullscreen"
+            :controls="false"
             controlsList="nofullscreen"
             playsinline
             @ended="onEnded"
@@ -2392,308 +2464,276 @@ function pct(x: number): string {
           </div>
 
           <!--
-            P54/P55/P57 全屏覆盖 UI：只在「容器全屏」时渲染。
-            画面铺满整个全屏面，控制条是压在画面下沿的一层半透明玻璃（blur + 压暗），
-            hls.js 让控制条直接覆盖画面，mpv 裁掉控制条覆盖的原生窗口区域。全屏期间原生控制条整体下线（video 的 controls 绑定在
-            isFullscreen 上），播放/暂停、进度、静音、全屏退出全部由这条自研控制条接管 ——
-            只有这样进度条与按钮才可能真正同处一行、共享中线。
-            整层 pointer-events:none，只有控件自己吃事件 —— 点画面照旧是播放/暂停。
+            窗口模式控制条：就是**进度条那一行**，不是另起的浮动小窗。
+            结构 = [⏮][▶][⏭] [时间] [====轨道====] [1.0×][1080P] [🔊 ▬] [⛶]
+            原生控制条在窗口模式下已整体关掉（见 <video :controls="false">），
+            全页只有这一条进度条，不会出现「下面一条原生的、上面一条自己的」两套。
+            档位来自 master playlist 的 RESOLUTION（见 fsVariants），单档源显示真实高度。
           -->
-          <div v-if="isFullscreen" class="fs-ui" :class="{ idle: fsIdle }">
-            <Transition name="pf-fs-pop">
-              <div v-if="fsEpOpen && queue.length" class="fs-panel" role="dialog" aria-label="选集">
-                <header class="fs-panel-head">
-                  <h4>选集<span class="fs-panel-count">共 {{ queue.length }} 集</span></h4>
-                  <button class="fs-icon-btn" title="关闭选集" @click="fsEpOpen = false">✕</button>
-                </header>
-                <div ref="fsEpListEl" class="fs-panel-body">
-                  <button
-                    v-for="(ep, i) in queue"
-                    :key="ep.url"
-                    class="ep-btn"
-                    :class="{ active: i === queueIndex }"
-                    :title="ep.name"
-                    :disabled="picking >= 0"
-                    @click="onPickFsEpisode(i)"
-                  >
-                    {{ ep.name }}
-                  </button>
-                </div>
-                <p v-if="sideError" class="fs-panel-err">{{ sideError }}</p>
-              </div>
-            </Transition>
+          <!--
+            顶部信息条：标题 + 当前集数/总集数。
+            显隐与底部控制条共用同一个 fsIdle 状态（同步出现、同步淡出）。
+            最大化窗口与全屏都渲染 —— 两态用同一条信息条、同一条控制条，
+            切换全屏时画面上的 UI 不会「换一套」。
+            mpv 是原生子窗口，DOM 浮层压不住它，所以该内核下不渲染。
+          -->
+          <div
+            v-if="(winMaximized || isFullscreen) && store.engine !== 'mpv'"
+            class="wc-top"
+            :class="{ idle: fsIdle }"
+            @pointerdown.stop
+            @click.stop
+          >
+            <p class="wc-top-title" :title="playCtx?.title || ''">{{ playCtx?.title || '正在播放' }}</p>
+            <p class="wc-top-ep">
+              {{ queue.length ? `第 ${queueIndex + 1} / ${queue.length} 集 · ${currentEpName}` : '单集播放' }}
+            </p>
+          </div>
 
-            <!--
-              P55/P58 控制条：**一条**组件，不是「一排按钮 + 别处的进度条」。
-              结构 = 上一行文字信息 + 下一行控制行：
-                [⏮][▶][⏭] [00:12 / 01:30] [====轨道====] [1.0×][1080P] [🔊 ▬▬] [选集][退出全屏]
-              按钮是轨道的**兄弟节点**（紧贴其末端），不是绝对定位悬浮在轨道上：
-              整行一个 flex、一个 align-items:center，轨道的可视细条垂直居中于
-              30px 命中区，按钮也是 30px —— 两者的中线天然重合，不需要任何
-              top/translate 魔法，也不会因为字号或换行而错位。
-            -->
-            <div class="fs-bar">
-              <div class="fs-bar-head">
-                <span class="fs-bar-title" :title="playCtx?.title || ''">{{ playCtx?.title || '正在播放' }}</span>
-                <span v-if="queue.length" class="fs-bar-ep">
-                  第 {{ queueIndex + 1 }}/{{ queue.length }} 集 · {{ currentEpName }}
-                </span>
-                <span v-else class="fs-bar-ep">手动直链 / 单集播放</span>
-                <span v-if="picking >= 0" class="fs-bar-busy">
-                  <span class="spin" aria-hidden="true"></span>正在切换第 {{ picking + 1 }} 集…
-                </span>
-              </div>
-
-              <div class="fs-bar-row">
-                <!--
-                  P58 传输组：三个**纯图标**按钮成组（组内 2px、组外一行 gap），
-                  每个都带 data-tip 悬浮提示 —— 图标省宽度，提示补语义。
-                  上一集/下一集在首尾集时 disabled（提示照常显示，说明为什么点不动）。
-                -->
-                <div class="fs-transport">
-                  <button
-                    class="fs-icon tip-start"
-                    :disabled="queueIndex <= 0 || picking >= 0"
-                    data-tip="上一集"
-                    aria-label="上一集"
-                    @click="onFsPrev"
-                  >
-                    <span class="ico-skip prev" aria-hidden="true"></span>
-                  </button>
-                  <button
-                    class="fs-icon play"
-                    :disabled="!fsReady"
-                    :data-tip="fsPaused ? '播放（空格）' : '暂停（空格）'"
-                    :aria-label="fsPaused ? '播放' : '暂停'"
-                    @click="fsTogglePlay"
-                  >
-                    <span :class="fsPaused ? 'ico-play' : 'ico-pause'" aria-hidden="true"></span>
-                  </button>
-                  <button
-                    class="fs-icon"
-                    :disabled="!catalog.nextEpisode || picking >= 0"
-                    :data-tip="catalog.nextEpisode ? `下一集 · ${catalog.nextEpisode.name}` : '已是最后一集'"
-                    aria-label="下一集"
-                    @click="onFsNext"
-                  >
-                    <span class="ico-skip next" aria-hidden="true"></span>
-                  </button>
-                </div>
-                <span class="fs-time">{{ fsTimeLabel }}</span>
-                <div
-                  class="fs-track"
-                  :class="{ scrubbing: fsScrubbing, idle: !fsReady }"
-                  role="slider"
-                  aria-label="播放进度"
-                  :aria-valuemin="0"
-                  :aria-valuemax="Math.round(fsDur)"
-                  :aria-valuenow="Math.round(fsShownPos)"
-                  :aria-disabled="!fsReady"
-                  @pointerdown="onTrackDown"
-                  @pointermove="onTrackMove"
-                  @pointerup="onTrackUp"
-                  @pointercancel="onTrackUp"
-                  @pointerleave="onTrackLeave"
+          <div class="wc-bar" :class="{ idle: fsIdle }" @pointerdown.stop @click.stop>
+            <div class="fs-bar-row">
+              <div class="fs-transport">
+                <button
+                  class="fs-icon tip-start"
+                  :disabled="!catalog.prevEpisode || picking >= 0"
+                  :data-tip="catalog.prevEpisode ? `上一集 · ${catalog.prevEpisode.name}` : '已是第一集'"
+                  aria-label="上一集"
+                  @click="onFsPrev"
                 >
-                  <div class="fs-rail">
-                    <div class="fs-rail-buf" :style="{ width: fsBufPct }"></div>
-                    <div class="fs-rail-fill" :style="{ width: fsPct }"></div>
-                    <div class="fs-rail-knob" :style="{ left: fsPct }"></div>
-                  </div>
-                  <span v-if="fsTipLabel" class="fs-track-tip" :style="{ left: fsTipPct }">{{ fsTipLabel }}</span>
-                </div>
-
-                <!--
-                  P58 倍速 / 清晰度：两个「值胶囊」。菜单型控件（点开选一档）而不是
-                  滑杆 —— 档位是离散且互斥的，用列表一眼看全；宽度固定只随文字变化，
-                  不会因为「1.0× → 1.25×」把右边的东西推走（tabular-nums）。
-                -->
-                <div class="fs-menu-wrap">
-                  <button
-                    class="fs-chip"
-                    :class="{ open: fsMenu === 'speed' }"
-                    data-tip="播放速度"
-                    aria-label="播放速度"
-                    :aria-expanded="fsMenu === 'speed'"
-                    @click="toggleFsMenu('speed')"
-                  >
-                    <svg class="ico-chip" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
-                      <path
-                        d="M2.6 11.4a5.6 5.6 0 119.8 0"
-                        stroke="currentColor"
-                        stroke-width="1.4"
-                        fill="none"
-                        stroke-linecap="round"
-                      />
-                      <path d="M8 11.4 10.7 6.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-                    </svg>
-                    <b>{{ fsRateLabel }}</b>
-                  </button>
-                  <Transition name="pf-fs-pop">
-                    <div v-if="fsMenu === 'speed'" class="fs-menu" role="menu" aria-label="播放速度">
-                      <p class="fs-menu-head">播放速度</p>
-                      <button
-                        v-for="r in RATES"
-                        :key="r"
-                        class="fs-menu-item"
-                        :class="{ active: r === store.playbackRate }"
-                        role="menuitemradio"
-                        :aria-checked="r === store.playbackRate"
-                        @click="pickFsRate(r)"
-                      >
-                        <span>{{ r === 1 ? '1.0× 正常' : `${r}×` }}</span>
-                        <span v-if="r === store.playbackRate" class="fs-menu-check" aria-hidden="true">✓</span>
-                      </button>
-                    </div>
-                  </Transition>
-                </div>
-                <div class="fs-menu-wrap">
-                  <button
-                    class="fs-chip"
-                    :class="{ open: fsMenu === 'quality' }"
-                    data-tip="清晰度"
-                    aria-label="清晰度"
-                    :aria-expanded="fsMenu === 'quality'"
-                    @click="toggleFsMenu('quality')"
-                  >
-                    <svg class="ico-chip" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
-                      <rect
-                        x="2"
-                        y="3.4"
-                        width="12"
-                        height="7.6"
-                        rx="1.3"
-                        stroke="currentColor"
-                        stroke-width="1.3"
-                        fill="none"
-                      />
-                      <path d="M6 13.6h4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-                    </svg>
-                    <b>{{ fsQualityLabel }}</b>
-                  </button>
-                  <Transition name="pf-fs-pop">
-                    <div v-if="fsMenu === 'quality'" class="fs-menu" role="menu" aria-label="清晰度">
-                      <p class="fs-menu-head">清晰度</p>
-                      <button
-                        v-for="opt in fsQualityOpts"
-                        :key="opt.key"
-                        class="fs-menu-item"
-                        :class="{ active: opt.active }"
-                        role="menuitemradio"
-                        :aria-checked="!!opt.active"
-                        :disabled="opt.disabled"
-                        @click="opt.run()"
-                      >
-                        <span>{{ opt.label }}</span>
-                        <span class="fs-menu-meta">{{ opt.meta }}</span>
-                      </button>
-                      <p class="fs-menu-foot" title="非最高档直连源站，不经过分片缓存">切档需重载并续播</p>
-                    </div>
-                  </Transition>
-                </div>
-                <!--
-                  P56 音量组：喇叭按钮 + 滑杆，**常显**而不是 hover 才展开 ——
-                  触屏没有 hover，常显是唯一在鼠标/触控/手写笔上都成立的做法。
-                  滑杆与进度条同一套视觉（同一中线、同一轨道粗细），只是更窄。
-                -->
-                <div class="fs-vol">
-                  <button
-                    class="fs-icon vol"
-                    :class="{ active: fsMuted || fsVolume === 0 }"
-                    :title="fsMuted ? '取消静音' : '静音'"
-                    :aria-label="fsMuted ? '取消静音' : '静音'"
-                    :aria-pressed="fsMuted"
-                    @click="fsToggleMute"
-                  >
-                    <svg class="ico-vol" viewBox="0 0 18 16" width="15" height="14" aria-hidden="true">
-                      <path d="M2 6h2.6L8 3.1v9.8L4.6 10H2z" fill="currentColor" />
-                      <template v-if="fsMuted || fsVolume === 0">
-                        <path d="M11.4 5.4l5 5.2M16.4 5.4l-5 5.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none" />
-                      </template>
-                      <template v-else>
-                        <path d="M10.6 4.6a4.4 4.4 0 010 6.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none" />
-                        <path
-                          v-if="fsVolume >= 45"
-                          d="M12.9 2.6a7.3 7.3 0 010 10.8"
-                          stroke="currentColor"
-                          stroke-width="1.4"
-                          stroke-linecap="round"
-                          fill="none"
-                        />
-                      </template>
-                    </svg>
-                  </button>
-                  <div
-                    class="fs-vol-track"
-                    :class="{ scrubbing: fsVolDragging, muted: fsMuted }"
-                    role="slider"
-                    aria-label="音量"
-                    :aria-valuemin="0"
-                    :aria-valuemax="100"
-                    :aria-valuenow="fsMuted ? 0 : fsVolume"
-                    :aria-valuetext="fsMuted ? '已静音' : fsVolume + '%'"
-                    :title="`音量 ${fsMuted ? '已静音' : fsVolume + '%'}`"
-                    @pointerdown="onVolDown"
-                    @pointermove="onVolMove"
-                    @pointerup="onVolUp"
-                    @pointercancel="onVolUp"
-                  >
-                    <div class="fs-vol-rail">
-                      <div class="fs-vol-fill" :style="{ width: fsVolFillPct + '%' }"></div>
-                      <div class="fs-vol-knob" :style="{ left: fsVolFillPct + '%' }"></div>
-                    </div>
-                    <!-- 百分比气泡：悬停或拖动时淡入（纯 CSS，不占布局、不依赖 JS 计时器） -->
-                    <span class="fs-track-tip fs-vol-tip">{{ fsMuted ? '已静音' : `${fsVolume}%` }}</span>
-                  </div>
-                </div>
-                <!--
-                  P58：右侧只留「面板 / 退出」两个动作按钮 —— 「下一集」已经在左侧
-                  传输组里（图标 + 提示），留一份文字按钮就是同一件事两个入口。
-                  窄屏（≤1180px）下两个按钮收成图标，靠 data-tip 说明功能。
-                -->
-                <div class="fs-bar-acts">
-                  <button
-                    class="fs-act"
-                    :class="{ active: fsEpOpen }"
-                    :disabled="!queue.length"
-                    :aria-expanded="fsEpOpen"
-                    data-tip="选集"
-                    aria-label="选集"
-                    @click="toggleFsPanel"
-                  >
-                    <svg class="ico-act" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
-                      <path
-                        d="M2.5 4.2h11M2.5 8h11M2.5 11.8h7"
-                        stroke="currentColor"
-                        stroke-width="1.4"
-                        stroke-linecap="round"
-                        fill="none"
-                      />
-                    </svg>
-                    <span class="fs-act-label">选集</span>
-                    <span v-if="queue.length" class="fs-act-num">{{ queueIndex + 1 }}/{{ queue.length }}</span>
-                  </button>
-                  <button
-                    class="fs-act tip-end"
-                    data-tip="退出全屏（Esc）"
-                    aria-label="退出全屏"
-                    @click="toggleFullscreen"
-                  >
-                    <svg class="ico-act" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
-                      <path
-                        d="M6 2.6H3.4a.8.8 0 00-.8.8V6M10 2.6h2.6a.8.8 0 01.8.8V6M6 13.4H3.4a.8.8 0 01-.8-.8V10M10 13.4h2.6a.8.8 0 00.8-.8V10"
-                        stroke="currentColor"
-                        stroke-width="1.4"
-                        stroke-linecap="round"
-                        fill="none"
-                      />
-                    </svg>
-                    <span class="fs-act-label">退出全屏</span>
-                  </button>
-                </div>
+                  <span class="ico-skip prev" aria-hidden="true"></span>
+                </button>
+                <button
+                  class="fs-icon play"
+                  :disabled="!fsReady"
+                  :data-tip="fsPaused ? '播放' : '暂停'"
+                  :aria-label="fsPaused ? '播放' : '暂停'"
+                  @click="fsTogglePlay"
+                >
+                  <span :class="fsPaused ? 'ico-play' : 'ico-pause'" aria-hidden="true"></span>
+                </button>
+                <button
+                  class="fs-icon"
+                  :disabled="!catalog.nextEpisode || picking >= 0"
+                  :data-tip="catalog.nextEpisode ? `下一集 · ${catalog.nextEpisode.name}` : '已是最后一集'"
+                  aria-label="下一集"
+                  @click="onFsNext"
+                >
+                  <span class="ico-skip next" aria-hidden="true"></span>
+                </button>
               </div>
+              <span class="fs-time">{{ fsTimeLabel }}</span>
+              <div
+                class="fs-track"
+                :class="{ scrubbing: fsScrubbing, idle: !fsReady }"
+                role="slider"
+                aria-label="播放进度"
+                :aria-valuemin="0"
+                :aria-valuemax="Math.round(fsDur)"
+                :aria-valuenow="Math.round(fsShownPos)"
+                :aria-disabled="!fsReady"
+                @pointerdown="onTrackDown"
+                @pointermove="onTrackMove"
+                @pointerup="onTrackUp"
+                @pointercancel="onTrackUp"
+                @pointerleave="onTrackLeave"
+              >
+                <div class="fs-rail">
+                  <div class="fs-rail-buf" :style="{ width: fsBufPct }"></div>
+                  <div class="fs-rail-fill" :style="{ width: fsPct }"></div>
+                  <div class="fs-rail-knob" :style="{ left: fsPct }"></div>
+                </div>
+                <span v-if="fsTipLabel" class="fs-track-tip" :style="{ left: fsTipPct }">{{ fsTipLabel }}</span>
+              </div>
+              <div class="fs-menu-wrap">
+                <button
+                  class="fs-chip"
+                  :class="{ open: vcMenu === 'speed' }"
+                  data-tip="播放速度"
+                  aria-label="播放速度"
+                  :aria-expanded="vcMenu === 'speed'"
+                  @click="toggleVcMenu('speed')"
+                >
+                  <b>{{ fsRateLabel }}</b>
+                </button>
+                <Transition name="pf-fs-pop">
+                  <div v-if="vcMenu === 'speed'" class="fs-menu" role="menu" aria-label="播放速度">
+                    <p class="fs-menu-head">播放速度</p>
+                    <button
+                      v-for="r in RATES"
+                      :key="r"
+                      class="fs-menu-item"
+                      :class="{ active: r === store.playbackRate }"
+                      role="menuitemradio"
+                      :aria-checked="r === store.playbackRate"
+                      @click="pickVcRate(r)"
+                    >
+                      <span>{{ r === 1 ? '1.0× 正常' : `${r}×` }}</span>
+                      <span v-if="r === store.playbackRate" class="fs-menu-check" aria-hidden="true">✓</span>
+                    </button>
+                  </div>
+                </Transition>
+              </div>
+              <div class="fs-menu-wrap">
+                <button
+                  class="fs-chip"
+                  :class="{ open: vcMenu === 'quality' }"
+                  data-tip="清晰度（源支持的全部档位）"
+                  aria-label="清晰度"
+                  :aria-expanded="vcMenu === 'quality'"
+                  @click="toggleVcMenu('quality')"
+                >
+                  <b>{{ fsQualityLabel }}</b>
+                </button>
+                <Transition name="pf-fs-pop">
+                  <div v-if="vcMenu === 'quality'" class="fs-menu" role="menu" aria-label="清晰度">
+                    <p class="fs-menu-head">清晰度</p>
+                    <button
+                      v-for="opt in fsQualityOpts"
+                      :key="opt.key"
+                      class="fs-menu-item"
+                      :class="{ active: opt.active }"
+                      role="menuitemradio"
+                      :aria-checked="!!opt.active"
+                      :disabled="opt.disabled"
+                      @click="vcMenu = null; opt.run()"
+                    >
+                      <span>
+                        {{ opt.label }}
+                        <em v-if="opt.meta" class="fs-menu-meta">{{ opt.meta }}</em>
+                      </span>
+                      <span v-if="opt.active" class="fs-menu-check" aria-hidden="true">✓</span>
+                    </button>
+                  </div>
+                </Transition>
+              </div>
+              <div class="fs-menu-wrap">
+                <button
+                  class="fs-chip"
+                  :class="{ open: fsEpOpen }"
+                  :disabled="!queue.length"
+                  :data-tip="queue.length ? `选集 · 共 ${queue.length} 集` : '单集播放，无选集'"
+                  aria-label="选集"
+                  :aria-expanded="fsEpOpen"
+                  @click="vcMenu = null; fsEpOpen = !fsEpOpen"
+                >
+                  <b>{{ queue.length ? `选集 ${queueIndex + 1}/${queue.length}` : '选集' }}</b>
+                </button>
+                <Transition name="pf-fs-pop">
+                  <div v-if="fsEpOpen && queue.length" class="fs-panel vc-ep-panel" role="dialog" aria-label="选集">
+                    <header class="fs-panel-head">
+                      <h4>选集<span class="fs-panel-count">共 {{ queue.length }} 集</span></h4>
+                      <button class="fs-icon-btn" title="关闭选集" @click="fsEpOpen = false">✕</button>
+                    </header>
+                    <div ref="fsEpListEl" class="fs-panel-body">
+                      <button
+                        v-for="(ep, i) in queue"
+                        :key="ep.url"
+                        class="ep-btn"
+                        :class="{ active: i === queueIndex }"
+                        :title="ep.name"
+                        :disabled="picking >= 0"
+                        @click="onPickFsEpisode(i)"
+                      >
+                        {{ ep.name }}
+                      </button>
+                    </div>
+                    <p v-if="sideError" class="fs-panel-err">{{ sideError }}</p>
+                  </div>
+                </Transition>
+              </div>
+              <!-- 音量：只露一个小喇叭图标，点开才是竖向滑杆（横条常驻会抢走轨道长度） -->
+              <div class="fs-menu-wrap">
+                <button
+                  class="fs-icon vol"
+                  :class="{ active: vcMenu === 'volume' }"
+                  data-tip="音量"
+                  aria-label="音量"
+                  :aria-expanded="vcMenu === 'volume'"
+                  @click="toggleVcMenu('volume')"
+                >
+                  <svg class="ico-vol" viewBox="0 0 18 16" width="15" height="14" aria-hidden="true">
+                    <path d="M2 6h2.6L8 3.1v9.8L4.6 10H2z" fill="currentColor" />
+                    <template v-if="fsMuted || fsVolume === 0">
+                      <path
+                        d="M11.4 5.4l5 5.2M16.4 5.4l-5 5.2"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                        fill="none"
+                      />
+                    </template>
+                    <template v-else>
+                      <path
+                        d="M10.6 4.6a4.4 4.4 0 010 6.8"
+                        stroke="currentColor"
+                        stroke-width="1.4"
+                        stroke-linecap="round"
+                        fill="none"
+                      />
+                      <path
+                        v-if="fsVolume >= 45"
+                        d="M12.9 2.6a7.3 7.3 0 010 10.8"
+                        stroke="currentColor"
+                        stroke-width="1.4"
+                        stroke-linecap="round"
+                        fill="none"
+                      />
+                    </template>
+                  </svg>
+                </button>
+                <Transition name="pf-fs-pop">
+                  <div v-if="vcMenu === 'volume'" class="vc-vol-pop" role="dialog" aria-label="音量">
+                    <span class="vc-vol-val">{{ fsMuted ? '静音' : `${fsVolume}%` }}</span>
+                    <div
+                      class="vc-vol-track"
+                      :class="{ scrubbing: fsVolDragging, muted: fsMuted }"
+                      role="slider"
+                      aria-label="音量"
+                      :aria-valuemin="0"
+                      :aria-valuemax="100"
+                      :aria-valuenow="fsMuted ? 0 : fsVolume"
+                      :aria-valuetext="fsMuted ? '已静音' : fsVolume + '%'"
+                      @pointerdown="onVolVDown"
+                      @pointermove="onVolVMove"
+                      @pointerup="onVolUp"
+                      @pointercancel="onVolUp"
+                    >
+                      <div class="vc-vol-rail">
+                        <div class="vc-vol-fill" :style="{ height: fsVolFillPct + '%' }"></div>
+                        <div class="vc-vol-knob" :style="{ bottom: fsVolFillPct + '%' }"></div>
+                      </div>
+                    </div>
+                    <button
+                      class="vc-vol-mute"
+                      :class="{ active: fsMuted }"
+                      :aria-pressed="fsMuted"
+                      @click="fsToggleMute"
+                    >
+                      {{ fsMuted ? '取消静音' : '静音' }}
+                    </button>
+                  </div>
+                </Transition>
+              </div>
+              <button
+                class="fs-icon tip-end"
+                :data-tip="fsAny ? '退出全屏（Esc）' : '全屏'"
+                :aria-label="fsAny ? '退出全屏' : '全屏'"
+                @click="toggleFullscreen"
+              >
+                <svg class="ico-fullscreen" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                  <path
+                    d="M6 2.5H2.5V6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
             </div>
           </div>
+
         </div>
         <!-- P3 引擎切换 + mpv 控制栏 -->
         <div class="url-row engine-row">
@@ -2720,10 +2760,8 @@ function pct(x: number): string {
             ></span>
           </button>
           <span class="flex-sp"></span>
-          <!-- P15 倍速（1.0 显示占位文案，与常见播放器一致） -->
-          <select class="mode-select rate-select" :value="store.playbackRate" title="倍速播放" @change="onRateChange">
-            <option v-for="r in RATES" :key="r" :value="r">{{ r === 1 ? '倍速' : `${r}x` }}</option>
-          </select>
+          <!-- 倍速 / 上一集 / 下一集 / 清晰度 / 全屏 已统一挪到画面右下角的悬浮条（.vc-bar），
+               这一行只留「源与弹幕」这类设置项，避免同一条动作两处入口 -->
           <!-- P11 弹幕开关（带条数，便于确认"到底拉到没有"） -->
           <button
             class="engine-btn dm-toggle"
@@ -2742,24 +2780,7 @@ function pct(x: number): string {
           >
             弹幕源
           </button>
-          <!-- P9 连播：队列有下一集时显示快捷入口 -->
-          <button
-            v-if="catalog.nextEpisode"
-            class="engine-btn next-btn"
-            :title="`连播下一集：${catalog.nextEpisode.name}`"
-            @click="catalog.playNext().catch(() => {})"
-          >
-            下一集 ›
-          </button>
-          <!-- P54 全屏入口：走容器全屏（原生控制条的按钮已摘掉），全屏内才有选集/下一集 -->
-          <button
-            class="engine-btn"
-            :class="{ active: fsAny }"
-            :title="fsAny ? '退出全屏（Esc）' : '全屏播放：画面内提供选集与下一集'"
-            @click="toggleFullscreen"
-          >
-            {{ fsAny ? '退出全屏' : '全屏' }}
-          </button>
+          <!-- P9 连播：已由画面右下角悬浮条的「下一集」接管，这里不再重复入口 -->
           <template v-if="store.engine === 'mpv'">
             <button class="engine-btn" :disabled="!mpvHasMedia" @click="store.mpvTogglePause()">
               {{ store.mpvState?.pause ? '▶ 继续播放' : '⏸ 暂停播放' }}
@@ -2936,12 +2957,26 @@ function pct(x: number): string {
           <div class="side-block source-block">
             <div class="block-head">
               <h4>播放源</h4>
-              <span v-if="switchingSource || switchingGroup" class="switching">
-                <span class="spin" aria-hidden="true"></span>切换中…
-              </span>
-              <span v-else-if="playCtx.sources?.length" class="src-count">
-                {{ playCtx.sources.length }} 个片源
-              </span>
+              <div class="nav-mini">
+                <span v-if="switchingSource || switchingGroup" class="switching">
+                  <span class="spin" aria-hidden="true"></span>切换中…
+                </span>
+                <span v-else-if="catalog.playSourcesLoading" class="switching">
+                  <span class="spin" aria-hidden="true"></span>加载片源…
+                </span>
+                <span v-else-if="playCtx.sources?.length" class="src-count">
+                  {{ playCtx.sources.length }} 个片源
+                </span>
+                <button
+                  class="mini"
+                  type="button"
+                  :disabled="catalog.playSourcesLoading || switchingSource"
+                  title="重新搜索该片在全部采集站的片源"
+                  @click="refreshPlaySources"
+                >
+                  刷新
+                </button>
+              </div>
             </div>
             <label class="field">
               <span class="field-label">片源</span>
@@ -2949,7 +2984,13 @@ function pct(x: number): string {
                 class="side-select"
                 :value="playCtx.sourceIndex ?? 0"
                 :disabled="switchingSource || (playCtx.sources?.length ?? 0) < 2"
-                :title="(playCtx.sources?.length ?? 0) < 2 ? '该片只有当前这一个片源' : '换到同片的另一个采集站'"
+                :title="
+                  catalog.playSourcesLoading
+                    ? '正在加载全部片源…'
+                    : (playCtx.sources?.length ?? 0) < 2
+                      ? '该片只有当前这一个片源'
+                      : '换到同片的另一个采集站'
+                "
                 @change="onPickSource"
               >
                 <option v-if="!playCtx.sources?.length" :value="0">
@@ -2960,7 +3001,7 @@ function pct(x: number): string {
                   :key="`${s.api}-${s.vodId}`"
                   :value="si"
                 >
-                  {{ s.siteName }}{{ si === playCtx.sourceIndex ? '（当前）' : '' }}
+                  {{ sourceLabel(s) }}{{ si === playCtx.sourceIndex ? '（当前）' : '' }}
                 </option>
               </select>
             </label>
@@ -4188,6 +4229,7 @@ h4 {
 }
 .nav-mini {
   display: flex;
+  align-items: center;
   gap: 4px;
 }
 .source-block {
@@ -4538,16 +4580,13 @@ h4 {
    全屏元素是 .video-wrap 本身，不是 <video>：只有容器全屏才能把弹幕层、提示层
    与这套按钮一起带进全屏（元素全屏只渲染 video，兄弟节点全部消失）。
 
-   布局：画面铺满整个全屏面，控制条 --pf-fs-bar 压在下沿之上（P57 起是半透明玻璃）。
-   --------------------------------------------------------------------------
-   P57 之前画面给控制条让出 72px，条子坐在一条纯黑带上；改成玻璃后那条黑带就是
-   唯一的坏处 —— `backdrop-filter` 采样到的是 wrap 的纯黑，模糊等于没做。所以画面
-   恢复满幅，条子压在画面上：玻璃后面必须有真画面，半透明与模糊才有意义。
-   原生控制条在全屏期整体下线（见模板的 `:controls="!isFullscreen"`），不再需要
-   「贴着视频底边让位」；mpv 为 Win32 子窗口，syncMpvRect 在全尺寸画面上裁掉控制条覆盖的区域。
+   布局：画面铺满整个全屏面，底部控制条与窗口态**同一条** `.wc-bar`（52px），
+   顶部信息条同 `.wc-top` —— 全屏/最大化/普通窗口三态只有画面尺寸不同，控制区完全一致。
+   原生控制条在全屏期整体下线（见模板的 `:controls="!isFullscreen"`）；mpv 为 Win32
+   子窗口，syncMpvRect 在全尺寸画面上裁掉控制条覆盖的区域。
    ========================================================================== */
 .video-wrap:fullscreen {
-  --pf-fs-bar: 72px; /* 与脚本里的 FS_BAR_H 保持一致 */
+  --pf-fs-bar: 52px; /* 与脚本里的 VC_BAR_H 一致（全屏/窗口共用同一条控制条） */
   width: 100vw;
   height: 100vh;
   aspect-ratio: auto;
@@ -4560,7 +4599,7 @@ h4 {
 }
 /* object-fit: contain：极宽/极窄屏下画面按比例居中，两侧留黑而不是被拉变形 */
 .video-wrap:fullscreen video {
-  /* P57：满幅。控制条改成浮层后不再为它让高度 —— 让了它就只剩纯黑可采样 */
+  /* 控制条是浮层，画面满幅、不为它让高度 */
   height: 100%;
   object-fit: contain;
 }
@@ -4569,32 +4608,19 @@ h4 {
   cursor: none;
 }
 /*
- * `fs-anim` = 「进全屏后 120ms，布局已经落定」。在那之前不许控制条动效：
- * 全屏刚建立时 wrap 会从窗口尺寸跳到全屏尺寸，任何 transform/opacity 过渡都
- * 会跟着这段跳变跑一遍，看起来像条子自己弹了一下。
- */
-.video-wrap:fullscreen:not(.fs-anim) .fs-bar {
-  transition: none;
-}
-@media (prefers-reduced-motion: reduce) {
-  .fs-bar {
-    transition: none;
-  }
-}
-/*
  * 画面内的几层浮层。
- * P57 起画面满幅，控制条是压在画面上的玻璃 —— 所以：
- *   * 居中提示按**整个**画面居中（不再减 72px，减了会整体偏上）；
+ * 控制条压在画面上，所以：
+ *   * 居中提示按**整个**画面居中（不减底部条高，减了会整体偏上）；
  *   * 弹幕与快进提示仍然让开底部这一条，否则最下面一两条轨道、提示文字
- *     会躲进玻璃后面（透过玻璃看不清，等于白排）。
+ *     会躲进控制条后面（透过遮罩看不清，等于白排）。
  */
 .video-wrap:fullscreen :deep(.danmaku-layer) {
-  /* 弹幕层让开底部条：玻璃后面那 72px 弹幕既看不清也读不完 */
+  /* 弹幕层让开底部条：控制条后面那一段弹幕既看不清也读不完 */
   bottom: var(--pf-fs-bar);
 }
-/* 控制条收起后画面铺满，弹幕也要跟着铺满，否则最下面 72px 永远没有弹幕。
+/* 控制条收起后画面铺满，弹幕也要跟着铺满，否则最下面一条永远没有弹幕。
    **这里不加过渡**：canvas 的 ResizeObserver 每帧都会重建画布与轨道布局，
-   给 72px 的位移做 12 帧动画 = 12 次全画布重分配，弹幕会明显抽一下。 */
+   给 52px 的位移做 12 帧动画 = 12 次全画布重分配，弹幕会明显抽一下。 */
 .video-wrap:fullscreen.fs-idle :deep(.danmaku-layer) {
   bottom: 0;
 }
@@ -4606,167 +4632,175 @@ h4 {
    P57 画面恢复满幅后它们自带的 `inset:0` / `top:50%` 就是正确居中。
    旧版本这里有一条 `top: calc((100% - 72px) / 2)`，是给「画面让出 72px」补偿的。 */
 
-/* 覆盖层：整层不吃事件，只有按钮自己吃（点画面照旧是播放/暂停） */
-.fs-ui {
-  position: fixed;
-  inset: 0;
-  z-index: 8; /* 高于弹幕(2/3)与提示(6)；原生控制条在 shadow 里，永远更靠上 */
-  pointer-events: none;
-}
-.fs-ui > * {
-  pointer-events: auto;
-}
-
 /* ==========================================================================
-   P55 控制条：进度条与按钮的「一体」是怎么落地的
+   控制条（窗口 / 最大化 / 全屏共用同一条）
    --------------------------------------------------------------------------
-   定位方式 = **紧贴轨道末端、同处一行**（不是嵌入轨道内部，也不是悬浮其上）：
-     .fs-bar-row  一个 flex 行，align-items:center
-       [播放] [时间] [.fs-track flex:1] [静音] [.fs-bar-acts 选集/下一集/退出全屏]
-   * 轨道可视高度只有 5px，但它坐在 30px 高的命中区里垂直居中；
-     按钮同样是 30px 高、同一个 align-items:center —— 所以「轨道中线 = 按钮中线」
-     是布局算出来的，不靠 top/margin 硬凑，字号或文案变化都不会错位。
-   * 按钮组与轨道之间只有一行 gap（12px），没有分隔线、没有第二个背景层，
-     视觉上属于同一根控制条；hover 底色也来自同一套 token（--panel-3）。
-   * 轨道用 flex:1 吃掉所有剩余宽度：窗口/全屏宽度变化时按钮不挪位置，
-     只有轨道伸缩，时间文本用 tabular-nums + 固定宽度防止数字跳动推挤轨道。
+   铺满画面下沿，与进度条同一行：
+   [⏮][▶][⏭]  时间  [====轨道====]  倍速  清晰度  选集  音量  全屏
+   三类状态只有容器尺寸不同，控制区完全一致；这里只补「容器：贴底 + 渐变底 + 两级墨色」。
+   原生控制条已整体关掉（<video :controls="false">），全页只有这一条进度条。
    ========================================================================== */
-
-/* ==========================================================================
-   P57 控制条玻璃化：半透明的「配方」是怎么定的
-   --------------------------------------------------------------------------
-   条子压在全屏画面下沿（P54 起的 72px 槽位改成浮层，见 .video-wrap:fullscreen）。
-   背后是**任意画面**，所以可读性不能靠「画面一般都很暗」，只能靠三层叠加：
-
-     ① 背景模糊  blur(22px)     —— 抹掉画面细节。细节是文字可读性的头号杀手：
-                                  没有它，一条电线/一行字幕正好穿过「00:12」就废了。
-     ② 压暗      brightness(.55) —— 把背后的亮部整体压到中低亮度。白场画面下
-                                  纯半透明底只剩 3.6:1，压暗后才够 WCAG AA。
-     ③ 半透明底  上 30% → 下 55% —— 上沿透一点（画面透得上来，条子不切断构图），
-                                  下沿实一点（控件与文字都坐在这一侧）。
-   saturate(150%) 是给「玻璃」这一步补的饱和度：压暗会顺手把颜色洗灰，
-   补回来才像有色玻璃而不是一层灰纱。
-
-   注意：**不能改回不透明底**。玻璃一旦不透明，backdrop-filter 就是纯开销；
-   而要真的看得见模糊，画面必须铺到条子底下 —— 这两件事是一组，改一个必须改另一个。
-   ========================================================================== */
-.fs-bar {
-  /* 玻璃上的两级墨色。
-     全局 --text-dim(#9aa5b8) 是为「恒暗面板」定的；压在任意画面上（且只压暗到
-     brightness .55）时对比度会掉到 2.3:1，图标和秒数就看不清了，所以条内单独抬一档。
-     shadow 是最后一道保险：遇到极端亮部（白场、雪景）时靠它把字形从背景里拉出来。 */
+.wc-bar {
   --fs-ink: color-mix(in srgb, var(--text) 94%, transparent);
   --fs-ink-dim: color-mix(in srgb, var(--text) 80%, transparent);
   --fs-ink-faint: color-mix(in srgb, var(--text) 62%, transparent);
   --fs-ink-shadow: 0 1px 2px rgb(0 0 0 / 0.55);
   --fs-hover-wash: color-mix(in srgb, #fff 12%, transparent);
   --fs-line-soft: color-mix(in srgb, #fff 16%, transparent);
-  /*
-   * 强调色也要在条内改口。浅色主题的 --accent-ink 是深藏青（给白底用的），
-   * 落在压暗后的玻璃上直接消失；这里统一换成「亮蓝字 + 更实一点的蓝洗底」，
-   * 弹层里选中项（倍速/清晰度当前档）在两种主题下都能读。
-   */
   --accent-soft: color-mix(in srgb, var(--accent) 24%, transparent);
   --accent-ink: color-mix(in srgb, #d3e0ff 94%, transparent);
-  --fs-bar-bottom-padding: 6px;
-  /* 从 30px 高的控制行顶边抬到整条控制栏上方 8px。 */
-  --fs-pop-lift: calc(var(--pf-fs-bar) - var(--fs-bar-bottom-padding) - 30px + 8px);
+  /* 弹层只抬 6px：这条压在画面下沿，抬太高会飘到画面中间 */
+  --fs-pop-lift: 6px;
   position: absolute;
   left: 0;
   right: 0;
   bottom: 0;
-  /* mpv 的窗口裁剪和弹幕让位共用这个高度。 */
-  height: var(--pf-fs-bar, 72px);
+  z-index: 6;
+  /* 上padding留给渐变过渡，下padding让轨道离画面底边留一点余量 */
+  padding: 18px 12px 4px;
+  background: linear-gradient(to top, rgb(4 7 12 / 0.88), rgb(4 7 12 / 0.55) 58%, transparent);
+  transition: opacity var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
+}
+/* 最大化时的自动收起：与全屏同一条 fsIdle，收起后不可点（否则会挡住画面） */
+.wc-bar.idle {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(6px);
+}
+/* 顶部信息条：同一条 fsIdle，同步出现/淡出 */
+.wc-top {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  z-index: 6;
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
-  gap: 4px;
-  padding: 0 var(--sp-5) var(--fs-bar-bottom-padding);
-  /* 玻璃本体（底色 + backdrop-filter + 内高光）挂在 ::before 上，原因见下 */
-  border-top: 1px solid color-mix(in srgb, #fff 14%, transparent);
-  /* P56：收起时整条滑到视口下方 + 淡出。只动 transform/opacity，不触发重排，
-     所以「滑出」不会带动画面抖动；画面本身不再跟着变高度（P57 满幅） */
-  transition: transform 200ms var(--ease), opacity 160ms var(--ease);
-  will-change: transform;
+  gap: 3px;
+  padding: 14px 16px 30px;
+  background: linear-gradient(to bottom, rgb(4 7 12 / 0.84), rgb(4 7 12 / 0.42) 55%, transparent);
+  text-shadow: 0 1px 2px rgb(0 0 0 / 0.55);
+  transition: opacity var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
 }
-/*
- * P58：玻璃从 .fs-bar 本身挪到 ::before。
- *
- * 为什么非挪不可：带 `backdrop-filter` 的元素会为**后代**建立一个 backdrop root。
- * 玻璃挂在 .fs-bar 上时，条内的速度/清晰度弹层就成了它的后代 —— 弹层的
- * `backdrop-filter` 只能采样到「条的背景」，采不到画面，于是弹层退化成一块实色板
- * （截图里能直接看出来：条子透出画面颜色，弹层是死的）。
- * 挪到伪元素上：伪元素不是弹层的祖先，弹层的 backdrop root 回到文档根，
- * 于是它也真的能磨到背后的画面。条的观感、遮罩强度、收起动效都不变。
- */
-.fs-bar::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, #070a10 30%, transparent) 0%,
-    color-mix(in srgb, #070a10 55%, transparent) 100%
-  );
-  -webkit-backdrop-filter: blur(22px) saturate(150%) brightness(0.55);
-  backdrop-filter: blur(22px) saturate(150%) brightness(0.55);
-  /* 上沿内高光：玻璃的「厚度」。只有亮线会像贴了条白边 */
-  box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 6%, transparent);
-}
-/* 兜底：不支持背景模糊时，半透明底撑不住可读性，退回接近实底 */
-@supports not ((backdrop-filter: blur(4px)) or (-webkit-backdrop-filter: blur(4px))) {
-  .fs-bar::before {
-    background: rgb(9 12 18 / 0.94);
-  }
-}
-.fs-ui.idle .fs-bar {
-  transform: translateY(100%);
+.wc-top.idle {
   opacity: 0;
-  /* 藏起来就别再吃点击：否则画面底部的点击会被这条透明条吞掉 */
   pointer-events: none;
+  transform: translateY(-8px);
 }
-.fs-bar-head {
+.wc-top-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: color-mix(in srgb, #f4f7fc 96%, transparent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wc-top-ep {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.3;
+  color: color-mix(in srgb, #dfe6f3 78%, transparent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wc-bar .fs-bar-row {
+  width: 100%;
+}
+.wc-bar .fs-menu {
+  min-width: 148px;
+}
+/* 选集弹层：全屏版靠 --pf-fs-bar 定位，窗口版直接贴到控制条上沿 */
+.wc-bar .fs-panel {
+  right: 8px;
+  bottom: calc(100% + 6px);
+  width: min(420px, calc(100vw - 32px));
+  max-height: min(44vh, 320px);
+}
+/* 音量弹层：小喇叭点开后向上弹的竖向滑杆 */
+.vc-vol-pop {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + var(--fs-pop-lift, 6px));
+  z-index: 9;
   display: flex;
-  align-items: baseline;
-  gap: var(--sp-2);
-  min-width: 0;
-  /* 文字行比控制行矮，靠行高而不是 flex 撑开，避免控制行的中线被顶偏 */
-  height: 16px;
-  line-height: 16px;
-}
-.fs-bar-title {
-  max-width: 34ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--fs-xs);
-  color: var(--fs-ink);
-  text-shadow: var(--fs-ink-shadow);
-}
-.fs-bar-ep {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--fs-2xs);
-  color: var(--fs-ink-faint);
-  font-variant-numeric: tabular-nums;
-  text-shadow: var(--fs-ink-shadow);
-}
-.fs-bar-busy {
-  display: inline-flex;
+  flex-direction: column;
   align-items: center;
   gap: 6px;
-  margin-left: var(--sp-2);
-  font-size: var(--fs-2xs);
-  color: var(--info);
+  width: 54px;
+  padding: 8px 6px 0;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--panel) 97%, transparent);
+  box-shadow: var(--shadow-3);
+  backdrop-filter: blur(12px);
 }
-.fs-bar-busy .spin {
-  width: 11px;
-  height: 11px;
-  border-width: 2px;
+.vc-vol-track {
+  position: relative;
+  width: 24px;
+  height: 92px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: none;
 }
+.vc-vol-rail {
+  position: relative;
+  width: 4px;
+  height: 100%;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--text) 22%, transparent);
+}
+.vc-vol-fill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.vc-vol-knob {
+  position: absolute;
+  left: 50%;
+  width: 10px;
+  height: 10px;
+  margin: 0 0 -5px -5px;
+  border-radius: 50%;
+  background: var(--text);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
+}
+.vc-vol-track.muted .vc-vol-fill {
+  background: color-mix(in srgb, var(--text) 32%, transparent);
+}
+.vc-vol-val {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-dim);
+}
+.vc-vol-mute {
+  width: 100%;
+  padding: 5px 0;
+  font-size: 11px;
+  color: var(--text-dim);
+  background: transparent;
+  border: 0;
+  border-top: 1px solid var(--line);
+  cursor: pointer;
+}
+.vc-vol-mute:hover {
+  color: var(--text);
+}
+.vc-vol-mute.active {
+  color: var(--accent-ink);
+}
+.ico-fullscreen {
+  display: block;
+}
+
+
 
 /* ---- 控制行：轨道与按钮共享同一条中线 ---- */
 .fs-bar-row {
@@ -4778,7 +4812,7 @@ h4 {
 /*
  * P58 传输组：上一集 / 播放暂停 / 下一集。
  * 组内 2px（三个图标属于同一件事，挤在一起才读成一个整体），组外仍是一行 gap。
- * 三个键都是 30px 见方 —— 与轨道命中区、胶囊、.fs-act 同高，中线由
+ * 三个键都是 30px 见方 —— 与轨道命中区、胶囊同高，中线由
  * align-items:center 算出来，不靠任何 margin 硬凑。
  */
 .fs-transport {
@@ -4791,7 +4825,7 @@ h4 {
   min-width: 28px;
   padding: 0 6px;
 }
-/* 行内图标按钮（播放 / 静音）：30px 见方，与轨道命中区、.fs-act 同高 */
+/* 行内图标按钮（播放 / 静音）：30px 见方，与轨道命中区、胶囊同高 */
 .fs-icon {
   display: inline-flex;
   align-items: center;
@@ -4941,8 +4975,7 @@ h4 {
   border-radius: inherit;
   background: var(--accent);
 }
-.fs-rail-knob,
-.fs-vol-knob {
+.fs-rail-knob {
   position: absolute;
   top: 50%;
   border-radius: 50%;
@@ -4958,9 +4991,7 @@ h4 {
   background: var(--accent);
 }
 .fs-track:hover .fs-rail-knob,
-.fs-track.scrubbing .fs-rail-knob,
-.fs-vol-track:hover .fs-vol-knob,
-.fs-vol-track.scrubbing .fs-vol-knob {
+.fs-track.scrubbing .fs-rail-knob {
   --fs-knob-scale: 1;
 }
 /* 悬停/拖动气泡：贴在轨道正上方，不参与布局 */
@@ -4979,72 +5010,8 @@ h4 {
   pointer-events: none;
 }
 
-/* ---- P56 音量组：喇叭按钮 + 常显滑杆 ----
-   常显而不是 hover 展开：触屏没有 hover，常显在鼠标/触控/手写笔上行为一致。
-   填充用中性色（--text-dim）而不是强调色，强调色留给进度，一眼能分开两条轨道。 */
-.fs-vol {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  flex: none;
-}
 .ico-vol {
   display: block;
-}
-.fs-vol-track {
-  position: relative;
-  flex: none;
-  width: 72px;
-  /* 与轨道、按钮同一个 30px 命中高度 → 中线由 align-items:center 对齐 */
-  height: 30px;
-  display: flex;
-  align-items: center;
-  cursor: pointer;
-  touch-action: none;
-}
-.fs-vol-rail {
-  position: relative;
-  width: 100%;
-  height: 5px;
-  border-radius: var(--r-pill);
-  background: color-mix(in srgb, var(--text) 26%, transparent);
-  transition: height var(--t-fast) var(--ease);
-}
-.fs-vol-track:hover .fs-vol-rail,
-.fs-vol-track.scrubbing .fs-vol-rail {
-  height: 7px;
-}
-.fs-vol-fill {
-  position: absolute;
-  inset: 0 auto 0 0;
-  border-radius: inherit;
-  background: var(--fs-ink-dim);
-}
-.fs-vol-track.muted .fs-vol-fill {
-  background: var(--fs-ink-faint);
-}
-.fs-vol-knob {
-  --fs-knob-scale: 0.7;
-  width: 10px;
-  height: 10px;
-  background: var(--text);
-}
-/* 百分比气泡：常驻 DOM、只切 opacity —— 不参与布局，也不会因插入/移除让轨道抖一下 */
-.fs-vol-tip {
-  left: 50%;
-  opacity: 0;
-  transition: opacity var(--t-fast) var(--ease);
-}
-.fs-vol-track:hover .fs-vol-tip,
-.fs-vol-track.scrubbing .fs-vol-tip {
-  opacity: 1;
-}
-
-.fs-bar-acts {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  flex: none;
 }
 
 /* ==========================================================================
@@ -5059,7 +5026,7 @@ h4 {
   position: relative;
   display: flex;
   flex: none;
-  /* 弹层停在**控制条上沿**而不是胶囊上沿 —— 具体留多少由 .fs-bar 的
+  /* 弹层停在**控制条上沿**而不是胶囊上沿 —— 具体留多少由 .wc-bar 的
      --fs-pop-lift 统一给（提示气泡用的是同一个值，两者才不会一高一低）。 */
 }
 .fs-chip {
@@ -5118,8 +5085,8 @@ button.fs-chip.open:not(:disabled) {
   padding: 6px;
   border: 1px solid color-mix(in srgb, #fff 14%, transparent);
   border-radius: var(--r-lg);
-  /* 弹层浮在画面上，磨的是**画面**（玻璃本体已挪到 .fs-bar::before，弹层不再被
-     条的 backdrop root 框住）。透明度比条子略实：弹层里是密集小字，需要更稳的底；
+  /* 弹层浮在画面上，背景磨的是**画面**（不在控制条的渐变里，所以不会被条的
+     backdrop root 框住）。透明度比条子略实：弹层里是密集小字，需要更稳的底；
      但也不许再往上加 —— 加到 80% 以上玻璃就变回一块实色板，和条子脱节。 */
   background: color-mix(in srgb, #090c13 64%, transparent);
   -webkit-backdrop-filter: blur(18px) saturate(150%) brightness(0.62);
@@ -5199,8 +5166,7 @@ button.fs-chip.open:not(:disabled) {
    与弹层同一层语义。靠右的元素加 `.tip-end` 改成右对齐，避免溢出视口。
 */
 .fs-icon,
-.fs-chip,
-.fs-act {
+.fs-chip {
   position: relative;
 }
 [data-tip]::after {
@@ -5247,78 +5213,12 @@ button.fs-chip.open:not(:disabled) {
 [data-tip].tip-start:focus-visible::after {
   translate: 0 0;
 }
-/* 按钮与 .engine-btn 同源（同圆角、同描边），高度跟轨道命中区一致 = 30px。
-   P57：底子从实色 --panel-3 换成半透明白洗 —— 玻璃条上放实色块，看起来像贴了张纸，
-   一挪动条子就会「露馅」；白洗是让按钮浮在这层玻璃上。 */
-.fs-act {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-  height: 30px;
-  min-height: 0;
-  padding: 0 12px;
-  border: 1px solid var(--fs-line-soft);
-  border-radius: var(--r-sm);
-  background: color-mix(in srgb, #fff 8%, transparent);
-  color: var(--fs-ink-dim);
-  font-family: inherit;
-  font-size: var(--fs-xs);
-  line-height: 1.2;
-  white-space: nowrap;
-  text-shadow: var(--fs-ink-shadow);
-  cursor: pointer;
-  transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease),
-    color var(--t-fast) var(--ease);
-}
-.fs-act:hover:not(:disabled) {
-  background: color-mix(in srgb, #fff 16%, transparent);
-  border-color: color-mix(in srgb, #fff 28%, transparent);
-  color: var(--fs-ink);
-}
-.fs-act.active {
-  background: var(--accent-soft);
-  border-color: var(--accent-line);
-  color: var(--accent-ink);
-}
-/* P58：按钮里的图标。窄屏 ≤1180px 时 `.fs-act-label` 收起，只剩图标 + 数字 */
-.ico-act {
-  display: block;
-  opacity: 0.85;
-}
-.fs-act.primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
-  font-weight: 500;
-}
-.fs-act.primary:hover:not(:disabled) {
-  background: var(--accent-hi);
-  border-color: var(--accent-hi);
-}
-.fs-act:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-.fs-act-num {
-  font-size: var(--fs-2xs);
-  font-variant-numeric: tabular-nums;
-  opacity: 0.72;
-}
-.fs-act-hint {
-  max-width: 132px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--fs-2xs);
-  opacity: 0.82;
-}
 
-/* ---- 全屏选集面板：浮在控制条上方，内部滚动（页面本身不滚） ---- */
+/* ---- 选集面板：浮在控制条上方，内部滚动（页面本身不滚） ---- */
 .fs-panel {
   position: absolute;
   right: var(--sp-6);
-  bottom: calc(var(--pf-fs-bar, 72px) + var(--sp-3));
+  bottom: calc(var(--pf-fs-bar, 52px) + var(--sp-3));
   z-index: 9;
   display: flex;
   flex-direction: column;
@@ -5412,51 +5312,22 @@ button.fs-chip.open:not(:disabled) {
   }
 }
 
-/* 窄屏全屏：只留控制行（标题让位），按钮收紧。
-   高度必须仍是 --pf-fs-bar（mpv 窗口裁剪、弹幕让位都按它算），
-   所以这里不换行、只减内容，宁可丢掉标题也不让控制条变高。 */
+/* 窄屏控制条：只压内容、不改高度（mpv 裁剪与弹幕让位都按固定高度算） */
 @media (max-width: 1180px) {
-  /* P58 第一档：胶囊去图标只留数值、按钮去文字只留图标。
-     此时固定宽度约 700px，1280 以下的窗口也不会挤在一起。 */
+  /* P58 第一档：胶囊去图标只留数值 */
   .fs-chip {
     padding: 0 7px;
   }
   .fs-chip .ico-chip {
     display: none;
   }
-  .fs-act {
-    padding: 0 9px;
-  }
-  .fs-act-label {
-    display: none;
-  }
   .fs-bar-row {
     gap: var(--sp-2);
   }
-  .fs-vol-track {
-    width: 60px;
-  }
 }
 @media (max-width: 900px) {
-  .fs-bar {
-    padding-inline: var(--sp-3);
-  }
-  .fs-bar-head {
-    display: none;
-  }
   .fs-bar-row {
     gap: 6px;
-  }
-  .fs-act {
-    padding: 0 8px;
-  }
-  .fs-act-hint,
-  .fs-act-num {
-    display: none;
-  }
-  /* 窄屏不藏音量：只是把滑杆缩短，音量调节在任何宽度下都必须可用 */
-  .fs-vol-track {
-    width: 52px;
   }
   .fs-panel {
     right: var(--sp-3);

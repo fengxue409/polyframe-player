@@ -14,6 +14,7 @@ import {
   type CatalogEpisodeGroup,
   type CatalogSource,
   type CatalogSourcePreset,
+  type CatalogStats,
   type CacheSummary,
   type Favorite,
   type FavoriteAutoscanStatus,
@@ -141,6 +142,55 @@ export function parseHistoryGroups(raw: string): CatalogEpisodeGroup[] {
 
 function cardSources(card: CatalogCard): PlaySourceRef[] {
   return (card.entries ?? []).map(({ siteName, api, vodId, sourceId }) => ({ siteName, api, vodId, sourceId }))
+}
+
+/* ==========================================================================
+   首页数据本地缓存（stale-while-revalidate）
+   --------------------------------------------------------------------------
+   首页「全部影片」是并发 fan-out 到各采集站，冷启动一次要几百毫秒到数秒。
+   把**默认条件的第一页**落 localStorage：
+     · TTL 内直接吃缓存，完全不联网（用户看到的就是「打开即有」）；
+     · 过期了仍然先渲染缓存（不出骨架屏），再后台静默拉一次覆盖；
+     · 任何生效中的筛选/搜索都不进缓存，避免串味。
+   ========================================================================== */
+const HOME_CACHE_KEY = 'pf.home.cards.v1'
+/** 缓存有效期 30 分钟：超过后先出旧数据，再由调用方静默刷新 */
+const HOME_CACHE_TTL_MS = 30 * 60 * 1000
+
+interface HomeCardsCache {
+  at: number
+  cards: CatalogCard[]
+  hasMore: boolean
+  page: number
+  failures: string[]
+  stats?: CatalogStats | null
+}
+
+export function readHomeCache(): (HomeCardsCache & { expired: boolean }) | null {
+  try {
+    const raw = localStorage.getItem(HOME_CACHE_KEY)
+    if (!raw) return null
+    const data = JSON.parse(raw) as HomeCardsCache
+    if (!Array.isArray(data.cards) || !data.cards.length) return null
+    return { ...data, expired: Date.now() - (data.at || 0) > HOME_CACHE_TTL_MS }
+  } catch {
+    return null
+  }
+}
+
+export function writeHomeCache(snapshot: Omit<HomeCardsCache, 'at'>): void {
+  try {
+    localStorage.setItem(HOME_CACHE_KEY, JSON.stringify({ at: Date.now(), ...snapshot }))
+  } catch {
+    // 配额满/隐私模式：缓存是纯优化，写失败不影响功能
+  }
+}
+
+/** 与内核 history_key 同构：同源（api + vodId）视为同一部片的历史 */
+function historyKeyForSource(src: PlaySourceRef): string {
+  const api = (src.api ?? '').trim().toLowerCase().replace(/\/+$/, '')
+  const vodId = (src.vodId ?? '').trim()
+  return api && vodId ? `vod|${api}|${vodId}` : ''
 }
 
 function preferredGroupFirst(groups: CatalogEpisodeGroup[], preferred: number): number[] {
@@ -339,6 +389,14 @@ export const useCatalogStore = defineStore('catalog', {
     queueFavoriteId: '',
     /** P20 播放页侧栏的影片上下文（手动直链播放时为 null） */
     playCtx: null as PlayContext | null,
+    /**
+     * 播放源自动补全（侧栏「片源」下拉）：上次成功同步的 `片名|年份` 与进行中标记。
+     * 没有它时，播放页只拿得到「起播时那一张聚合卡片」的片源快照 ——
+     * 换集/收藏/历史起播就只有 1 个片源，下拉永远是灰的。
+     */
+    playSourcesFor: '',
+    playSourcesLoading: false,
+    playSourcesSeq: 0,
     /** P46 当前剧集的预缓存窗口状态（起播后由内核回传，侧栏展示 + 5s 刷新） */
     prefetch: null as SeriesPrefetchStatus | null,
     // ---- P9 观看进度 / 继续观看 ----
@@ -367,6 +425,8 @@ export const useCatalogStore = defineStore('catalog', {
     enabledCount: (s) => s.sources.filter((x) => x.enabled).length,
     /** 连播：下一集（无则空串） */
     nextEpisode: (s) => (s.queueIndex >= 0 ? (s.queue[s.queueIndex + 1] ?? null) : null),
+    /** 连播：上一集（首集/无队列时 null） */
+    prevEpisode: (s) => (s.queueIndex > 0 ? (s.queue[s.queueIndex - 1] ?? null) : null),
     /** 当前集（无则 null） */
     currentEpisode: (s) => (s.queueIndex >= 0 ? (s.queue[s.queueIndex] ?? null) : null),
     /** P20 侧栏线路分组（空数组 = 单线路/无剧集信息） */
@@ -443,6 +503,8 @@ export const useCatalogStore = defineStore('catalog', {
     ) {
       const ep = episodes[index]
       if (!ep) return
+      // 新上下文：片源列表要重新补齐（同一部片换了起播站点时 key 不变，必须清掉去重标记）
+      this.playSourcesFor = ''
       this.queue = episodes.map((e) => ({ name: e.name, url: e.url }))
       this.queueIndex = index
       this.queueTitle = title
@@ -601,6 +663,7 @@ export const useCatalogStore = defineStore('catalog', {
       this.queueFavoriteId = ''
       this.nowPlaying = null
       this.playCtx = null
+      this.playSourcesFor = ''
       this.pendingSeek = 0
       this.prefetch = null
     },
@@ -617,6 +680,7 @@ export const useCatalogStore = defineStore('catalog', {
       this.queueTitle = t
       this.queueFavoriteId = ''
       this.nowPlaying = null
+      this.playSourcesFor = ''
       this.playCtx = {
         title: t,
         groups: [],
@@ -1143,7 +1207,34 @@ export const useCatalogStore = defineStore('catalog', {
       if (this.boot) return
       const sources = cardSources(card)
       if (!sources.length) throw new Error('该片没有可用片源')
-      await this.playCatalogSources(card.name, uiKey || card.key, sources)
+      // 打开即续播：同一片源看过就回到那一集与进度，不再固定从第一集开始
+      const resume = await this.lookupHistoryResume(sources)
+      await this.playCatalogSources(card.name, uiKey || card.key, sources, resume)
+    },
+
+    /**
+     * 按「同源同片」找播放历史：key 与内核 history.record 同构（vod|api|vodId）。
+     * 逐源试（卡片可能聚合多站），命中即返回；读失败当没有，绝不阻断正常起播。
+     * 定位口径与「继续观看」一致：看过 >15s 且距片尾 >30s 才跳，否则从头。
+     */
+    async lookupHistoryResume(sources: PlaySourceRef[]): Promise<HistoryPlayback | undefined> {
+      for (const src of sources) {
+        const key = historyKeyForSource(src)
+        if (!key) continue
+        try {
+          const r = (await this.rpc(RpcMethod.CatalogHistoryGet, { key })) as {
+            item?: PlayHistoryItem | null
+          }
+          const item = r.item
+          if (!item?.episodeUrl) continue
+          const nearEnd = item.durationSec > 0 && item.positionSec > item.durationSec - 30
+          const position = item.positionSec > 15 && !nearEnd ? item.positionSec : 0
+          return { item, groups: parseHistoryGroups(item.groups), position }
+        } catch {
+          // 单源读历史失败：继续看下一个源
+        }
+      }
+      return undefined
     },
 
     async resumeHistory(item: PlayHistoryItem, groups: CatalogEpisodeGroup[], position: number): Promise<void> {
@@ -1434,6 +1525,70 @@ export const useCatalogStore = defineStore('catalog', {
       this.queue = g.episodes.map((e) => ({ name: e.name, url: e.url }))
       this.queueIndex = -1
       return this.playAt(idx >= 0 ? idx : 0, true)
+    },
+
+    /**
+     * 播放页「播放源」自动补全：按片名（+年份）回查全部启用采集站，
+     * 把同一部片在各站的条目合并进 `playCtx.sources`，供侧栏下拉手动换源。
+     *
+     * 为什么要在播放后补一次：起播方手里只有「点进来时那一张聚合卡片」的片源快照，
+     * 收藏/历史/网盘/本地任务起播时甚至只有 1 个片源，下拉永远是灰的；
+     * 片源列表本身也会随后续搜索/站点增减变化，所以这里按 `片名|年份` 去重后自动刷新。
+     *
+     * 只改 `sources` / `sourceIndex`，**不碰队列与当前线路** —— 正在播的画面不受影响。
+     */
+    async syncPlaySources(force = false): Promise<void> {
+      const ctx = this.playCtx
+      if (!ctx || usePlayerStore().mode !== 'desktop') return
+      const title = ctx.title.trim()
+      // 直链/文件名不当作片名去搜（会搜出一堆无关结果）
+      if (!title || /^https?:\/\//i.test(title) || /\.(m3u8|mp4|flv|mkv|ts|avi)(\?|$)/i.test(title)) return
+      const year = (ctx.year ?? '').slice(0, 4)
+      const key = `${normalizedLabel(title)}|${year}`
+      if (!force && this.playSourcesFor === key) return
+      if (this.playSourcesLoading) return
+      const seq = ++this.playSourcesSeq
+      this.playSourcesLoading = true
+      try {
+        const r = (await withTimeout(
+          this.rpc(RpcMethod.CatalogSearch, { q: title }),
+          20_000,
+          '加载全部片源'
+        )) as { cards: CatalogCard[] }
+        if (seq !== this.playSourcesSeq) return
+        const current = this.playCtx
+        // 回源期间用户可能已经换了片：只认同一部片
+        if (!current || normalizedLabel(current.title) !== normalizedLabel(title)) return
+        const cards = (r.cards ?? []).filter(
+          (card) =>
+            normalizedLabel(card.name) === normalizedLabel(title) &&
+            (!year || !card.year || card.year.slice(0, 4) === year)
+        )
+        const merged: PlaySourceRef[] = []
+        const seen = new Set<string>()
+        const push = (source: PlaySourceRef | undefined): void => {
+          if (!source?.api || !source.vodId) return
+          const id = `${source.api}|${source.vodId}`
+          if (seen.has(id)) return
+          seen.add(id)
+          merged.push(source)
+        }
+        // 当前片源排第一（它可能是手动补充的、站里搜不到的地址，必须保住）
+        const currentSource = current.sources[current.sourceIndex ?? 0]
+        push(currentSource)
+        current.sources.forEach(push)
+        cards.flatMap(cardSources).forEach(push)
+        current.sources = merged
+        const hit = currentSource
+          ? merged.findIndex((s) => sameApi(s.api, currentSource.api) && s.vodId === currentSource.vodId)
+          : -1
+        current.sourceIndex = hit >= 0 ? hit : 0
+        this.playSourcesFor = key
+      } catch {
+        // 源站全挂时保留现有列表（下拉照常可用），下次换集/刷新再试
+      } finally {
+        if (seq === this.playSourcesSeq) this.playSourcesLoading = false
+      }
     },
 
     /** 选集起播：task.create（在线模式直达）→ playTask 跨页起播 */

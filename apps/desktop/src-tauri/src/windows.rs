@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::{
     path::Path,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -251,15 +251,50 @@ async fn wait_for_window_transition(pending: impl Fn() -> tauri::Result<bool>) -
     Ok(())
 }
 
+/// 播放全屏前被临时挪动的窗口位置（见 `prepare_playback_fullscreen`）。
+/// 单窗口应用，一份就够：`(还原位置, 目标显示器左上角, 目标显示器尺寸)`。
+static FULLSCREEN_ANCHOR: Mutex<Option<(PhysicalPosition<i32>, PhysicalPosition<i32>, PhysicalSize<u32>)>> =
+    Mutex::new(None);
+
 pub async fn prepare_playback_fullscreen(window: &WebviewWindow) -> Result<bool, String> {
     if !cfg!(windows) || !window.is_maximized().map_err(|err| err.to_string())? {
         return Ok(false);
     }
+    // 先记下当前所在的显示器：unmaximize 会把窗口退回它自己的「还原矩形」，
+    // 那个矩形不一定还在这块屏上（跨屏 / 落在主屏）。全屏时 tao 按窗口所在显示器
+    // 取边界，窗口在还原矩形上被判到主屏，画面就整个跑到主屏去了。
+    let monitor = window.current_monitor().map_err(|err| err.to_string())?;
     // If WS_MAXIMIZE survives the fullscreen transition, Windows limits the client area to the work area.
     window.unmaximize().map_err(|err| err.to_string())?;
     if let Err(err) = wait_for_window_transition(|| window.is_maximized()).await {
         let _ = window.maximize();
         return Err(err);
+    }
+    if let Some(monitor) = monitor {
+        let anchor = *monitor.position();
+        let size = *monitor.size();
+        // 把窗口挪回原显示器的左上角（只动位置，不动尺寸），让随后的全屏切换落在这块屏上。
+        // 还原位置留到退出全屏时写回，用户看到的窗口位置不会因此漂移。
+        let restore = window.outer_position().ok();
+        *FULLSCREEN_ANCHOR.lock().unwrap() = Some((
+            restore.unwrap_or(PhysicalPosition::new(anchor.x, anchor.y)),
+            anchor,
+            size,
+        ));
+        let _ = window.set_position(PhysicalPosition::new(anchor.x, anchor.y));
+        // 位置是排队到窗口线程执行的：等它真的落地再返回，否则随后的全屏切换
+        // 可能先于移动生效，又按旧位置判断显示器。
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < deadline {
+            if window
+                .outer_position()
+                .map(|p| (p.x - anchor.x).abs() <= 2 && (p.y - anchor.y).abs() <= 2)
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
     }
     Ok(true)
 }
@@ -267,6 +302,33 @@ pub async fn prepare_playback_fullscreen(window: &WebviewWindow) -> Result<bool,
 pub async fn restore_after_playback_fullscreen(window: &WebviewWindow) -> Result<(), String> {
     // WebView2 leaves DOM fullscreen before Tauri finishes restoring the native window.
     wait_for_window_transition(|| window.is_fullscreen()).await?;
+    let saved = FULLSCREEN_ANCHOR.lock().unwrap().take();
+    if let Some((restore, anchor, size)) = saved {
+        // 还原矩形若已被挤到别的屏（历史数据/跨屏拖动），先拉回目标显示器再最大化，
+        // 否则 maximize 会跟着窗口跑到另一块屏上。
+        let inside = restore.x >= anchor.x
+            && restore.y >= anchor.y
+            && restore.x < anchor.x + size.width as i32
+            && restore.y < anchor.y + size.height as i32;
+        let target = if inside {
+            restore
+        } else {
+            PhysicalPosition::new(anchor.x + 8, anchor.y + 8)
+        };
+        let _ = window.set_position(target);
+        // 先把窗口挪回原显示器再最大化：maximize 按窗口当前所在屏生效
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            if window
+                .outer_position()
+                .map(|p| (p.x - target.x).abs() <= 2 && (p.y - target.y).abs() <= 2)
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+    }
     window.maximize().map_err(|err| err.to_string())
 }
 
@@ -319,17 +381,33 @@ pub fn track_main(win: &WebviewWindow, root: &Path) {
         .unwrap_or_default();
     let geometry = Arc::new(Mutex::new(start));
     let main = win.clone();
+    // 几何事件会连发（拖动/最大化过渡）。晚 260ms 再读一次再落库：最大化那一下
+    // `Resized` 常常先于 WS_MAXIMIZE 生效，当场读会把「整块屏的矩形」当成还原矩形存下来，
+    // 下次启动窗口就跨屏，此时点播放全屏会被判到主屏去。
+    let pending = Arc::new(AtomicU64::new(0));
     win.on_window_event(move |event| {
         use tauri::WindowEvent::*;
         if matches!(event, Moved(_) | Resized(_) | ScaleFactorChanged { .. }) {
-            if !main.is_maximized().unwrap_or(false)
-                && !main.is_minimized().unwrap_or(false)
-                && !main.is_fullscreen().unwrap_or(false)
-            {
-                if let Some(bounds) = read_bounds(&main) {
+            let tick = pending.fetch_add(1, Ordering::SeqCst) + 1;
+            let window = main.clone();
+            let pending = pending.clone();
+            let geometry = geometry.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(260)).await;
+                // 之后还有事件：交给最后一次
+                if pending.load(Ordering::SeqCst) != tick {
+                    return;
+                }
+                if window.is_maximized().unwrap_or(true)
+                    || window.is_minimized().unwrap_or(true)
+                    || window.is_fullscreen().unwrap_or(true)
+                {
+                    return;
+                }
+                if let Some(bounds) = read_bounds(&window) {
                     *geometry.lock().unwrap() = bounds;
                 }
-            }
+            });
             main.state::<Overlay>().sync(&main);
         }
         if matches!(event, CloseRequested { .. }) {

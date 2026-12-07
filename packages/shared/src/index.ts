@@ -964,6 +964,8 @@ export const RpcMethod = {
   CatalogHistoryRecord: 'catalog.history.record',
   CatalogHistoryProgress: 'catalog.history.progress',
   CatalogHistoryList: 'catalog.history.list',
+  /** 按 key 精确取单条历史（打开卡片即续播用） */
+  CatalogHistoryGet: 'catalog.history.get',
   CatalogHistoryDelete: 'catalog.history.delete',
   CatalogHistoryClear: 'catalog.history.clear',
   CatalogFavoriteAutoscan: 'catalog.favorite.autoscan',
