@@ -55,7 +55,7 @@ let overlayUnsubReady: (() => void) | null = null
 
 /** mpv 模式下 DOM 层必然被视频子窗口遮住 → 不渲染，省 CPU */
 const domVisible = computed(
-  () => player.engine === 'hls' && dm.settings.enabled && !!(canvasEl.value ?? rootEl.value)
+  () => player.engine === 'hls' && !player.miniActive && dm.settings.enabled && !!(canvasEl.value ?? rootEl.value)
 )
 
 /**
@@ -64,7 +64,13 @@ const domVisible = computed(
  * 主窗口 DOM 层依旧隐藏，本地引擎只作数据中转。
  */
 const overlayOn = computed(
-  () => overlayAvailable() && player.engine === 'mpv' && dm.settings.enabled && dm.settings.fxOverlay
+  () =>
+    overlayAvailable() &&
+    player.engine === 'mpv' &&
+    !player.miniActive &&
+    player.route === 'player' &&
+    dm.settings.enabled &&
+    dm.settings.fxOverlay
 )
 
 /** 全量推送覆盖层状态（幂等；覆盖层刚就绪 / 任何数据变更后都走这里） */
@@ -295,6 +301,16 @@ watch(
     if (!engine) return
     if (playing && dm.settings.enabled && player.engine === 'hls') engine.start()
     else engine.stop()
+  }
+)
+
+// 独立小窗：画面不在主窗口里，弹幕层停止绘制（避免在空视频区上飞字）
+watch(
+  () => player.miniActive,
+  (mini) => {
+    if (!engine) return
+    if (mini) engine.stop()
+    else if (player.playing && dm.settings.enabled && player.engine === 'hls') engine.start()
   }
 )
 

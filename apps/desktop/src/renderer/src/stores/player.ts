@@ -16,6 +16,7 @@ import {
   type Task
 } from '@polyframe/shared'
 import type { CoreStatusPayload } from '@/types'
+import type { MiniAction, MiniInit, MiniRect } from '../mini/protocol'
 import { useCatalogStore } from './catalog'
 
 /** P1 默认测试源（Apple bipbop：CORS 开放、大陆可达，见 DESIGN.md §6） */
@@ -128,6 +129,11 @@ let mpvPreviousLoadId = 0
 let mpvPlaybackUrl = ''
 let playbackStartAttempt = -1
 let savedPlaybackRequest = 0
+/** 独立小窗的初始化数据：小窗页面 ready 后下发一次 */
+let pendingMiniInit: MiniInit | null = null
+/** mpv 表面是否已换挂到小窗（换挂前收到的矩形先存起来） */
+let miniMpvRehosted = false
+let pendingMiniRect: MiniRect | null = null
 
 const WATCH_REPORT_MS = 5000
 type WatchSession = {
@@ -236,7 +242,16 @@ export const usePlayerStore = defineStore('player', {
      * 本轮会话里被**自动**暂停的任务（界面标「自动」，说明不是用户按的）。
      * 只活在内存：重启后它们就是普通暂停，语义一致（都要手动启动）。
      */
-    autoPausedIds: {} as Record<string, boolean>
+    autoPausedIds: {} as Record<string, boolean>,
+    // ---- 独立小窗（播放页视频，置顶独立窗口） ----
+    miniActive: false,
+    miniTitle: '',
+    miniPaused: false,
+    miniPosition: 0,
+    miniDuration: 0,
+    /** 小窗期间的音量/静音（退出小窗后回灌到大屏播放器） */
+    miniVolume: 1,
+    miniMuted: false
   }),
 
   getters: {
@@ -357,7 +372,22 @@ export const usePlayerStore = defineStore('player', {
           break
         }
         case RpcEvent.MpvState: {
-          this.mpvState = ev.params as MpvState
+          const s = ev.params as MpvState
+          this.mpvState = s
+          // 小窗：mpv 画面被换挂到小窗，状态仍从这里推过去（进度/暂停/时长）
+          if (this.miniActive) {
+            // 进度采样仍由 PlayerView 的 mpv.state 观察者负责（避免同一锚点被采样两遍）
+            this.applyMiniState(s.timePos ?? this.miniPosition, s.duration ?? this.miniDuration, !!s.pause, false)
+            window.polyframe?.miniEmit?.({
+              type: 'state',
+              position: this.miniPosition,
+              duration: this.miniDuration,
+              paused: this.miniPaused,
+              rate: this.playbackRate,
+              volume: this.miniVolume,
+              muted: this.miniMuted
+            })
+          }
           break
         }
       }
@@ -795,6 +825,7 @@ export const usePlayerStore = defineStore('player', {
     /** 切换播放内核（停止当前播放后生效） */
     async switchEngine(engine: 'hls' | 'mpv', video?: HTMLVideoElement) {
       if (engine === this.engine) return
+      if (this.miniActive) await this.exitMini({ restore: false })
       if (engine === 'mpv') {
         const ok = await this.probeMpv()
         if (!ok) {
@@ -866,7 +897,8 @@ export const usePlayerStore = defineStore('player', {
      * 回到播放页但已经按过「停止」时，意图是可见、实际不该显示空窗口。
      */
     setSurfaceWanted(visible: boolean) {
-      this.surfaceWanted = visible
+      // 小窗打开时视频表面归小窗：主窗口切页不能把它藏掉
+      this.surfaceWanted = visible || this.miniActive
     },
 
     async mpvPushSurface(visible: boolean) {
@@ -894,6 +926,352 @@ export const usePlayerStore = defineStore('player', {
       await this.rpc(RpcMethod.MpvSet, { name: prop, value: String(id) })
     },
 
+    // ---- 独立小窗：把当前视频交棒给一个置顶的小窗口 ----
+
+    /**
+     * 进入小窗。
+     *
+     * 两条内核路径的语义不同：
+     *  - hls：主窗口停止解码、释放 MSE，地址交给小窗自己用 hls.js 播（同一份代理流，
+     *    不能两路同时拉），退出时按小窗最后位置续播；
+     *  - libmpv：只把 Win32 视频表面换挂到小窗 HWND，解码/音频/进度完全不断。
+     */
+    async enterMini(video?: HTMLVideoElement): Promise<void> {
+      if (this.mode !== 'desktop') throw new Error('浏览器调试模式不支持独立小窗')
+      const api = window.polyframe
+      if (!api?.openMini) throw new Error('小窗能力不可用（桌面端未就绪）')
+      if (this.miniActive) return
+      if (!this.playing) throw new Error('当前没有正在播放的视频')
+      const engine = this.engine
+      let position = 0
+      let duration = 0
+      let paused = false
+      if (engine === 'mpv') {
+        const s = this.mpvState
+        if (!s || (!s.playing && !s.eof)) throw new Error('libmpv 还没有可播放的画面')
+        position = s.timePos ?? 0
+        duration = s.duration ?? 0
+        paused = !!s.pause
+      } else {
+        if (!video) throw new Error('视频元素尚未就绪')
+        position = Number.isFinite(video.currentTime) ? video.currentTime : 0
+        duration = Number.isFinite(video.duration) ? video.duration : 0
+        paused = video.paused
+      }
+      const title = this.lastPlay?.title || deriveTitle(this.url)
+      // 音量/静音：hls 取主窗口 video；mpv 取内核当前值（主窗口 video 的音量对 mpv 无意义）
+      let volume = video ? video.volume : 1
+      let muted = video ? video.muted : false
+      if (engine === 'mpv') {
+        const read = async (name: string) =>
+          (await this.rpc(RpcMethod.MpvGet, { name }).catch(() => null)) as { value?: string | null } | null
+        const v = await read('volume')
+        const m = await read('mute')
+        const n = v?.value != null ? Number.parseFloat(v.value) : Number.NaN
+        if (Number.isFinite(n)) volume = Math.min(1, Math.max(0, n / 100))
+        muted = String(m?.value ?? 'no').toLowerCase() === 'yes'
+      }
+      this.miniVolume = volume
+      this.miniMuted = muted
+      pendingMiniInit = {
+        type: 'init',
+        engine,
+        url: this.url,
+        title,
+        position,
+        duration,
+        paused,
+        rate: this.playbackRate,
+        volume,
+        muted
+      }
+      this.miniActive = true
+      this.miniTitle = title
+      this.miniPosition = position
+      this.miniDuration = duration
+      this.miniPaused = paused
+      if (engine === 'hls' && video) {
+        // 主窗口交棒：停掉页内解码，避免两路同时拉同一份流（代理会记两份播放头）
+        destroyHls()
+        video.pause()
+        video.removeAttribute('src')
+        if (watchSession) watchSession.video = undefined
+      }
+      miniMpvRehosted = false
+      pendingMiniRect = null
+      try {
+        const opened = await api.openMini()
+        // 窗口复用（极少见：上次关闭尚未完成）时页面不会再发 ready，直接补发初始化
+        if (opened?.reused && pendingMiniInit) {
+          const init = pendingMiniInit
+          pendingMiniInit = null
+          api.miniEmit?.(init)
+        }
+        if (engine === 'mpv') {
+          const hwnd = api.miniHwnd ? await api.miniHwnd() : 0
+          if (!hwnd) throw new Error('小窗句柄不可用')
+          await this.rpc(RpcMethod.MpvRehost, { hwnd })
+          // 小窗里视频表面本身可拖动（主窗口里保持关闭）
+          await this.rpc(RpcMethod.MpvDraggable, { enabled: true }).catch(() => {})
+          miniMpvRehosted = true
+          // 换挂前小窗已经报过尺寸：补一次定位，避免画面停在旧坐标
+          if (pendingMiniRect) await this.moveMpvToRect(pendingMiniRect)
+          pendingMiniRect = null
+        }
+        this.pushLog('info', `已打开独立小窗：${title}`)
+      } catch (e) {
+        this.miniActive = false
+        pendingMiniInit = null
+        miniMpvRehosted = false
+        pendingMiniRect = null
+        if (engine === 'mpv' && this.mpvReady) {
+          await this.rpc(RpcMethod.MpvDraggable, { enabled: false }).catch(() => {})
+        }
+        if (api.closeMini) await api.closeMini().catch(() => {})
+        // 回滚：hls 重新在大屏续播，别把用户留在黑屏
+        if (engine === 'hls' && video && this.playing) {
+          useCatalogStore().pendingSeek = position
+          await this.play(video).catch(() => {})
+        }
+        throw e
+      }
+    },
+
+    /**
+     * 退出小窗。restore=true 表示用户主动返回大屏（回到播放页续播）；
+     * false 用于停止/换集/切内核等程序性退出，后续动作由调用方继续。
+     */
+    async exitMini(options: { restore?: boolean; video?: HTMLVideoElement } = {}): Promise<void> {
+      if (!this.miniActive) return
+      const restore = options.restore !== false
+      const api = window.polyframe
+      const engine = this.engine
+      const position = this.miniPosition
+      this.miniActive = false
+      pendingMiniInit = null
+      miniMpvRehosted = false
+      pendingMiniRect = null
+      // mpv：先把视频表面换挂回主窗口再关小窗 —— 父窗口销毁会连带销毁子窗口
+      try {
+        if (engine === 'mpv' && this.mpvReady && api?.nativeHwnd) {
+          await this.rpc(RpcMethod.MpvDraggable, { enabled: false }).catch(() => {})
+          const hwnd = await api.nativeHwnd()
+          if (hwnd) await this.rpc(RpcMethod.MpvRehost, { hwnd })
+        }
+      } catch (e) {
+        this.pushLog('warn', `退出小窗时换挂视频表面失败：${(e as Error).message}`)
+      }
+      if (api?.closeMini) await api.closeMini().catch(() => {})
+      if (!restore) return
+      this.go('player')
+      if (engine === 'hls' && options.video) {
+        useCatalogStore().pendingSeek = position > 0.5 ? position : 0
+        await this.play(options.video)
+        // 小窗里调过的音量/静音/倍速带回来
+        try {
+          options.video.volume = this.miniVolume
+          options.video.muted = this.miniMuted
+          options.video.playbackRate = this.playbackRate
+        } catch {
+          /* 元素可能已重建，忽略 */
+        }
+      } else if (engine === 'mpv') {
+        this.setSurfaceWanted(true)
+        await this.mpvPushSurface(true)
+      }
+    },
+
+    /** 小窗事件（ready/state/cmd/rect/close） */
+    async handleMiniAction(payload: MiniAction, video?: HTMLVideoElement): Promise<void> {
+      switch (payload.type) {
+        case 'ready': {
+          const init = pendingMiniInit
+          if (init && this.miniActive) {
+            // 只发一次：重复 ready 不重建 hls 管线
+            pendingMiniInit = null
+            window.polyframe?.miniEmit?.(init)
+          }
+          break
+        }
+        case 'state': {
+          if (!this.miniActive) return
+          if (typeof payload.rate === 'number' && payload.rate > 0) this.playbackRate = payload.rate
+          if (typeof payload.volume === 'number') this.miniVolume = Math.min(1, Math.max(0, payload.volume))
+          if (typeof payload.muted === 'boolean') this.miniMuted = payload.muted
+          this.applyMiniState(payload.position, payload.duration, payload.paused)
+          break
+        }
+        case 'rect': {
+          if (!this.miniActive || this.engine !== 'mpv') return
+          // 换挂完成前先存着：此刻 move 会把画面按小窗坐标挪到主窗口里
+          if (!miniMpvRehosted) {
+            pendingMiniRect = payload.rect
+            return
+          }
+          await this.moveMpvToRect(payload.rect)
+          break
+        }
+        case 'cmd': {
+          if (!this.miniActive) return
+          if (payload.cmd === 'toggle') {
+            if (this.engine === 'mpv') await this.mpvTogglePause()
+            break
+          }
+          if (payload.cmd === 'seek') {
+            if (this.engine === 'mpv') await this.mpvSeekTo(Number(payload.value) || 0)
+            break
+          }
+          if (payload.cmd === 'episodes') {
+            const catalog = useCatalogStore()
+            window.polyframe?.miniEmit?.({
+              type: 'episodes',
+              names: catalog.queue.map((e) => e.name),
+              index: catalog.queueIndex
+            })
+            break
+          }
+          if (payload.cmd === 'episode') {
+            const catalog = useCatalogStore()
+            const idx = Number(payload.value)
+            if (Number.isInteger(idx) && idx >= 0 && idx < catalog.queue.length && idx !== catalog.queueIndex) {
+              void catalog.playAt(idx, true).catch((e: Error) => this.pushLog('warn', `小窗切换选集失败：${e.message}`))
+            }
+            break
+          }
+          if (payload.cmd === 'qualities') {
+            if (this.engine !== 'mpv') break
+            const res = (await this.rpc(RpcMethod.MpvTracklist, {}).catch(() => null)) as {
+              tracks?: { id: number; kind: string; title?: string | null; selected?: boolean }[]
+            } | null
+            const vids = (res?.tracks ?? []).filter((t) => t.kind === 'video')
+            const items = vids.map((t) => ({
+              id: t.id,
+              label: t.title || (vids.length === 1 ? '原画' : `轨道 ${t.id}`)
+            }))
+            window.polyframe?.miniEmit?.({
+              type: 'qualities',
+              items,
+              active: vids.find((t) => t.selected)?.id ?? vids[0]?.id ?? -1
+            })
+            break
+          }
+          if (payload.cmd === 'quality') {
+            const id = Number(payload.value)
+            if (this.engine === 'mpv' && Number.isInteger(id) && id >= 0) {
+              await this.rpc(RpcMethod.MpvSet, { name: 'vid', value: String(id) }).catch(() => {})
+            }
+            break
+          }
+          if (payload.cmd === 'prev') {
+            const catalog = useCatalogStore()
+            if (catalog.queueIndex <= 0) {
+              this.pushLog('info', '已是第一集，没有上一集')
+              break
+            }
+            void catalog.playAt(catalog.queueIndex - 1, true).catch((e: Error) =>
+              this.pushLog('warn', `小窗切换上一集失败：${e.message}`)
+            )
+            break
+          }
+          if (payload.cmd === 'next') {
+            const catalog = useCatalogStore()
+            if (!catalog.nextEpisode) {
+              this.pushLog('info', '已是最后一集，没有下一集')
+              break
+            }
+            // 小窗保持打开：play() 会把新地址交棒给小窗（hls）或继续加载（mpv）
+            void catalog.playNext().catch((e: Error) => this.pushLog('warn', `小窗切换下一集失败：${e.message}`))
+            break
+          }
+          if (payload.cmd === 'rate') {
+            const rate = Number(payload.value)
+            if (Number.isFinite(rate) && rate > 0) await this.setPlaybackRate(rate)
+            break
+          }
+          if (payload.cmd === 'volume') {
+            const v = Number(payload.value)
+            if (!Number.isFinite(v)) break
+            this.miniVolume = Math.min(1, Math.max(0, v))
+            if (this.engine === 'mpv') {
+              await this.rpc(RpcMethod.MpvSet, {
+                name: 'volume',
+                value: String(this.miniVolume * 100)
+              }).catch(() => {})
+            }
+            break
+          }
+          if (payload.cmd === 'mute') {
+            this.miniMuted = !!payload.value
+            if (this.engine === 'mpv') {
+              await this.rpc(RpcMethod.MpvSet, {
+                name: 'mute',
+                value: this.miniMuted ? 'yes' : 'no'
+              }).catch(() => {})
+            }
+            break
+          }
+          break
+        }
+        case 'ended': {
+          if (!this.miniActive || this.engine !== 'hls') return
+          // 有下一集就在小窗里继续连播；没有才收起小窗结束播放
+          const catalog = useCatalogStore()
+          if (catalog.nextEpisode) {
+            void catalog.playNext().catch(() => {})
+            break
+          }
+          await this.exitMini({ restore: false })
+          this.endPlayback()
+          break
+        }
+        case 'close': {
+          await this.exitMini({ restore: true, video })
+          break
+        }
+      }
+    },
+
+    /** 按小窗回报的物理矩形定位 mpv 子窗口 */
+    async moveMpvToRect(rect: MiniRect): Promise<void> {
+      await this.rpc(RpcMethod.MpvMove, {
+        x: rect.x, y: rect.y, w: rect.w, h: rect.h, clipBottom: rect.clipBottom
+      }).catch((e: Error) => this.pushLog('warn', `小窗画面定位失败：${e.message}`))
+    },
+
+    /** 小窗回报的播放状态（observe=false 用于 mpv：进度另由 mpv.state 观察者采样） */
+    applyMiniState(position: number, duration: number, paused: boolean, observe = true): void {
+      this.miniPosition = Number.isFinite(position) ? position : 0
+      this.miniDuration = Number.isFinite(duration) ? duration : 0
+      this.miniPaused = !!paused
+      if (observe) this.observeMiniWatchProgress(this.miniPosition, this.miniDuration, this.miniPaused)
+    },
+
+    /** 小窗播放期间的观看区间采样（与 mpv 分支同一套锚点算法） */
+    observeMiniWatchProgress(position: number, duration: number, paused: boolean): void {
+      const session = watchSession
+      if (!session || session.attempt !== mediaAttempt || session.taskId !== this.sourceTaskId) return
+      if (!Number.isFinite(position) || !Number.isFinite(duration) || duration <= 0) return
+      session.duration = duration
+      if (paused) {
+        session.anchor = undefined
+        this.flushWatchProgress()
+        return
+      }
+      const at = performance.now()
+      const prev = session.anchor
+      session.anchor = { position, at, seekId: prev?.seekId ?? 0 }
+      if (prev) {
+        // 小窗每 500ms 回报一次，留 2s 余量容忍 IPC 抖动；超过就是用户跳转，不记区间
+        const limit = ((at - prev.at) / 1000) * this.playbackRate + 2
+        if (position > prev.position && position - prev.position <= limit) {
+          const last = session.ranges.at(-1)
+          if (last && Math.abs(last[1] - prev.position) < 0.001) last[1] = position
+          else session.ranges.push([prev.position, position])
+        }
+      }
+      this.flushWatchProgress(false)
+    },
+
     async refreshTasks(): Promise<void> {
       const revision = removedTasksRevision
       const res = (await this.rpc(RpcMethod.TaskList)) as { tasks: Task[] }
@@ -919,6 +1297,34 @@ export const usePlayerStore = defineStore('player', {
       }
       if (this.sourceTaskId && (this.playbackDownloadId !== this.sourceTaskId || stopReconcileTimer !== null)) {
         void this.syncDownloadSlotForPlayback(this.sourceTaskId)
+      }
+      // 小窗保持打开时换片（下一集/刷新 token）：hls 把新地址交棒给小窗，
+      // 主窗口不再建第二条解码管线；mpv 的画面本来就在小窗里，继续走正常加载。
+      if (this.miniActive) {
+        this.miniTitle = this.lastPlay?.title || deriveTitle(src)
+        this.miniPosition = startAt
+        this.miniDuration = 0
+        this.miniPaused = false
+        const init = {
+          type: 'init' as const,
+          engine: this.engine,
+          url: src,
+          title: this.miniTitle,
+          position: startAt,
+          duration: 0,
+          paused: false,
+          rate: this.playbackRate,
+          volume: this.miniVolume,
+          muted: this.miniMuted
+        }
+        if (this.engine === 'hls') {
+          if (watchSession) watchSession.video = undefined
+          this.playing = true
+        }
+        // 小窗页面还没 ready 时直接替换待发 init，避免 ready 后拿旧地址起播
+        if (pendingMiniInit) pendingMiniInit = init
+        else window.polyframe?.miniEmit?.(init)
+        if (this.engine === 'hls') return
       }
       // P3：libmpv 内核（URL 已是本地代理地址，mpv 直连即可，MP4 /file 同样支持 Range）
       if (this.engine === 'mpv') {
@@ -1031,6 +1437,11 @@ export const usePlayerStore = defineStore('player', {
     },
 
     stop(video?: HTMLVideoElement) {
+      // 小窗模式下的停止：先收回小窗（mpv 需要换挂回主窗口），停止动作随后继续
+      if (this.miniActive) {
+        void this.exitMini({ restore: false }).finally(() => this.stop(video))
+        return
+      }
       this.pendingPlay = false
       this.flushWatchProgress()
       destroyHls()
@@ -1126,6 +1537,7 @@ export const usePlayerStore = defineStore('player', {
     },
 
     endPlayback(): void {
+      if (this.miniActive) void this.exitMini({ restore: false }).catch(() => {})
       this.flushWatchProgress()
       watchSession = undefined
       mediaAttempt += 1

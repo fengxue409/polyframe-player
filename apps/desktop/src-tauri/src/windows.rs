@@ -9,8 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{
-    webview::NewWindowResponse, AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Url,
-    WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    webview::NewWindowResponse, AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize,
+    Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
 static NEXT_WINDOW: AtomicUsize = AtomicUsize::new(1);
@@ -223,6 +223,122 @@ impl Overlay {
             }
         }
         Ok(())
+    }
+}
+
+/// 小窗允许被关闭的闸门：正常情况下关闭请求先转给主窗口（先换挂 mpv 子窗口再关）。
+static MINI_ALLOW_CLOSE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 打开独立小窗（幂等：已存在则前置显示）。
+pub fn open_mini(app: &AppHandle) -> Result<Value, String> {
+    if let Some(existing) = app.get_webview_window("mini") {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(json!({ "opened": true, "reused": true }));
+    }
+    let mut builder = WebviewWindowBuilder::new(app, "mini", WebviewUrl::App("mini.html".into()))
+        .title("PolyFrame 小窗")
+        .inner_size(640.0, 360.0)
+        .min_inner_size(480.0, 270.0)
+        .decorations(false)
+        .always_on_top(true)
+        .resizable(true)
+        .skip_taskbar(false)
+        .focused(true)
+        .background_color(tauri::window::Color(15, 16, 20, 255))
+        .on_navigation(|url| {
+            matches!(url.host_str(), Some("tauri.localhost" | "localhost"))
+                && (url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost"))
+                || cfg!(debug_assertions)
+                    && url.origin().ascii_serialization() == "http://127.0.0.1:1420"
+        })
+        .on_new_window(|_, _| NewWindowResponse::Deny);
+    // WebView2 同一 user data 目录下所有窗口的 environment 选项必须完全一致，
+    // 否则 CreateCoreWebView2Environment 会返回 ERROR_INVALID_STATE。
+    // 所以小窗不能自己写一份浏览器参数，必须照抄主窗口配置。
+    if let Some(args) = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .and_then(|w| w.additional_browser_args.clone())
+    {
+        builder = builder.additional_browser_args(&args);
+    }
+    let win = builder.build().map_err(|err| err.to_string())?;
+
+    // 位置：当前（或主）显示器右下角，避开任务栏
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten());
+    if let Some(monitor) = monitor {
+        let pos = monitor.position();
+        let size = monitor.size();
+        let scale = monitor.scale_factor();
+        let w = (480.0 * scale) as i32;
+        let h = (300.0 * scale) as i32;
+        let margin = (24.0 * scale) as i32;
+        let taskbar = (56.0 * scale) as i32;
+        let x = pos.x + size.width as i32 - w - margin;
+        let y = pos.y + size.height as i32 - h - margin - taskbar;
+        let _ = win.set_position(PhysicalPosition::new(x.max(pos.x), y.max(pos.y)));
+    }
+
+    // 关闭一律先回到主窗口：小窗被销毁会连带销毁挂在它下面的 mpv 子窗口，
+    // 解码器就彻底失去渲染表面了。所以拦截关闭，交给主窗口先换挂再关。
+    let handle = app.clone();
+    win.on_window_event(move |event| match event {
+        WindowEvent::CloseRequested { api, .. } => {
+            if !MINI_ALLOW_CLOSE.swap(false, Ordering::SeqCst) {
+                api.prevent_close();
+                let _ = handle.emit_to("main", "pf-mini-close-requested", ());
+            }
+        }
+        WindowEvent::Destroyed => {
+            MINI_ALLOW_CLOSE.store(false, Ordering::SeqCst);
+            let _ = handle.emit_to("main", "pf-mini-closed", ());
+        }
+        _ => {}
+    });
+    Ok(json!({ "opened": true }))
+}
+
+pub fn close_mini(app: &AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("mini") {
+        MINI_ALLOW_CLOSE.store(true, Ordering::SeqCst);
+        win.close().map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+/// 小窗 HWND（mpv 子窗口换挂目标）
+pub fn mini_hwnd(app: &AppHandle) -> Result<Value, String> {
+    let win = app.get_webview_window("mini").ok_or("小窗未打开")?;
+    #[cfg(windows)]
+    {
+        Ok(json!(win.hwnd().map_err(|err| err.to_string())?.0 as usize))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = win;
+        Ok(json!(0))
+    }
+}
+
+pub fn emit_mini(app: &AppHandle, payload: Value) {
+    let _ = app.emit_to("mini", "pf-mini-cmd", payload);
+}
+
+/// 应用退出前强制关闭小窗（CloseRequested 的拦截不能挡住进程退出）
+pub fn force_close_mini(app: &AppHandle) {
+    MINI_ALLOW_CLOSE.store(true, Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("mini") {
+        let _ = win.destroy();
     }
 }
 

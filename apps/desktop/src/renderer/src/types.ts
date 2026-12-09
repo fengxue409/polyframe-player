@@ -34,6 +34,15 @@ declare global {
       }>
       onEvent(cb: (ev: RpcNotification) => void): () => void
       onStatus(cb: (st: CoreStatusPayload) => void): () => void
+      // ---- 独立小窗（播放页视频） ----
+      openMini?(): Promise<{ opened: boolean; reused?: boolean }>
+      closeMini?(): Promise<void>
+      /** 小窗 HWND（libmpv 子窗口换挂目标） */
+      miniHwnd?(): Promise<number>
+      miniEmit?(payload: unknown): void
+      onMiniAction?(cb: (payload: unknown) => void): () => void
+      onMiniCloseRequested?(cb: () => void): () => void
+      onMiniClosed?(cb: () => void): () => void
       setAppearance?(theme: string): void
       overlayCmd(payload: unknown): void
       onOverlayApply(cb: (payload: unknown) => void): () => void
@@ -51,6 +60,8 @@ declare global {
       diagPath?(): Promise<string>
       /** P37 诊断：资源管理器定位日志文件 */
       openLog?(): Promise<boolean>
+      /** 用系统默认浏览器打开外链（仅 http(s)） */
+      openUrl?(url: string): Promise<boolean>
       // ---- P50 应用更新 ----
       updateState?(): Promise<UpdateState>
       updateCheck?(): Promise<UpdateState>

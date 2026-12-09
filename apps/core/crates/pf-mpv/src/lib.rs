@@ -338,6 +338,35 @@ impl MpvHost {
         self.inner.surface_visible.load(Ordering::SeqCst)
     }
 
+    /// 把视频表面换挂到另一个父窗口（独立小窗模式：主窗口 ↔ 小窗）。
+    ///
+    /// 只改 Win32 父子关系，不动解码/播放状态：画面无缝换窗，进度与音频连续。
+    /// 换挂后坐标基准变成新父窗口客户区，调用方随后用 `move` 重新定位。
+    #[cfg(windows)]
+    pub fn reparent(&self, parent: isize) -> Result<(), String> {
+        if let Some(hwnd) = self.inner.child_hwnd {
+            window::reparent_window(hwnd, parent)?;
+            if self.surface_visible() {
+                self.show();
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn reparent(&self, _parent: isize) -> Result<(), String> {
+        Err("非 Windows 平台不支持子窗口重新挂接".into())
+    }
+
+    /// 小窗模式：把视频表面本身变成可拖动区域（HTCAPTION 系统拖动）。
+    #[cfg(windows)]
+    pub fn set_draggable(&self, draggable: bool) {
+        window::set_draggable(draggable);
+    }
+
+    #[cfg(not(windows))]
+    pub fn set_draggable(&self, _draggable: bool) {}
+
     // ---- 播放控制 ----
 
     /// 载入媒体。窗口显隐跟随 `surface_visible`：在别的页面上自动连播下一集时，

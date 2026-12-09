@@ -1792,6 +1792,8 @@ onBeforeUnmount(() => {
 .c-menu-item {
   display: flex;
   align-items: center;
+  /* 全局 button 带 justify-content: center，这里必须显式靠左 */
+  justify-content: flex-start;
   gap: 8px;
   width: 100%;
   padding: 7px 9px;

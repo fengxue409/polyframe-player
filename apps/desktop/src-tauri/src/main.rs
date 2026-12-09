@@ -200,8 +200,40 @@ async fn desktop(
                     .spawn()
                     .is_ok()
         )),
+        "open-url" => {
+            let url = field(&payload, "url");
+            // 只放行 http(s)，并拒掉空白/引号，避免 cmd 解析出额外参数
+            if !(url.starts_with("https://") || url.starts_with("http://"))
+                || url.contains(|c: char| c.is_whitespace() || c == '"' || c == '&' || c == '|')
+            {
+                return Err("仅支持打开 http(s) 链接".into());
+            }
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", "", url])
+                    .spawn()
+                    .map_err(error)?;
+                Ok(json!(true))
+            }
+            #[cfg(not(windows))]
+            {
+                Err("当前平台不支持打开外部链接".into())
+            }
+        }
         "overlay" => {
             app.state::<windows::Overlay>().command(&app, payload)?;
+            Ok(Value::Null)
+        }
+        // ---- 独立小窗（播放页视频） ----
+        "mini-open" => windows::open_mini(&app),
+        "mini-close" => {
+            windows::close_mini(&app)?;
+            Ok(Value::Null)
+        }
+        "mini-hwnd" => windows::mini_hwnd(&app),
+        "mini-emit" => {
+            windows::emit_mini(&app, payload.clone());
             Ok(Value::Null)
         }
         "update-state" => Ok(updater.snapshot()),
@@ -279,6 +311,8 @@ fn main() {
                     }
                     let handle = handle.clone();
                     tauri::async_runtime::spawn(async move {
+                        // 小窗的关闭被拦截（先换挂 mpv）——退出时必须强制关掉
+                        windows::force_close_mini(&handle);
                         handle.state::<core::Core>().shutdown().await;
                         handle.exit(0);
                     });

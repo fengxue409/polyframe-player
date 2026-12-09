@@ -748,6 +748,28 @@ async fn dispatch(line: &str, engine: &Arc<TaskManager>, proxy: &ProxyInfo) -> S
             }
             ok_response(id, json!({ "detached": true }))
         }
+        // 独立小窗：视频子窗口换挂到小窗 HWND（解码/播放不中断）
+        "mpv.rehost" => {
+            let hwnd = params.get("hwnd").and_then(|h| h.as_i64()).unwrap_or(0);
+            let Some(host) = mpv_slot().lock().unwrap_or_else(|p| p.into_inner()).clone() else {
+                return error_response(id, -32000, "mpv not attached");
+            };
+            match host.reparent(hwnd as isize) {
+                Ok(_) => ok_response(id, json!({ "rehosted": true })),
+                Err(e) => error_response(id, -32000, &format!("mpv rehost failed: {e}")),
+            }
+        }
+        // 小窗模式：视频表面可当拖动区（主窗口里保持关闭，避免拖画面误移动窗口）
+        "mpv.draggable" => {
+            let enabled = params.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            match mpv_slot().lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                Some(host) => {
+                    host.set_draggable(enabled);
+                    ok_response(id, json!({ "draggable": enabled }))
+                }
+                None => error_response(id, -32000, "mpv not attached"),
+            }
+        }
         "mpv.load" => {
             let Some(host) = mpv_slot().lock().unwrap_or_else(|p| p.into_inner()).clone() else {
                 return error_response(id, -32000, "mpv not attached");

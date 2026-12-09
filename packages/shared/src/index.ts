@@ -923,6 +923,10 @@ export const RpcMethod = {
   ConfigSetSrcCachePolicy: 'config.set_src_cache_policy',
   MpvProbe: 'mpv.probe',
   MpvAttach: 'mpv.attach',
+  /** 视频子窗口重新挂到另一个父窗口（独立小窗模式） */
+  MpvRehost: 'mpv.rehost',
+  /** 视频表面可拖动（小窗模式；主窗口关闭） */
+  MpvDraggable: 'mpv.draggable',
   MpvDetach: 'mpv.detach',
   MpvLoad: 'mpv.load',
   MpvStop: 'mpv.stop',

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { Button as AButton, Progress as AProgress } from '@arco-design/web-vue'
-import { IconRefresh } from '@arco-design/web-vue/es/icon'
+import { IconGithub, IconRefresh } from '@arco-design/web-vue/es/icon'
 import { usePlayerStore } from '../stores/player'
 import { formatVersion, useUpdateStore } from '../stores/update'
 
@@ -62,6 +62,15 @@ function onRingClick(): void {
         <span class="online" :class="{ connected: player.online }" role="img" :aria-label="player.statusText" :title="player.statusText"></span>
         <span class="version-text">{{ version }}</span>
       </div>
+      <AButton
+        class="check-btn proj-btn"
+        size="mini"
+        :title="`前往项目：${update.projectUrl}`"
+        aria-label="前往项目"
+        @click="update.openProject()"
+      >
+        <IconGithub aria-hidden="true" />
+      </AButton>
       <button v-if="hasUpdate" class="update-ring" type="button" :title="ringTitle" :aria-label="ringTitle" @click="onRingClick">
         <AProgress
           v-if="!indeterminate"
@@ -105,7 +114,6 @@ function onRingClick(): void {
   width: 24px;
   height: 24px;
   min-height: 24px;
-  margin-left: auto;
   padding: 0;
   justify-content: center;
   border: 1px solid transparent;
@@ -113,6 +121,8 @@ function onRingClick(): void {
   background: transparent;
   color: var(--text-dim);
 }
+/* 版本行右侧图标组：项目主页图标把整组推到最右，检查更新紧随其后 */
+.proj-btn.arco-btn { margin-left: auto; }
 .check-btn.arco-btn:hover { border-color: var(--line-2); background: var(--panel-3); color: var(--text); }
 .check-btn.arco-btn :deep(.arco-icon) { font-size: 12px; }
 .update-ring {
@@ -120,7 +130,6 @@ function onRingClick(): void {
   flex: none;
   align-items: center;
   gap: 5px;
-  margin-left: auto;
   padding: 2px 4px;
   border: 0;
   border-radius: 6px;
@@ -148,9 +157,9 @@ function onRingClick(): void {
 .visually-hidden { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
 @media (max-width: 1000px) {
   .update-footer { padding-inline: 0; }
-  .version-row { flex-direction: column; justify-content: center; gap: 6px; }
+  .version-row { flex-direction: column; justify-content: center; align-items: center; gap: 6px; }
   .version { gap: 4px; font-size: 10px; }
-  .check-btn.arco-btn, .update-ring { margin-left: 0; }
+  .proj-btn.arco-btn, .check-btn.arco-btn, .update-ring { margin-left: 0; }
   .wide-label { display: none; }
 }
 </style>

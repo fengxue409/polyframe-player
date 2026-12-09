@@ -1,0 +1,746 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost http: https:; media-src 'self' http: https: blob:; worker-src 'self' blob:; font-src 'self'"
+    />
+    <title>PolyFrame 小窗</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0f1014;
+        --panel: #17181d;
+        --line: #26272f;
+        --text: #f1eff1;
+        --dim: #a9a6b2;
+        --accent: #c74456;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: var(--bg);
+        color: var(--text);
+        font-family: 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif;
+        overflow: hidden;
+        user-select: none;
+      }
+      #app {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+      }
+      #titlebar {
+        flex: none;
+        height: 30px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 0 8px 0 12px;
+        background: var(--panel);
+        border-bottom: 1px solid var(--line);
+      }
+      #title {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 12px;
+        color: var(--dim);
+      }
+      #return {
+        flex: none;
+        height: 22px;
+        padding: 0 10px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: transparent;
+        color: var(--text);
+        font-size: 11px;
+        line-height: 20px;
+        cursor: pointer;
+      }
+      #return:hover {
+        border-color: var(--accent);
+        color: #fff;
+      }
+      #stage {
+        position: relative;
+        flex: 1;
+        min-height: 0;
+        background: #000;
+      }
+      #stage video {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        background: #000;
+      }
+      #hint {
+        position: absolute;
+        inset: 0;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 0 18px;
+        text-align: center;
+        font-size: 12px;
+        color: var(--dim);
+        pointer-events: none;
+      }
+      #bar {
+        flex: none;
+        height: 44px;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 0 8px;
+        background: var(--panel);
+        border-top: 1px solid var(--line);
+      }
+      /* 传输组：上一集 / 播放暂停 / 下一集（对齐大屏 .fs-transport，组内 2px） */
+      .transport {
+        display: flex;
+        align-items: center;
+        gap: 2px;
+        flex: none;
+      }
+      .ctl {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: none;
+        height: 30px;
+        min-height: 0;
+        min-width: 30px;
+        padding: 0 7px;
+        border: 1px solid transparent;
+        border-radius: 6px;
+        background: transparent;
+        color: color-mix(in srgb, var(--text) 80%, transparent);
+        font-family: inherit;
+        font-size: 11px;
+        line-height: 1;
+        cursor: pointer;
+        transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+      }
+      .ctl:hover {
+        background: color-mix(in srgb, #fff 12%, transparent);
+        border-color: color-mix(in srgb, #fff 16%, transparent);
+        color: var(--text);
+      }
+      /* CSS 画的播放/暂停/上下一集图标：与大屏同一套画法 */
+      .ico-play {
+        width: 0;
+        height: 0;
+        border-left: 10px solid currentColor;
+        border-top: 6px solid transparent;
+        border-bottom: 6px solid transparent;
+        margin-left: 2px;
+      }
+      .ico-pause {
+        width: 9px;
+        height: 12px;
+        border-left: 3px solid currentColor;
+        border-right: 3px solid currentColor;
+      }
+      .ico-skip {
+        position: relative;
+        display: block;
+        width: 13px;
+        height: 12px;
+      }
+      .ico-skip::before {
+        content: '';
+        position: absolute;
+        top: 50%;
+        width: 0;
+        height: 0;
+        border-top: 5px solid transparent;
+        border-bottom: 5px solid transparent;
+        translate: 0 -50%;
+      }
+      .ico-skip::after {
+        content: '';
+        position: absolute;
+        top: 50%;
+        width: 2px;
+        height: 10px;
+        border-radius: 1px;
+        background: currentColor;
+        translate: 0 -50%;
+      }
+      .ico-skip.prev::before {
+        left: 2px;
+        border-right: 7px solid currentColor;
+      }
+      .ico-skip.prev::after {
+        left: 1px;
+      }
+      .ico-skip.next::before {
+        right: 2px;
+        border-left: 7px solid currentColor;
+      }
+      .ico-skip.next::after {
+        right: 1px;
+      }
+      /* 时间：与大屏同一条 mono 文本，等宽数字 */
+      .time {
+        flex: none;
+        font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        color: color-mix(in srgb, var(--text) 80%, transparent);
+        white-space: nowrap;
+        text-shadow: 0 1px 2px rgb(0 0 0 / 0.55);
+      }
+      /* 行内图标按钮：与大屏 .fs-icon 同一尺寸（30px 见方） */
+      .icon-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: none;
+        height: 30px;
+        min-height: 0;
+        min-width: 30px;
+        padding: 0 8px;
+        border: 1px solid transparent;
+        border-radius: 6px;
+        background: transparent;
+        color: color-mix(in srgb, var(--text) 80%, transparent);
+        font-family: inherit;
+        font-size: 12px;
+        line-height: 1;
+        white-space: nowrap;
+        cursor: pointer;
+        transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+      }
+      .icon-btn:hover {
+        background: color-mix(in srgb, #fff 12%, transparent);
+        border-color: color-mix(in srgb, #fff 16%, transparent);
+        color: var(--text);
+      }
+      .icon-btn svg {
+        display: block;
+      }
+      #vol-btn .vol-x {
+        display: none;
+      }
+      #vol-btn.muted .vol-x {
+        display: block;
+      }
+      #vol-btn.muted .vol-waves {
+        display: none;
+      }
+      #vol-btn.low .vol-wave-2 {
+        display: none;
+      }
+      /* 音量卡片：浮动在控制条上方（与大屏 vc-vol-pop 同观感） */
+      .vol-card {
+        right: 48px;
+        width: 54px;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 6px 0;
+      }
+      .vol-val {
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        color: var(--dim);
+      }
+      .vol-track {
+        position: relative;
+        width: 24px;
+        height: 92px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        touch-action: none;
+      }
+      .vol-rail {
+        position: relative;
+        width: 4px;
+        height: 100%;
+        border-radius: 2px;
+        background: color-mix(in srgb, var(--text) 22%, transparent);
+      }
+      .vol-fill {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        border-radius: 2px;
+        background: var(--accent);
+      }
+      .vol-knob {
+        position: absolute;
+        left: 50%;
+        width: 10px;
+        height: 10px;
+        margin: 0 0 -5px -5px;
+        border-radius: 50%;
+        background: var(--text);
+        box-shadow: 0 1px 4px rgb(0 0 0 / 0.45);
+      }
+      .vol-track.muted .vol-fill {
+        background: color-mix(in srgb, var(--text) 32%, transparent);
+      }
+      .vol-mute {
+        width: 100%;
+        padding: 5px 0;
+        font-size: 11px;
+        color: var(--dim);
+        background: transparent;
+        border: 0;
+        border-top: 1px solid var(--line);
+        cursor: pointer;
+      }
+      .vol-mute:hover {
+        color: var(--text);
+      }
+      .vol-mute.active {
+        color: var(--text);
+      }
+      /* 值胶囊：倍速 / 清晰度 / 选集，与大屏 .fs-chip 同一尺寸（30px 高、9px 内边距） */
+      #rate,
+      #clarity,
+      #episodes {
+        display: inline-flex;
+        align-items: center;
+        flex: none;
+        height: 30px;
+        min-height: 0;
+        padding: 0 9px;
+        border: 1px solid transparent;
+        border-radius: 6px;
+        background: transparent;
+        color: color-mix(in srgb, var(--text) 80%, transparent);
+        font-family: inherit;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        line-height: 1;
+        white-space: nowrap;
+        cursor: pointer;
+        transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+      }
+      #rate:hover,
+      #clarity:hover,
+      #episodes:hover {
+        border-color: color-mix(in srgb, #fff 16%, transparent);
+        background: color-mix(in srgb, #fff 12%, transparent);
+        color: var(--text);
+      }
+      #rate:disabled,
+      #clarity:disabled,
+      #episodes:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      @media (max-width: 620px) {
+        #bar {
+          gap: 6px;
+        }
+        .time {
+          display: none;
+        }
+      }
+      #track {
+        position: relative;
+        flex: 1;
+        height: 30px;
+        min-width: 64px;
+        display: flex;
+        align-items: center;
+        cursor: pointer;
+        touch-action: none;
+      }
+      #track.idle {
+        cursor: default;
+        opacity: 0.5;
+      }
+      #rail {
+        position: relative;
+        width: 100%;
+        height: 5px;
+        border-radius: 999px;
+        background: color-mix(in srgb, var(--text) 26%, transparent);
+        transition: height 0.14s ease;
+      }
+      #track:hover #rail,
+      #track.scrubbing #rail {
+        height: 7px;
+      }
+      #buf {
+        position: absolute;
+        inset: 0 auto 0 0;
+        width: 0;
+        border-radius: inherit;
+        background: color-mix(in srgb, var(--text) 34%, transparent);
+      }
+      #fill {
+        position: absolute;
+        inset: 0 auto 0 0;
+        width: 0;
+        border-radius: inherit;
+        background: var(--accent);
+      }
+      #knob {
+        position: absolute;
+        top: 50%;
+        left: 0;
+        width: 12px;
+        height: 12px;
+        border-radius: 50%;
+        background: var(--accent);
+        box-shadow: 0 0 0 1px color-mix(in srgb, #000 35%, transparent);
+        transform: translate(-50%, -50%) scale(0.72);
+        transition: transform 0.14s ease;
+        pointer-events: none;
+      }
+      #track:hover #knob,
+      #track.scrubbing #knob {
+        transform: translate(-50%, -50%) scale(1);
+      }
+      #tip {
+        position: absolute;
+        left: 0;
+        bottom: 26px;
+        display: none;
+        transform: translateX(-50%);
+        padding: 2px 6px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: #23242c;
+        color: var(--text);
+        font-size: 10.5px;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+        pointer-events: none;
+      }
+      #fullscreen.active {
+        color: var(--text);
+      }
+      /* 全屏时隐藏自绘标题栏，控制条保持与大屏全屏一致 */
+      body.fullscreen #titlebar {
+        display: none;
+      }
+      /* 二级菜单：浮动卡片（与大屏 fs-menu / vc-vol-pop 同一观感） */
+      #menu-space {
+        flex: none;
+        height: 0;
+        transition: height 0.16s ease;
+      }
+      #menu-layer {
+        position: absolute;
+        inset: 0 0 44px 0;
+        z-index: 20;
+        pointer-events: none;
+      }
+      .float-card {
+        position: absolute;
+        right: 12px;
+        bottom: 8px;
+        box-sizing: border-box;
+        display: flex;
+        flex-direction: column;
+        max-width: min(420px, calc(100vw - 24px));
+        max-height: min(46vh, 320px);
+        padding: 6px;
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        background: color-mix(in srgb, var(--panel) 96%, transparent);
+        box-shadow: 0 12px 32px rgb(0 0 0 / 0.5);
+        backdrop-filter: blur(12px);
+        pointer-events: auto;
+        animation: pf-menu-in 0.14s ease both;
+      }
+      .float-card[hidden] {
+        display: none;
+      }
+      @keyframes pf-menu-in {
+        from {
+          opacity: 0;
+          transform: translateY(4px) scale(0.98);
+        }
+        to {
+          opacity: 1;
+          transform: none;
+        }
+      }
+      .menu-title {
+        flex: none;
+        margin: 0;
+        padding: 4px 8px 8px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 11px;
+        color: var(--dim);
+      }
+      .menu-head {
+        flex: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 2px 8px 4px;
+        font-size: 11px;
+        color: var(--dim);
+      }
+      .menu-head-main {
+        display: inline-flex;
+        align-items: baseline;
+        gap: 6px;
+        min-width: 0;
+      }
+      .menu-count {
+        font-size: 10.5px;
+        font-style: normal;
+        color: var(--dim);
+      }
+      .menu-close {
+        flex: none;
+        width: 26px;
+        height: 26px;
+        padding: 0;
+        border: 1px solid transparent;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--dim);
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .menu-close:hover {
+        background: #24252d;
+        color: var(--text);
+      }
+      .menu-close[hidden] {
+        display: none;
+      }
+      .menu-body {
+        min-height: 0;
+        overflow: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      /* 倍速 / 清晰度：与大屏 .fs-menu 同宽域；高度按窗高回收，8 档在 360 高小窗里一屏放得下 */
+      #menu-card {
+        min-width: 152px;
+        max-width: 236px;
+        max-height: min(calc(100vh - 84px), 360px);
+      }
+      /* 选集：与大屏 .fs-panel 同尺寸（560 宽、52vh 高、网格 78px） */
+      #menu-card.episodes {
+        width: min(560px, calc(100vw - 48px));
+        min-width: 0;
+        max-width: none;
+        max-height: min(52vh, 460px);
+        padding: 0;
+        overflow: hidden;
+      }
+      #menu-card.episodes .menu-head {
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--line);
+        font-size: 12px;
+        color: var(--text);
+      }
+      #menu-card.episodes .menu-head-main {
+        font-weight: 600;
+      }
+      #menu-card.episodes .menu-count {
+        margin-left: 6px;
+        font-weight: 400;
+        color: var(--dim);
+      }
+      #menu-card.episodes .menu-body {
+        padding: 12px;
+      }
+      #menu-card.episodes .menu-body.grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(78px, 1fr));
+        gap: 5px;
+      }
+      .menu-meta {
+        margin-left: 6px;
+        font-size: 11px;
+        font-style: normal;
+        color: color-mix(in srgb, var(--text) 62%, transparent);
+      }
+      /* 菜单行：与大屏 .fs-menu-item 同尺寸同墨色（28px 高、8px 内边距、11px） */
+      .menu-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        width: 100%;
+        height: 28px;
+        min-height: 0;
+        padding: 0 8px;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: color-mix(in srgb, var(--text) 80%, transparent);
+        font-family: inherit;
+        font-size: 11px;
+        line-height: 1;
+        font-variant-numeric: tabular-nums;
+        text-align: left;
+        white-space: nowrap;
+        cursor: pointer;
+        transition: background 0.14s ease, color 0.14s ease;
+      }
+      .menu-item:hover:not(:disabled) {
+        background: color-mix(in srgb, #fff 10%, transparent);
+        color: var(--text);
+      }
+      .menu-item.active {
+        color: #fff;
+        background: color-mix(in srgb, var(--accent) 22%, transparent);
+      }
+      .menu-item:disabled {
+        color: color-mix(in srgb, var(--text) 62%, transparent);
+        cursor: default;
+      }
+      /* 「当前档且点不动」（源仅一档）不是异常态，墨色还回去 */
+      .menu-item.active:disabled {
+        color: var(--text);
+      }
+      .menu-item .check {
+        flex: none;
+        font-size: 11px;
+      }
+      .ep-btn {
+        min-height: 28px;
+        min-width: 0;
+        padding: 4px 6px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: #1c1d24;
+        color: var(--dim);
+        font-family: inherit;
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        line-height: 1.25;
+        text-align: center;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        cursor: pointer;
+        transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+      }
+      .ep-btn:hover {
+        border-color: color-mix(in srgb, #fff 24%, transparent);
+        background: #24252d;
+        color: var(--text);
+      }
+      .ep-btn.active {
+        border-color: var(--accent);
+        background: color-mix(in srgb, var(--accent) 22%, transparent);
+        color: #fff;
+        font-weight: 600;
+      }
+      .menu-empty {
+        padding: 8px 10px 12px;
+        font-size: 11px;
+        color: var(--dim);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <header id="titlebar" data-tauri-drag-region>
+        <span id="title">PolyFrame 小窗</span>
+        <button id="return" type="button" title="返回主窗口大屏播放">返回大屏</button>
+      </header>
+      <div id="stage">
+        <div id="hint">小窗加载中…</div>
+      </div>
+      <div id="menu-space"></div>
+      <div id="menu-layer" hidden>
+        <div id="menu-card" class="float-card" hidden>
+          <div class="menu-head">
+            <span class="menu-head-main">
+              <span id="menu-title">播放速度</span>
+              <em id="menu-count" class="menu-count" hidden></em>
+            </span>
+            <button id="menu-close" class="menu-close" type="button" title="关闭" hidden>✕</button>
+          </div>
+          <div id="menu-body" class="menu-body"></div>
+        </div>
+        <div id="vol-card" class="float-card vol-card" hidden role="dialog" aria-label="音量">
+          <span id="vol-val" class="vol-val">100%</span>
+          <div id="vol-track" class="vol-track" role="slider" aria-label="音量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+            <div class="vol-rail">
+              <div id="vol-fill" class="vol-fill"></div>
+              <div id="vol-knob" class="vol-knob"></div>
+            </div>
+          </div>
+          <button id="vol-mute" class="vol-mute" type="button">静音</button>
+        </div>
+      </div>
+      <footer id="bar">
+        <div class="transport">
+          <button id="prev" class="ctl" type="button" title="上一集" aria-label="上一集">
+            <span class="ico-skip prev" aria-hidden="true"></span>
+          </button>
+          <button id="toggle" class="ctl" type="button" title="播放 / 暂停">
+            <span id="toggle-ico" class="ico-play" aria-hidden="true"></span>
+          </button>
+          <button id="next" class="ctl" type="button" title="下一集" aria-label="下一集">
+            <span class="ico-skip next" aria-hidden="true"></span>
+          </button>
+        </div>
+        <span id="time" class="time">00:00 / 00:00</span>
+        <div id="track" role="slider" aria-label="播放进度">
+          <div id="rail">
+            <div id="buf"></div>
+            <div id="fill"></div>
+            <div id="knob"></div>
+          </div>
+          <span id="tip"></span>
+        </div>
+        <button id="rate" type="button" title="播放速度（点击切换）">1.0x</button>
+        <button id="clarity" type="button" title="清晰度">原画</button>
+        <button id="episodes" type="button" title="选集">选集</button>
+        <button id="vol-btn" class="icon-btn" type="button" title="音量" aria-label="音量" aria-expanded="false">
+          <svg viewBox="0 0 18 16" width="15" height="14" aria-hidden="true">
+            <path d="M2 6h2.6L8 3.1v9.8L4.6 10H2z" fill="currentColor" />
+            <g class="vol-x">
+              <path d="M11.4 5.4l5 5.2M16.4 5.4l-5 5.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" fill="none" />
+            </g>
+            <g class="vol-waves">
+              <path d="M10.6 4.6a4.4 4.4 0 010 6.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none" />
+              <path class="vol-wave-2" d="M12.9 2.6a7.3 7.3 0 010 10.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none" />
+            </g>
+          </svg>
+        </button>
+        <button id="mini-btn" class="icon-btn" type="button" title="返回大屏" aria-label="返回大屏">
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <rect x="1.6" y="2.6" width="12.8" height="10.8" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.3" />
+            <rect x="8.1" y="8.4" width="5" height="3.6" rx="0.9" fill="currentColor" />
+          </svg>
+        </button>
+        <button id="fullscreen" class="icon-btn" type="button" title="全屏" aria-label="全屏">
+          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+            <path
+              d="M6 2.5H2.5V6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+      </footer>
+    </div>
+    <script type="module" src="/src/mini/main.ts"></script>
+  </body>
+</html>

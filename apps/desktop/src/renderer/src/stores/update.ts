@@ -29,6 +29,9 @@ const EMPTY: UpdateState = {
 
 let initialized = false
 
+/** 出厂更新源（与主进程 update.rs 的 REPO 一致）：更新源可改，项目主页跟着走 */
+const DEFAULT_REPO = 'fengxue409/polyframe-player'
+
 export function formatVersion(tag?: string): string {
   const version = tag?.trim().replace(/^v+/i, '')
   return version ? `v${version}` : '—'
@@ -56,7 +59,13 @@ export const useUpdateStore = defineStore('update', {
       return Math.min(1, p.received / p.total)
     },
     formLabel: (s): string =>
-      s.st.form === 'portable' ? '便携版' : s.st.form === 'installer' ? '安装版' : '开发模式'
+      s.st.form === 'portable' ? '便携版' : s.st.form === 'installer' ? '安装版' : '开发模式',
+    /** 项目主页：优先用更新源仓库（支持 fork），无效/为空时回退出厂仓库 */
+    projectUrl: (s): string => {
+      const repo = (s.st.config.repo || '').trim()
+      const ok = /^[\w.-]+\/[\w.-]+$/.test(repo) && repo !== ''
+      return `https://github.com/${ok ? repo : DEFAULT_REPO}`
+    }
   },
   actions: {
     /** 在 SideNav/SettingsView 挂载时调用一次：拉快照 + 订阅推送 */
@@ -120,6 +129,13 @@ export const useUpdateStore = defineStore('update', {
     },
     openDir(): void {
       void window.polyframe?.updateOpenDir?.()
+    },
+    /** 一键前往项目主页：桌面端走系统浏览器，浏览器预览模式退化成新标签页 */
+    openProject(): void {
+      const url = this.projectUrl
+      const api = window.polyframe
+      if (api?.openUrl) void api.openUrl(url).catch(() => {})
+      else window.open(url, '_blank', 'noopener')
     },
     latestHistory(): ReleaseInfo[] {
       return this.st.history

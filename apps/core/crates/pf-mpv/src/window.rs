@@ -8,17 +8,43 @@
 
 #![cfg(windows)]
 
-use std::sync::mpsc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgnBox, SetWindowRgn};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW, RegisterClassW,
-    SetWindowPos, ShowWindow, TranslateMessage, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOW, WM_CLOSE, WNDCLASSW, WS_CHILD, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetParent, PostMessageW,
+    RegisterClassW, SetParent, SetWindowPos, ShowWindow, TranslateMessage, HTCAPTION, MSG,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CLOSE, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WNDCLASSW, WS_CHILD, WS_VISIBLE,
 };
+
+/// 小窗模式：整个视频表面可当标题栏拖动（返回 HTCAPTION，系统拖动顶层父窗口）。
+static DRAGGABLE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_draggable(draggable: bool) {
+    DRAGGABLE.store(draggable, Ordering::SeqCst);
+}
+
+unsafe extern "system" fn child_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        // 只有小窗打开时才把画面区当标题栏，避免主窗口里拖画面误移动窗口
+        WM_NCHITTEST if DRAGGABLE.load(Ordering::SeqCst) => HTCAPTION as LRESULT,
+        // 画面区双击不要最大化小窗（返回大屏由小窗 UI 的按钮/快捷键负责）
+        WM_NCLBUTTONDBLCLK => 0,
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
 
 const CLASS_NAME: &[u16] = &[
     b'P' as u16, b'F' as u16, b'_' as u16, b'M' as u16, b'P' as u16, b'V' as u16,
@@ -36,7 +62,7 @@ pub fn spawn_child_window(
             let hinstance = GetModuleHandleW(std::ptr::null());
             let wc = WNDCLASSW {
                 style: 0,
-                lpfnWndProc: Some(DefWindowProcW),
+                lpfnWndProc: Some(child_wnd_proc),
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: hinstance,
@@ -128,6 +154,23 @@ pub fn show_window(hwnd: isize, show: bool) {
     }
 }
 
+/// 把子窗口换挂到另一个父窗口（独立小窗 ↔ 主窗口）。
+///
+/// `SetParent` 返回旧父窗口（可能为 NULL）；失败时返回 NULL 且 `GetParent`
+/// 仍指向旧父窗口 —— 用这一点区分「原本就是顶层窗口」与「真的失败了」。
+pub fn reparent_window(hwnd: isize, parent: isize) -> Result<(), String> {
+    if parent == 0 {
+        return Err("父窗口句柄无效".into());
+    }
+    unsafe {
+        let previous = SetParent(hwnd as HWND, parent as HWND);
+        if previous.is_null() && GetParent(hwnd as HWND) != parent as HWND {
+            return Err(format!("SetParent 失败（hwnd={hwnd}, parent={parent}）"));
+        }
+    }
+    Ok(())
+}
+
 /// 预留：非 Windows 平台仅支持 headless（vo=null）
 #[cfg(not(windows))]
 pub mod stub {
@@ -137,4 +180,8 @@ pub mod stub {
     pub fn close_child_window(_hwnd: isize, _h: std::thread::JoinHandle<()>) {}
     pub fn move_window(_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) {}
     pub fn show_window(_hwnd: isize, _show: bool) {}
+    pub fn set_draggable(_draggable: bool) {}
+    pub fn reparent_window(_hwnd: isize, _parent: isize) -> Result<(), String> {
+        Err("非 Windows 平台不支持子窗口重新挂接".into())
+    }
 }

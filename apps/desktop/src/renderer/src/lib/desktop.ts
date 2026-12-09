@@ -44,7 +44,16 @@ export function connectDesktop(): void {
     diag: (tag, msg) => send('diag', { tag, msg }),
     diagPath: () => command('diag-path'),
     openLog: () => command('open-log'),
+    openUrl: (url) => command('open-url', { url }),
     onEvent: (callback) => subscribe('pf-event', callback),
+    // ---- 独立小窗（播放页视频） ----
+    openMini: () => command('mini-open'),
+    closeMini: () => command('mini-close'),
+    miniHwnd: () => command('mini-hwnd'),
+    miniEmit: (payload) => send('mini-emit', payload),
+    onMiniAction: (callback) => subscribe('pf-mini-action', callback),
+    onMiniCloseRequested: (callback) => subscribe('pf-mini-close-requested', callback),
+    onMiniClosed: (callback) => subscribe('pf-mini-closed', callback),
     onStatus: (callback) => subscribe('pf-status', callback, () => {
       void command<CoreStatusPayload>('status').then(callback).catch(() => {})
     }),

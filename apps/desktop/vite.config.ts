@@ -18,7 +18,8 @@ export default defineConfig({
     rollupOptions: {
       input: {
         index: fromRoot('./src/renderer/index.html'),
-        overlay: fromRoot('./src/renderer/overlay.html')
+        overlay: fromRoot('./src/renderer/overlay.html'),
+        mini: fromRoot('./src/renderer/mini.html')
       }
     }
   }

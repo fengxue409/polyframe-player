@@ -9,6 +9,7 @@ import { useHistoryStore } from '../stores/history'
 import { useDanmakuStore } from '../stores/danmaku'
 import DanmakuLayer from './DanmakuLayer.vue'
 import { overlayAvailable, overlayRect } from '../danmaku/overlay'
+import type { MiniAction } from '../mini/protocol'
 
 const store = usePlayerStore()
 const catalog = useCatalogStore()
@@ -360,6 +361,27 @@ onMounted(() => {
   )
 })
 
+/** 独立小窗事件订阅（小窗 → 主窗口） */
+const miniUnsubs: Array<() => void> = []
+onMounted(() => {
+  const api = window.polyframe
+  if (!api) return
+  if (api.onMiniAction) {
+    miniUnsubs.push(
+      api.onMiniAction((payload) => {
+        void store.handleMiniAction(payload as MiniAction, videoEl.value ?? undefined)
+      })
+    )
+  }
+  if (api.onMiniCloseRequested) {
+    miniUnsubs.push(
+      api.onMiniCloseRequested(() => {
+        void store.exitMini({ restore: true, video: videoEl.value ?? undefined })
+      })
+    )
+  }
+})
+
 // ---- P9 连播 / 观看进度（吸收 GYING） ----
 
 function onPlaying(): void {
@@ -436,7 +458,7 @@ let audioFallbackSeq = -1
 const stallStuck = ref(false)
 /** 判定一次「在播但没画面」：只对 hls 内核，且 readyState 拿不到可解码帧 */
 function checkNoPicture(): void {
-  if (store.engine !== 'hls' || !store.playing) return
+  if (store.engine !== 'hls' || !store.playing || store.miniActive) return
   const v = videoEl.value
   if (!v || v.readyState >= 2) return
   stallHint.value = v.videoWidth > 0 ? '画面未就绪，正在缓冲分片…' : '播放清单已拿到，等待首个可解码分片…'
@@ -478,7 +500,7 @@ function stopWatchDog(): void {
  */
 function startWatchDog(): void {
   stopWatchDog()
-  if (store.engine !== 'hls') return
+  if (store.engine !== 'hls' || store.miniActive) return
   if (!autoRetried) {
     retryTimer = window.setTimeout(() => {
       retryTimer = null
@@ -986,6 +1008,8 @@ function restoreFullscreenWindow(): void {
 
 async function toggleFullscreen(): Promise<void> {
   if (fullscreenChanging || restoringFullscreenWindow) return
+  // 小窗播放时主窗口没有画面可全屏
+  if (store.miniActive) return
   fullscreenChanging = true
   try {
     if (document.fullscreenElement) {
@@ -1888,6 +1912,8 @@ let mpvRectTimer: number | null = null
 let mpvRectLast = 0
 function syncMpvRect(): void {
   if (store.engine !== 'mpv') return
+  // 小窗打开时视频表面归小窗，主窗口的矩形与它无关（写进去会把画面挪回主窗口）
+  if (store.miniActive) return
   // 不在播放页时窗口已被显式藏起，绝不能再把矩形写进去
   if (store.route !== 'player') return
   const el = videoWrapEl.value
@@ -1966,6 +1992,8 @@ const prefetchTimer = window.setInterval(() => {
 
 onBeforeUnmount(() => {
   window.clearInterval(prefetchTimer)
+  miniUnsubs.forEach((off) => off())
+  miniUnsubs.length = 0
   chromeRo?.disconnect()
   chromeRo = null
   if (chromeMeasureFrame !== null) cancelAnimationFrame(chromeMeasureFrame)
@@ -2001,6 +2029,11 @@ onBeforeUnmount(() => {
  * **全程不动播放状态**：不暂停、不停止，音频与进度照旧继续。
  */
 function applySurface(): void {
+  // 小窗期间视频表面归小窗：主窗口切页既不显示也不隐藏它
+  if (store.miniActive) {
+    store.setSurfaceWanted(true)
+    return
+  }
   const onPlayer = store.route === 'player'
   // 意图：是否在播放页（决定起播时窗口该不该出来）
   store.setSurfaceWanted(onPlayer)
@@ -2034,6 +2067,22 @@ function applySurface(): void {
 // 只盯 route / engine：mpvReady 的首次翻转发生在 playMpv 内部（attach 后紧接 loadfile），
 // 若也在 watcher 里推一次显隐，会和 playMpv 的校准打架（可能把刚起播的窗口又藏了）
 watch(() => [store.route, store.engine] as const, () => applySurface())
+// 小窗关闭后：把视频表面收回主窗口（mpv 需要重新显隐 + 对齐矩形）
+watch(
+  () => store.miniActive,
+  (active) => {
+    if (active) return
+    applySurface()
+    // 换挂回主窗口是异步 RPC：补几次对齐，确保子窗口落在正确的视频区
+    if (store.engine === 'mpv') {
+      void nextTick(() => {
+        syncMpvRect()
+        window.setTimeout(syncMpvRect, 80)
+        window.setTimeout(syncMpvRect, 260)
+      })
+    }
+  }
+)
 
 /**
  * 子窗口显隐兜底巡检。
@@ -2357,6 +2406,24 @@ async function onPlay(): Promise<void> {
 function onStop(): void {
   if (videoEl.value) store.stop(videoEl.value)
 }
+
+/** 独立小窗开关：开着就返回大屏，否则把当前画面交棒给小窗 */
+async function onMiniToggle(): Promise<void> {
+  try {
+    if (store.miniActive) {
+      await store.exitMini({ restore: true, video: videoEl.value ?? undefined })
+      return
+    }
+    // 全屏容器里开小窗没有意义（主窗口仍占满整屏）：先退出全屏再交棒
+    if (document.fullscreenElement) await document.exitFullscreen()
+    await store.enterMini(videoEl.value ?? undefined)
+  } catch (e) {
+    store.pushLog('warn', `小窗切换失败：${(e as Error).message}`)
+  }
+}
+function onMiniReturn(): void {
+  void store.exitMini({ restore: true, video: videoEl.value ?? undefined })
+}
 function fmtTime(ts: number | string): string {
   return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false })
 }
@@ -2478,7 +2545,7 @@ function pct(x: number): string {
             mpv 是原生子窗口，DOM 浮层压不住它，所以该内核下不渲染。
           -->
           <div
-            v-if="(winMaximized || isFullscreen) && store.engine !== 'mpv'"
+            v-if="(winMaximized || isFullscreen) && store.engine !== 'mpv' && !store.miniActive"
             class="wc-top"
             :class="{ idle: fsIdle }"
             @pointerdown.stop
@@ -2490,7 +2557,16 @@ function pct(x: number): string {
             </p>
           </div>
 
-          <div class="wc-bar" :class="{ idle: fsIdle }" @pointerdown.stop @click.stop>
+          <div v-if="store.miniActive" class="mini-away">
+            <span class="ma-badge">小窗播放中</span>
+            <p class="ma-title">{{ store.miniTitle || playCtx?.title || '当前视频' }}</p>
+            <p class="ma-sub">
+              {{ store.miniPaused ? '已暂停' : '正在置顶小窗中播放' }} · 视频已在独立窗口中继续
+            </p>
+            <button class="ma-return" @click="onMiniReturn">返回大屏播放</button>
+          </div>
+
+          <div v-if="!store.miniActive" class="wc-bar" :class="{ idle: fsIdle }" @pointerdown.stop @click.stop>
             <div class="fs-bar-row">
               <div class="fs-transport">
                 <button
@@ -2714,6 +2790,27 @@ function pct(x: number): string {
                   </div>
                 </Transition>
               </div>
+              <button
+                class="fs-icon tip-end"
+                :disabled="!store.playing && !store.miniActive"
+                :data-tip="store.miniActive ? '返回大屏' : '小窗播放（置顶独立窗口）'"
+                :aria-label="store.miniActive ? '返回大屏' : '小窗播放'"
+                @click="onMiniToggle"
+              >
+                <svg class="ico-mini" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                  <rect
+                    x="1.6"
+                    y="2.6"
+                    width="12.8"
+                    height="10.8"
+                    rx="1.6"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.3"
+                  />
+                  <rect x="8.1" y="8.4" width="5" height="3.6" rx="0.9" fill="currentColor" />
+                </svg>
+              </button>
               <button
                 class="fs-icon tip-end"
                 :data-tip="fsAny ? '退出全屏（Esc）' : '全屏'"
@@ -3363,6 +3460,58 @@ video {
 .placeholder p.small {
   color: var(--text-faint);
   font-size: var(--fs-2xs);
+}
+
+/* 小窗播放中：视频区变成一块说明卡（真正的画面在置顶小窗里） */
+.mini-away {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 var(--sp-4);
+  text-align: center;
+  background: radial-gradient(120% 120% at 50% 0%, rgb(24 26 34 / 0.94), rgb(9 10 13 / 0.98));
+}
+.ma-badge {
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: var(--fs-2xs);
+  letter-spacing: 0.04em;
+}
+.ma-title {
+  max-width: min(84%, 560px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+}
+.ma-sub {
+  font-size: var(--fs-2xs);
+  color: var(--text-faint);
+}
+.ma-return {
+  margin-top: 4px;
+  min-height: 30px;
+  padding: 0 16px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.ma-return:hover {
+  background: color-mix(in srgb, var(--accent) 26%, transparent);
+  color: var(--text);
 }
 
 /* 无画面时的状态条：居中、不吃鼠标事件（不能挡原生控制条） */

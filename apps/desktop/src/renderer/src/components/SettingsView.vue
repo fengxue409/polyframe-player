@@ -1391,6 +1391,16 @@ async function onProbeAll(): Promise<void> {
               </div>
               <button class="about-btn" @click="openLogDir">打开日志目录</button>
             </div>
+            <div class="about-row">
+              <div class="about-text">
+                <p class="about-label">项目主页</p>
+                <p class="dim small">
+                  源码、更新日志与问题反馈都在 GitHub；遇到用不了的情况，欢迎去仓库提 issue。
+                </p>
+                <p class="about-path mono">{{ upd.projectUrl }}</p>
+              </div>
+              <button class="about-btn" @click="upd.openProject()">前往项目</button>
+            </div>
           </section>
         </section>
       </div>
