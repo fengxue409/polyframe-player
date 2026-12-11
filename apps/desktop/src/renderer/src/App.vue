@@ -16,6 +16,7 @@ import TasksView from './components/TasksView.vue'
 import LibraryView from './components/LibraryView.vue'
 import HistoryView from './components/HistoryView.vue'
 import SettingsView from './components/SettingsView.vue'
+import TitleBar from './components/TitleBar.vue'
 
 const store = usePlayerStore()
 const dm = useDanmakuStore()
@@ -48,28 +49,30 @@ function onDetailToast(msg: string) {
 <template>
   <AConfigProvider :locale="zhCN">
     <div class="app">
-      <SideNav />
-      <div class="main">
-        <div class="top-drag-strip" data-tauri-drag-region aria-hidden="true"></div>
-        <main class="content">
-          <!-- P53：首页/发现同属 route 'home'，按 homeTab 互斥；v-show 保活（轮播进度、搜索结果、弹层状态） -->
-          <HomeView v-show="store.route === 'home' && store.homeTab === 'reco'" />
-          <!-- 播放页 v-show 保活：切页不打断播放 / video 元素常驻 -->
-          <PlayerView v-show="store.route === 'player'" />
-          <!-- 解析页 v-show 保活：保留内嵌播放页与解析结果（切走再回来不重载） -->
-          <ParseView v-show="store.route === 'parse'" />
-          <!-- 网盘页 v-show 保活：保留目录位置/分页游标与账号表单 -->
-          <NetdiskView v-show="store.route === 'netdisk'" />
-          <!-- 磁力页 v-show 保活：保留输入与轮询状态 -->
-          <MagnetView v-show="store.route === 'magnet'" />
-          <!-- P53 发现页并入首页：侧栏不再有独立入口，由首页工具条「发现」标签进入 -->
-          <DiscoverView v-show="store.route === 'home' && store.homeTab === 'discover'" />
-          <TasksView v-if="store.route === 'tasks'" />
-          <LibraryView v-if="store.route === 'library'" />
-          <!-- 历史页 v-if：每次进来都重查，避免看到上一轮的旧列表 -->
-          <HistoryView v-if="store.route === 'history'" />
-          <SettingsView v-if="store.route === 'settings'" />
-        </main>
+      <TitleBar />
+      <div class="app-body">
+        <SideNav />
+        <div class="main">
+          <main class="content">
+            <!-- P53：首页/发现同属 route 'home'，按 homeTab 互斥；v-show 保活（轮播进度、搜索结果、弹层状态） -->
+            <HomeView v-show="store.route === 'home' && store.homeTab === 'reco'" />
+            <!-- 播放页 v-show 保活：切页不打断播放 / video 元素常驻 -->
+            <PlayerView v-show="store.route === 'player'" />
+            <!-- 解析页 v-show 保活：保留内嵌播放页与解析结果（切走再回来不重载） -->
+            <ParseView v-show="store.route === 'parse'" />
+            <!-- 网盘页 v-show 保活：保留目录位置/分页游标与账号表单 -->
+            <NetdiskView v-show="store.route === 'netdisk'" />
+            <!-- 磁力页 v-show 保活：保留输入与轮询状态 -->
+            <MagnetView v-show="store.route === 'magnet'" />
+            <!-- P53 发现页并入首页：侧栏不再有独立入口，由首页工具条「发现」标签进入 -->
+            <DiscoverView v-show="store.route === 'home' && store.homeTab === 'discover'" />
+            <TasksView v-if="store.route === 'tasks'" />
+            <LibraryView v-if="store.route === 'library'" />
+            <!-- 历史页 v-if：每次进来都重查，避免看到上一轮的旧列表 -->
+            <HistoryView v-if="store.route === 'history'" />
+            <SettingsView v-if="store.route === 'settings'" />
+          </main>
+        </div>
       </div>
 
       <!-- 影视详情弹层（全局单例）：首页/发现页点卡片就地弹出，不切页面 -->
@@ -591,6 +594,21 @@ select {
  */
 :root[data-theme='light'] select {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%234d5972' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+/*
+ * 下拉弹层里的每一行都是原生渲染的，尺寸/底色跟着 <select> 自己的计算样式走：
+ * select 为了放自绘箭头带了 26px 右内边距和一条 background-image，弹层就会
+ * 首项高度塌陷、箭头纹理被平铺成一片花纹（Windows/WebView2 上尤其明显）。
+ * 给 option 一套显式样式，切断从 select 继承下来的边距与背景。
+ */
+select option,
+select optgroup {
+  background-color: var(--panel-2);
+  background-image: none;
+  color: var(--text);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  padding: 6px 9px;
 }
 /* 勾选框/单选框是控件而非输入框：剥掉文本框的尺寸与底色 */
 input[type='checkbox'],
@@ -1129,20 +1147,23 @@ tbody tr:hover td {
 .app {
   height: 100vh;
   display: flex;
+  flex-direction: column;
   overflow: hidden;
   background: var(--bg);
 }
+/* 标题栏之下才是「侧栏 + 内容」的双栏，标题栏因此能横贯整窗 */
+.app-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
 .main {
   --content-padding-inline: var(--sp-6);
-  --top-drag-height: var(--sp-6);
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   background: radial-gradient(ellipse 75% 360px at 68% 0%, color-mix(in srgb, var(--accent) 5%, transparent), transparent);
-}
-.top-drag-strip {
-  flex: 0 0 var(--top-drag-height);
 }
 /* 全应用唯一的纵向滚动容器：任何视图内部都不再各自开滚动条 */
 .content {
@@ -1152,14 +1173,14 @@ tbody tr:hover td {
   /* 有无滚动条时都不抖宽度（切页不再横向跳动） */
   scrollbar-gutter: stable;
   overscroll-behavior: contain;
-  padding: 0 var(--content-padding-inline) var(--sp-6);
+  /* 顶部留白：标题栏紧贴着内容太挤，各页第一条工具条需要一段呼吸位 */
+  padding: var(--sp-4) var(--content-padding-inline) var(--sp-6);
 }
 
 /* 窄屏 / 移动端：收紧留白，给按钮和内容更多横向空间 */
 @media (max-width: 1000px) {
   .main {
     --content-padding-inline: var(--sp-3);
-    --top-drag-height: var(--sp-3);
   }
   .content {
     padding-bottom: var(--sp-5);

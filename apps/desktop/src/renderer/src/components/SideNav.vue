@@ -7,9 +7,7 @@ import {
 import { usePlayerStore, type AppRoute } from '../stores/player'
 import { useThemeStore } from '../stores/theme'
 import { useUpdateStore } from '../stores/update'
-import WindowControls from './WindowControls.vue'
 import UpdateFooter from './UpdateFooter.vue'
-import brandMark from '../assets/icon.png'
 
 const player = usePlayerStore()
 const theme = useThemeStore()
@@ -40,14 +38,6 @@ const groups = [
 
 <template>
   <aside class="sidebar">
-    <header class="sidebar-head" data-tauri-drag-region="deep">
-      <WindowControls />
-      <div class="brand">
-        <img class="brand-mark" :src="brandMark" alt="" draggable="false" />
-        <strong class="brand-text">PolyFrame <span>Player</span></strong>
-      </div>
-    </header>
-
     <nav class="nav-scroll" aria-label="主导航">
       <div v-for="group in groups" :key="group.title" class="nav-group">
         <p class="group-label">{{ group.title }}</p>
@@ -99,24 +89,8 @@ const groups = [
   border-right: 1px solid var(--line);
   background: var(--bg-nav);
 }
-.sidebar-head {
-  flex: none;
-  margin-inline: calc(-1 * var(--sidebar-padding-inline));
-  padding-inline: var(--sidebar-padding-inline);
-  user-select: none;
-}
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-height: 56px;
-  padding: 3px 8px 12px;
-  flex: none;
-}
-.brand-mark { width: 30px; height: 30px; flex: none; border-radius: 8px; }
-.brand-text { color: var(--text); font-size: 13px; font-weight: 650; white-space: nowrap; }
-.brand-text span { display: block; margin-top: 1px; color: var(--text-dim); font-size: 10px; font-weight: 500; }
-.nav-scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; }
+/* 品牌信息移到了标题栏，侧栏直接从导航开始 */
+.nav-scroll { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; padding-top: 12px; }
 .nav-group + .nav-group { margin-top: 17px; }
 .group-label { margin: 0 0 5px; padding-inline: 10px; color: var(--text-faint); font-size: 11px; letter-spacing: 0.05em; }
 .nav-item.arco-btn {

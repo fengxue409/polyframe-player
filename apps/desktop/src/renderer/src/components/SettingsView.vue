@@ -321,8 +321,11 @@ const prefetchCount = ref(3)
 const prefetchLoaded = ref(false)
 const prefetchSaving = ref(false)
 
-function applyPrefetch(cfg: { mode: string; count: number }): void {
+function applyPrefetch(cfg: { mode: string; count: number }, keepChoice = false): void {
   prefetchCount.value = cfg.count || 3
+  // 保存回执不覆盖用户刚选的档位：ahead + 3 集既可能是「后续 3 集」，也可能是
+  // 「自定义 3 集」，只能由用户的选择决定 —— 否则选「自定义集数」会立刻被弹回去。
+  if (keepChoice) return
   if (cfg.mode === 'off') prefetchChoice.value = 'off'
   else if (cfg.mode === 'all') prefetchChoice.value = 'all'
   else prefetchChoice.value = cfg.count === 3 ? 'three' : 'custom'
@@ -359,7 +362,7 @@ async function onSavePrefetch(): Promise<void> {
       mode,
       ...(count ? { count } : {})
     })) as { mode: string; count: number }
-    applyPrefetch(r)
+    applyPrefetch(r, true)
     store.pushLog('info', '剧集预缓存策略已保存（下一次起播/换集生效）')
   } catch (e) {
     store.pushLog('error', `保存预缓存策略失败：${(e as Error).message}`)
@@ -712,6 +715,7 @@ async function onProbeAll(): Promise<void> {
                       min="1"
                       max="50"
                       step="1"
+                      @change="onSavePrefetch"
                     />
                     <span class="unit">集</span>
                   </div>
@@ -909,6 +913,8 @@ async function onProbeAll(): Promise<void> {
                     </div>
                     <div class="row-control">
                       <input v-model="srcPolicy.offlineFallback" type="checkbox" />
+                      <!-- 占位单位宽度：让复选框与上面带单位的输入框右缘对齐 -->
+                      <span class="unit" aria-hidden="true"></span>
                     </div>
                   </div>
                 </div>
@@ -1557,7 +1563,7 @@ async function onProbeAll(): Promise<void> {
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--sp-4);
-  padding: 10px 0;
+  padding: 9px 0;
   border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
 }
 .row:first-child {
@@ -1597,12 +1603,24 @@ async function onProbeAll(): Promise<void> {
 .rows.two-col {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 var(--sp-5);
+  /* 两半之间留出呼吸位：左半的控件列贴着自己的右缘，不能让右半的标签顶上来 */
+  gap: 0 var(--sp-8);
+}
+.rows.two-col .row {
+  gap: var(--sp-3);
+  /* 控件槽定宽：左半与右半的输入框、复选框因此落在同一条竖线上 */
+  grid-template-columns: minmax(0, 1fr) 132px;
+}
+.rows.two-col .row-control {
+  min-width: 0;
 }
 .rows.two-col .row:nth-last-child(-n + 2) {
   border-bottom: none;
 }
 .unit {
+  flex: none;
+  /* 单位字数不一样（天 / MB / 分钟）：定宽后输入框右缘才能在整列上对齐 */
+  width: 2.4em;
   font-size: var(--fs-2xs);
   color: var(--text-faint);
 }
