@@ -1190,6 +1190,9 @@ const PLAYING_WINDOW_MS: i64 = 10 * 60 * 1000;
 const PREFETCH_MAX_ATTEMPTS: i64 = 3;
 /// P46 退避（秒）：60s / 5min / 15min
 const PREFETCH_BACKOFF_SECS: [i64; 3] = [60, 300, 900];
+/// 播放优先：播放任务还在出网时，预取 job 最多保留的并发分片数。
+/// 播放 4 路 + 预取 1 路，绝大部分带宽留给画面，预取仍以低速推进。
+const PREFETCH_PLAYBACK_SLOTS: usize = 1;
 /// last_played_at 落库限频
 const TOUCH_THROTTLE: Duration = Duration::from_secs(30);
 /// stream 模式窗口未开时 worker 等待间隔（等播放头推进）
@@ -2578,6 +2581,17 @@ impl TaskManager {
                 };
                 loop {
                     if !stop.running() { break; }
+                    // 播放优先：预取 job 给「正在播放」让路 —— 播放任务还在下载/回源时，
+                    // 本 job 只留 PREFETCH_PLAYBACK_SLOTS 路并发，其余连接让给画面；
+                    // 播放任务下完（读本地缓存）或停播后自动恢复全速。
+                    // 播放任务自己的 job 不受影响（它下载的就是用户正在看的画面）。
+                    let throttled = prefetch
+                        && match this.playback_network_state().await {
+                            Some((playing, needs_net)) => {
+                                prefetch_gives_way(&task_id, &playing, needs_net)
+                            }
+                            None => false,
+                        };
                     enum Pick {
                         Seg(u64),
                         /// IDM 认领块（MP4）：逐片下载 [next, stop_at)
@@ -2597,7 +2611,15 @@ impl TaskManager {
                             // P6 IDM 动态分段（DESIGN §4.2）：空闲 worker 把最大剩余
                             // 连续块对半分认领前半段，逐片走既有换源/重试管线；
                             // todo 无可认领时窃取最大在途块的剩余段（对半分接管）。
-                            if let Some((a, b)) = largest_window_run(&todo, anchor, mode, live) {
+                            // 让路时最多只保留 1 个认领块（= 1 路连接），其余 worker 等待。
+                            let drained = todo.is_empty() && inflight.is_empty();
+                            let at_cap = throttled && !drained && {
+                                let claims = sched.claims.lock().unwrap_or_else(|p| p.into_inner());
+                                claims.len() >= PREFETCH_PLAYBACK_SLOTS
+                            };
+                            if at_cap {
+                                Pick::Wait
+                            } else if let Some((a, b)) = largest_window_run(&todo, anchor, mode, live) {
                                 let mid = if b - a > 1 { a + (b - a + 1) / 2 } else { b };
                                 for s in a..mid {
                                     todo.remove(&s);
@@ -2623,6 +2645,9 @@ impl TaskManager {
                             } else {
                                 Pick::Wait
                             }
+                        } else if throttled && inflight.len() >= PREFETCH_PLAYBACK_SLOTS {
+                            // 让路：预取同时只跑 1 片，其余 worker 等待（播放任务优先）
+                            Pick::Wait
                         } else {
                             let next = todo
                                 .iter()
@@ -3377,6 +3402,19 @@ impl TaskManager {
         })
     }
 
+    /// 当前播放任务及它是否仍需出网带宽（预取让路的判据）：
+    /// · None = 桌面端已停播（selection 为空）；
+    /// · Some((id, true)) = 播放任务还在下载或 online 回源，带宽要留给它；
+    /// · Some((id, false)) = 播放任务已下完，读的是本地缓存，带宽可全给预取。
+    async fn playback_network_state(&self) -> Option<(String, bool)> {
+        let id = {
+            let playback = self.playback.lock().await;
+            playback.task_id.as_deref().filter(|id| !id.is_empty())?.to_string()
+        };
+        let needs = self.cache_mode_of(&id).await == CacheMode::Online || self.job_running(&id).await;
+        Some((id, needs))
+    }
+
     pub async fn set_playback_task(self: &Arc<Self>, task_id: &str) {
         let _schedule = self.prefetch_schedule.lock().await;
         let prior = {
@@ -4058,6 +4096,12 @@ fn in_schedule_window(seq: u64, anchor: Option<u64>, mode: CacheMode, live: bool
     }
 }
 
+/// 预取是否给「正在播放」让路：只有另一个任务在播、且它仍要出网时才让路。
+/// 播放任务自己的 job 永不让路 —— 它下载的就是用户正在看的画面。
+fn prefetch_gives_way(job_task: &str, playing_task: &str, playing_needs_network: bool) -> bool {
+    playing_needs_network && playing_task != job_task
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4232,6 +4276,18 @@ mod tests {
         // live 不影响 stream/online 语义
         assert!(in_schedule_window(114, Some(100), CacheMode::Stream, true));
         assert!(!in_schedule_window(0, None, CacheMode::Online, true));
+    }
+
+    #[test]
+    fn prefetch_yields_only_to_another_playing_task() {
+        // 播放任务还在出网 + 本 job 是另一集的预取 → 让路
+        assert!(prefetch_gives_way("task-ep4", "task-ep3", true));
+        // 播放任务已下完（读本地缓存）→ 不让路，预取全速
+        assert!(!prefetch_gives_way("task-ep4", "task-ep3", false));
+        // 本 job 就是播放任务自己 → 永不让路（它下载的就是画面）
+        assert!(!prefetch_gives_way("task-ep3", "task-ep3", true));
+        // 没有播放任务（None 分支不调用，防御性语义：空 id 不等于在播）
+        assert!(!prefetch_gives_way("task-ep4", "", false));
     }
 
     #[test]

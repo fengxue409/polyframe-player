@@ -9,8 +9,11 @@
  * 每组一行卡片。缩略图按 16:9 而非海报的 2:3 —— 历史是视频语义（进度、集数、
  * 时刻），横版才能在同样高度里多放两排，也更接近"播放器"而非"片库"。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { PlayHistoryItem } from '@polyframe/shared'
+import { IconCopy, IconMinusCircle, IconPlayArrow, IconStar } from '@arco-design/web-vue/es/icon'
+import CardContextMenu, { type CardMenuAction } from './CardContextMenu.vue'
+import { cardFromHistory, favoriteByTitle } from '../lib/card-actions'
 import { useCatalogStore } from '../stores/catalog'
 import { historyDone, historyPct, useHistoryStore } from '../stores/history'
 import { usePlayerStore } from '../stores/player'
@@ -116,6 +119,114 @@ async function onClear(): Promise<void> {
   await history.clearAll()
 }
 
+// ---- 统一右键菜单（与首页同一组件、同一套条目） ----
+const toast = ref('')
+let toastTimer: number | null = null
+function notify(message: string): void {
+  toast.value = message
+  if (toastTimer !== null) window.clearTimeout(toastTimer)
+  toastTimer = window.setTimeout(() => (toast.value = ''), 2400)
+}
+
+const favBusy = ref('')
+function isFav(it: PlayHistoryItem): boolean {
+  return !!favoriteByTitle(catalog.favorites, it.title)
+}
+
+async function toggleFav(it: PlayHistoryItem): Promise<void> {
+  if (favBusy.value) return
+  favBusy.value = it.key
+  try {
+    const hit = favoriteByTitle(catalog.favorites, it.title)
+    if (hit) {
+      await catalog.removeFavorite(hit.id)
+      notify(`已取消收藏「${it.title}」`)
+    } else {
+      const synth = cardFromHistory(it)
+      if (!synth) {
+        notify('这条记录缺少片源信息，无法收藏')
+        return
+      }
+      await catalog.addFavorite({ card: synth })
+      notify(`已收藏「${it.title}」，可在首页「收藏」查看`)
+    }
+  } catch (e) {
+    notify(`收藏失败：${(e as Error).message}`)
+  } finally {
+    favBusy.value = ''
+  }
+}
+
+const ctxMenu = ref<{ title: string; subtitle: string; items: CardMenuAction[]; x: number; y: number } | null>(
+  null
+)
+let ctxItem: PlayHistoryItem | null = null
+let ctxAnchor: HTMLElement | null = null
+
+function menuItems(it: PlayHistoryItem): CardMenuAction[] {
+  return [
+    { key: 'resume', label: '继续播放', icon: IconPlayArrow },
+    { key: 'fav', label: isFav(it) ? '取消收藏' : '收藏', icon: IconStar },
+    { key: 'copy', label: '复制片名', icon: IconCopy },
+    { key: 'divider', label: '', divider: true },
+    { key: 'remove', label: '从历史中删除', icon: IconMinusCircle, danger: true }
+  ]
+}
+
+function openCtxMenu(it: PlayHistoryItem, anchor: HTMLElement, x: number, y: number): void {
+  ctxItem = it
+  ctxAnchor = anchor
+  ctxMenu.value = {
+    title: it.title,
+    subtitle: it.episodeName || it.siteName || '',
+    items: menuItems(it),
+    x,
+    y
+  }
+}
+
+function onItemContext(event: MouseEvent, it: PlayHistoryItem): void {
+  openCtxMenu(it, event.currentTarget as HTMLElement, event.clientX, event.clientY)
+}
+
+/** 菜单键 / Shift+F10 */
+function onItemKeyMenu(event: KeyboardEvent, it: PlayHistoryItem): void {
+  if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
+  event.preventDefault()
+  const anchor = event.currentTarget as HTMLElement
+  const rect = anchor.getBoundingClientRect()
+  openCtxMenu(it, anchor, rect.left + 12, rect.top + 12)
+}
+
+function closeCtxMenu(restoreFocus = false): void {
+  const anchor = ctxAnchor
+  ctxItem = null
+  ctxAnchor = null
+  ctxMenu.value = null
+  if (restoreFocus) anchor?.focus({ preventScroll: true })
+}
+
+async function selectCtxAction(key: string): Promise<void> {
+  const it = ctxItem
+  closeCtxMenu(true)
+  if (!it) return
+  if (key === 'resume') await resume(it)
+  else if (key === 'fav') await toggleFav(it)
+  else if (key === 'remove') await onRemove(it)
+  else if (key === 'copy') {
+    try {
+      await navigator.clipboard.writeText(it.title)
+      notify(`已复制片名「${it.title}」`)
+    } catch {
+      notify('复制失败：剪贴板不可用')
+    }
+  }
+}
+
+onBeforeUnmount(() => {
+  if (toastTimer !== null) window.clearTimeout(toastTimer)
+})
+
 onMounted(() => {
   void history.refresh()
 })
@@ -154,8 +265,8 @@ onMounted(() => {
     <div v-else-if="!history.items.length" class="card empty">
       <div class="empty-ico">🕘</div>
       <div class="empty-title">还没有播放记录</div>
-      <div class="empty-sub">在首页、发现页或媒体库点开任意影片，看过之后就会出现在这里，下次直接从上次的位置继续。</div>
-      <button class="btn primary sm" @click="store.goDiscover()">去发现页看看</button>
+      <div class="empty-sub">在首页点开任意影片，看过之后就会出现在这里，下次直接从上次的位置继续。</div>
+      <button class="btn primary sm" @click="store.go('home')">去首页看看</button>
     </div>
 
     <div v-else class="hist-groups">
@@ -178,6 +289,8 @@ onMounted(() => {
             @click="resume(it)"
             @keydown.enter.prevent="resume(it)"
             @keydown.space.prevent="resume(it)"
+            @keydown="onItemKeyMenu($event, it)"
+            @contextmenu.prevent="onItemContext($event, it)"
           >
             <div class="thumb">
               <img v-if="it.poster" :src="catalog.posterUrl(it.poster)" loading="lazy" alt="" />
@@ -224,6 +337,18 @@ onMounted(() => {
         {{ history.loading ? '加载中…' : `加载更多（还有 ${history.total - history.items.length} 条）` }}
       </button>
     </div>
+    <CardContextMenu
+      v-if="ctxMenu"
+      :title="ctxMenu.title"
+      :subtitle="ctxMenu.subtitle"
+      :items="ctxMenu.items"
+      :x="ctxMenu.x"
+      :y="ctxMenu.y"
+      @select="selectCtxAction"
+      @close="closeCtxMenu"
+    />
+
+    <div v-if="toast" class="toast">{{ toast }}</div>
   </div>
 </template>
 

@@ -105,13 +105,25 @@ async fn after_metadata(
             .set_magnet_status(id, "error", Some("种子里没有文件"));
         return;
     }
-    let picked = only.unwrap_or_else(|| {
-        files
-            .iter()
-            .find(|f| f.is_video)
-            .map(|f| f.index)
-            .unwrap_or(0)
-    });
+    let picked = only
+        // 恢复/重挂进度时保留用户已选集：否则 resume 会把手动选的集数顶回自动挑片
+        .or_else(|| {
+            engine
+                .store()
+                .get_magnet_task(id)
+                .ok()
+                .flatten()
+                .and_then(|r| r.file_index)
+                .map(|i| i as usize)
+                .filter(|i| files.iter().any(|f| f.index == *i))
+        })
+        .unwrap_or_else(|| {
+            files
+                .iter()
+                .find(|f| f.is_video)
+                .map(|f| f.index)
+                .unwrap_or(0)
+        });
     let picked_file = files.iter().find(|f| f.index == picked);
     let files_json = serde_json::to_string(&files).unwrap_or_else(|_| "[]".into());
 
@@ -332,6 +344,13 @@ async fn select(params: &Value, engine: &Arc<TaskManager>) -> Result<Value, (i32
         .store()
         .set_magnet_selection(id, idx as i64, &picked.name, picked.len as i64, &path)
         .map_err(|e| (-32000, e))?;
+    // 换集后必须重新回到「下载中」：完成态的任务原先已停止进度轮询，
+    // 不重置状态会让 magnet.play 在新一集尚未落盘时放行（读到不完整数据）。
+    // 暂停态保持暂停，resume 时会沿用这里写入的选集（after_metadata 不再自动挑片）。
+    if row.status == "done" {
+        let _ = engine.store().set_magnet_status(id, "downloading", None);
+        spawn_progress(rt.clone(), engine.clone(), id.to_string(), handle, Some(idx));
+    }
     let row = load_row(engine, id)?;
     Ok(json!({ "task": task_view(&row) }))
 }

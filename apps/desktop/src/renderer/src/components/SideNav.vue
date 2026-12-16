@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Button as AButton } from '@arco-design/web-vue'
 import {
-  IconApps, IconDashboard, IconDesktop, IconFileVideo, IconFolder,
+  IconApps, IconDashboard, IconDesktop, IconFileVideo,
   IconHistory, IconLink, IconList, IconMoon, IconSettings, IconSun
 } from '@arco-design/web-vue/es/icon'
 import { usePlayerStore, type AppRoute } from '../stores/player'
@@ -20,8 +20,7 @@ const groups = [
     items: [
       { route: 'home', label: '首页', icon: IconApps },
       { route: 'player', label: '播放', icon: IconFileVideo },
-      { route: 'history', label: '历史', icon: IconHistory },
-      { route: 'library', label: '媒体库', icon: IconFolder }
+      { route: 'history', label: '历史', icon: IconHistory }
     ]
   },
   {

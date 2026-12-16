@@ -14,7 +14,7 @@ import { createServer } from './apps/desktop/node_modules/vite/dist/node/index.j
 const ROOT = fileURLToPath(new URL('.', import.meta.url))
 const OUT_DIR = path.join(ROOT, '.screenshots/ui')
 const THEME = process.env.PF_THEME === 'light' ? 'light' : 'dark'
-const ROUTES = ['home', 'discover', 'player', 'parse', 'netdisk', 'magnet', 'library', 'history', 'tasks', 'settings']
+const ROUTES = ['home', 'player', 'parse', 'netdisk', 'magnet', 'history', 'tasks', 'settings']
 const size = process.argv.find((arg) => /^[0-9]+x[0-9]+$/.test(arg))
 const VIEWPORTS = size ? [size.split('x').map(Number)] : [[1440, 900], [820, 620]]
 

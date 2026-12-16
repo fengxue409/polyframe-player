@@ -70,7 +70,7 @@ export function toPlainParams(params: unknown): unknown {
   }
 }
 
-/** P5 视图路由（App 壳切换，无 vue-router 依赖）；P7 增发现页；P8 增首页；P53 发现并入首页（homeTab） */
+/** P5 视图路由（App 壳切换，无 vue-router 依赖）；P8 增首页；P53 发现并入首页；收藏也收进首页，媒体库页已移除 */
 export type AppRoute =
   | 'home'
   | 'player'
@@ -79,7 +79,6 @@ export type AppRoute =
   | 'netdisk'
   | 'magnet'
   | 'tasks'
-  | 'library'
   | 'settings'
 
 /** P5：从 URL 派生任务标题（文件名 / 主机名） */
@@ -199,8 +198,6 @@ export const usePlayerStore = defineStore('player', {
     playbackRate: 1,
     // ---- P5 产品化：视图路由 + 跨页播放调度 ----
     route: 'home' as AppRoute,
-    /** P53 首页页内标签：reco = 片库/收藏（HomeView），discover = 发现（DiscoverView，并入首页） */
-    homeTab: 'reco' as 'reco' | 'discover',
     /** 媒体库/任务页点「播放」后置位，PlayerView 挂到 video 元素后消费 */
     pendingPlay: false,
     /**
@@ -407,12 +404,6 @@ export const usePlayerStore = defineStore('player', {
 
     go(route: AppRoute) {
       this.route = route
-    },
-
-    /** P53：原「去发现页」入口 —— 发现已并入首页，落到首页的发现标签 */
-    goDiscover() {
-      this.route = 'home'
-      this.homeTab = 'discover'
     },
 
     saveUiPrefs() {

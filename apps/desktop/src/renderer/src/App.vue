@@ -9,11 +9,9 @@ import PlayerView from './components/PlayerView.vue'
 import ParseView from './components/ParseView.vue'
 import NetdiskView from './components/NetdiskView.vue'
 import MagnetView from './components/MagnetView.vue'
-import DiscoverView from './components/DiscoverView.vue'
 import HomeView from './components/HomeView.vue'
 import CatalogDetailModal from './components/CatalogDetailModal.vue'
 import TasksView from './components/TasksView.vue'
-import LibraryView from './components/LibraryView.vue'
 import HistoryView from './components/HistoryView.vue'
 import SettingsView from './components/SettingsView.vue'
 import TitleBar from './components/TitleBar.vue'
@@ -54,8 +52,8 @@ function onDetailToast(msg: string) {
         <SideNav />
         <div class="main">
           <main class="content">
-            <!-- P53：首页/发现同属 route 'home'，按 homeTab 互斥；v-show 保活（轮播进度、搜索结果、弹层状态） -->
-            <HomeView v-show="store.route === 'home' && store.homeTab === 'reco'" />
+            <!-- 首页已合并「发现」：在线搜索、分类浏览都在 HomeView 内，不再单独一页 -->
+            <HomeView v-show="store.route === 'home'" />
             <!-- 播放页 v-show 保活：切页不打断播放 / video 元素常驻 -->
             <PlayerView v-show="store.route === 'player'" />
             <!-- 解析页 v-show 保活：保留内嵌播放页与解析结果（切走再回来不重载） -->
@@ -64,10 +62,7 @@ function onDetailToast(msg: string) {
             <NetdiskView v-show="store.route === 'netdisk'" />
             <!-- 磁力页 v-show 保活：保留输入与轮询状态 -->
             <MagnetView v-show="store.route === 'magnet'" />
-            <!-- P53 发现页并入首页：侧栏不再有独立入口，由首页工具条「发现」标签进入 -->
-            <DiscoverView v-show="store.route === 'home' && store.homeTab === 'discover'" />
             <TasksView v-if="store.route === 'tasks'" />
-            <LibraryView v-if="store.route === 'library'" />
             <!-- 历史页 v-if：每次进来都重查，避免看到上一轮的旧列表 -->
             <HistoryView v-if="store.route === 'history'" />
             <SettingsView v-if="store.route === 'settings'" />
@@ -190,7 +185,7 @@ function onDetailToast(msg: string) {
   --z-mask: 60;
   --z-toast: 90;
 
-  /* 共享尺寸：卡片最小宽度（首页/发现/媒体库同一密度） */
+  /* 共享尺寸：卡片最小宽度（首页/任务页同一密度） */
   --pf-card-min: 190px;
 
   /*

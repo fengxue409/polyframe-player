@@ -11,7 +11,9 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Button as AButton, Input as AInput } from '@arco-design/web-vue'
-import { IconMinusCircle, IconPlayArrow, IconRefresh, IconSearch } from '@arco-design/web-vue/es/icon'
+import { IconCopy, IconInfoCircle, IconMinusCircle, IconPlayArrow, IconRefresh, IconSearch, IconStar } from '@arco-design/web-vue/es/icon'
+import CardContextMenu, { type CardMenuAction } from './CardContextMenu.vue'
+import { cardFromHistory, favoriteByTitle } from '../lib/card-actions'
 import { RpcMethod, type CatalogCard, type CatalogStats, type Favorite, type PlayHistoryItem } from '@polyframe/shared'
 import { usePlayerStore } from '../stores/player'
 import { mergeCards, readHomeCache, useCatalogStore, writeHomeCache } from '../stores/catalog'
@@ -111,6 +113,28 @@ function clearAll() {
   void load()
 }
 
+/**
+ * 退出搜索，回到浏览列表（筛选与排序保留）。
+ * 搜索态必须有一条明确的退路：结果栏按钮、清空输入、Esc、再点一次「片库」都走这里，
+ * 否则用户会卡在搜索结果里 —— 清空关键词后列表仍来自 searchCards 的旧结果。
+ */
+function exitSearch() {
+  if (!searchCards.value && !query.value) return
+  query.value = ''
+  searchCards.value = null
+  stats.value = null
+  void load()
+}
+
+/** 工具条刷新：搜索态重跑同一次搜索，浏览态重拉当前条件 */
+function refresh() {
+  if (query.value.trim() && view.value === 'library') {
+    void doSearch()
+    return
+  }
+  void load()
+}
+
 function pickSort(s: SortKey) {
   filters.sort = s
   // 排序要回源：内核是在**排序后**才截断到 60 条，客户端只重排这 60 条会让
@@ -120,8 +144,11 @@ function pickSort(s: SortKey) {
 }
 
 function switchView(v: 'library' | 'favorites') {
-  player.homeTab = 'reco'
-  if (view.value === v) return
+  if (view.value === v) {
+    // 已经在这个标签上：再点一次当作「回到这个标签的默认列表」，用来退出搜索
+    exitSearch()
+    return
+  }
   view.value = v
   query.value = ''
   searchCards.value = null
@@ -157,7 +184,7 @@ interface HomeCard {
   score?: number
   /** 真实卡片：交给起播链路 */
   raw?: CatalogCard
-  /** 收藏卡片：跳媒体库 */
+  /** 收藏卡片：直接播放该收藏的首个片源 */
   favId?: string
   /** demo 卡片：直连起播 */
   demo?: VideoItem
@@ -352,8 +379,11 @@ async function loadMore() {
 async function doSearch() {
   const q = query.value.trim()
   if (!q) {
-    searchCards.value = null
-    notify('已回到浏览模式')
+    // 空关键词提交 = 退出搜索；直接清 searchCards 会让列表变空（搜索时 realCards 已被清）
+    if (searchCards.value) {
+      exitSearch()
+      notify('已回到浏览模式')
+    }
     return
   }
   query.value = q
@@ -421,7 +451,8 @@ const list = computed<HomeCard[]>(() => {
 })
 
 const secTitle = computed(() => {
-  if (query.value) return `「${query.value}」的搜索结果`
+  // 标题以「真的有搜索结果」为准：只输入没提交时不能谎称这是搜索结果
+  if (searchCards.value) return `「${query.value}」的搜索结果`
   if (view.value === 'favorites') return '我的收藏'
   return describeFilters(filters)
 })
@@ -477,7 +508,7 @@ const emptyText = computed(() => {
   }
   if (hint.value) return hint.value
   if (failures.value.length) {
-    return `启用的源站暂未返回数据（${failures.value.length} 个源站失败），可在发现页同步预设库后重试`
+    return `启用的源站暂未返回数据（${failures.value.length} 个源站失败），可在设置 → 内容源里同步预设库后重试`
   }
   return '这些条件下没有内容，试试放宽条件'
 })
@@ -533,96 +564,125 @@ async function resumeItem(it: PlayHistoryItem, restart = false): Promise<void> {
   }
 }
 
-const continueMenu = ref<{ card: ContinueCard; left: number; top: number; positioned: boolean } | null>(null)
-const continueMenuEl = ref<HTMLElement | null>(null)
-let continueMenuAnchor: HTMLElement | null = null
+// ---------- 统一右键菜单：首页所有影视卡共用一套条目与交互 ----------
+// 从前「继续观看」和「海报卡」各写了一套菜单（定位/键盘/关闭逻辑重复），
+// 现在统一走 CardContextMenu：条目按卡片类型组装，动作按 key 分发。
+type CtxTarget =
+  | { kind: 'poster'; card: HomeCard }
+  | { kind: 'continue'; card: ContinueCard }
 
-async function openContinueMenu(card: ContinueCard, anchor: HTMLElement, x: number, y: number): Promise<void> {
-  continueMenuAnchor = anchor
-  continueMenu.value = { card, left: x, top: y, positioned: false }
-  const menu = continueMenu.value
-  await nextTick()
-  const el = continueMenuEl.value
-  if (continueMenu.value !== menu || !el) return
-  const inset = 8
-  menu.left = Math.max(inset, Math.min(x, window.innerWidth - el.offsetWidth - inset))
-  menu.top = Math.max(inset, Math.min(y, window.innerHeight - el.offsetHeight - inset))
-  menu.positioned = true
-  await nextTick()
-  if (continueMenu.value === menu) el.querySelector('button')?.focus({ preventScroll: true })
+const ctxMenu = ref<{ title: string; subtitle: string; items: CardMenuAction[]; x: number; y: number } | null>(
+  null
+)
+let ctxTarget: CtxTarget | null = null
+let ctxAnchor: HTMLElement | null = null
+const ctxOpenKey = ref('')
+
+function ctxItemsFor(target: CtxTarget): CardMenuAction[] {
+  if (target.kind === 'poster') {
+    const v = target.card
+    const items: CardMenuAction[] = [
+      { key: 'play', label: v.favId ? '播放该片' : '播放', icon: IconPlayArrow },
+      { key: 'fav', label: isFavCard(v) ? '取消收藏' : '收藏', icon: IconStar }
+    ]
+    if (!v.favId) items.push({ key: 'detail', label: '查看详情与全部片源', icon: IconInfoCircle })
+    items.push({ key: 'divider', label: '', divider: true })
+    items.push({ key: 'copy', label: '复制片名', icon: IconCopy })
+    return items
+  }
+  const card = target.card
+  return [
+    { key: 'resume', label: '继续播放', icon: IconPlayArrow },
+    { key: 'restart', label: '从本集开头播放', icon: IconRefresh },
+    { key: 'fav', label: isContinueFav(card) ? '取消收藏' : '收藏', icon: IconStar },
+    { key: 'divider', label: '', divider: true },
+    { key: 'dismiss', label: '从继续观看移除', icon: IconMinusCircle }
+  ]
+}
+
+function openCtxMenu(target: CtxTarget, anchor: HTMLElement, x: number, y: number): void {
+  ctxTarget = target
+  ctxAnchor = anchor
+  ctxOpenKey.value = target.kind === 'continue' ? target.card.item.key : target.card.key
+  ctxMenu.value = {
+    title: target.card.title,
+    subtitle: target.kind === 'poster' ? target.card.channel : target.card.episodeName,
+    items: ctxItemsFor(target),
+    x,
+    y
+  }
 }
 
 function onContinueContext(event: MouseEvent, card: ContinueCard): void {
-  void openContinueMenu(card, event.currentTarget as HTMLElement, event.clientX, event.clientY)
+  openCtxMenu({ kind: 'continue', card }, event.currentTarget as HTMLElement, event.clientX, event.clientY)
 }
 
-function onContinueCardKey(event: KeyboardEvent, card: ContinueCard): void {
+function onCardContext(event: MouseEvent, card: HomeCard): void {
+  // 演示卡片没有真实源站：收藏/详情都无从发起，保留原生行为
+  if (!card.raw && !card.favId) return
+  openCtxMenu({ kind: 'poster', card }, event.currentTarget as HTMLElement, event.clientX, event.clientY)
+}
+
+/** 菜单键 / Shift+F10：键盘也能开到同一份菜单 */
+function onCardKeyMenu(event: KeyboardEvent, target: CtxTarget): void {
   if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
   event.preventDefault()
   const anchor = event.currentTarget as HTMLElement
-  const bounds = anchor.getBoundingClientRect()
-  void openContinueMenu(card, anchor, bounds.left + 12, bounds.top + 12)
+  const rect = anchor.getBoundingClientRect()
+  openCtxMenu(target, anchor, rect.left + 12, rect.top + 12)
 }
 
-function closeContinueMenu(restoreFocus = false): void {
-  const anchor = continueMenuAnchor
-  continueMenuAnchor = null
-  continueMenu.value = null
+function closeCtxMenu(restoreFocus = false): void {
+  const anchor = ctxAnchor
+  ctxTarget = null
+  ctxAnchor = null
+  ctxOpenKey.value = ''
+  ctxMenu.value = null
   if (restoreFocus) anchor?.focus({ preventScroll: true })
 }
 
-function onContinuePointerDown(event: PointerEvent): void {
-  if (continueMenu.value && !continueMenuEl.value?.contains(event.target as Node)) closeContinueMenu()
+async function copyTitle(title: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(title)
+    notify(`已复制片名「${title}」`)
+  } catch {
+    notify('复制失败：剪贴板不可用')
+  }
 }
 
-function onContinueMenuFocusOut(event: FocusEvent): void {
-  if (event.relatedTarget && !continueMenuEl.value?.contains(event.relatedTarget as Node)) closeContinueMenu()
-}
-
-function onContinueMenuKey(event: KeyboardEvent): void {
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    event.stopPropagation()
-    closeContinueMenu(true)
+async function selectCtxAction(key: string): Promise<void> {
+  const target = ctxTarget
+  closeCtxMenu(true)
+  if (!target) return
+  if (target.kind === 'poster') {
+    const v = target.card
+    if (key === 'play') await openCard(v)
+    else if (key === 'fav') await toggleFav(v)
+    else if (key === 'detail') {
+      if (v.raw) await catalog.openCardDetail(v.raw).catch((e) => notify((e as Error).message))
+    } else if (key === 'copy') await copyTitle(v.title)
     return
   }
-  if (event.key === 'Tab') {
-    closeContinueMenu(true)
-    return
-  }
-  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
-  const buttons = Array.from(continueMenuEl.value?.querySelectorAll('button') ?? [])
-  if (!buttons.length) return
-  const current = buttons.findIndex((button) => button === document.activeElement)
-  const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
-    : (current + (event.key === 'ArrowUp' ? -1 : 1) + buttons.length) % buttons.length
-  event.preventDefault()
-  buttons[next]?.focus({ preventScroll: true })
-}
-
-async function selectContinueAction(action: 'resume' | 'restart' | 'dismiss'): Promise<void> {
-  const card = continueMenu.value?.card
-  const anchor = continueMenuAnchor
-  if (!card) return
-  closeContinueMenu(action !== 'dismiss')
-  if (action === 'dismiss') {
-    const nextCard = anchor?.nextElementSibling ?? anchor?.previousElementSibling
+  const card = target.card
+  if (key === 'resume') await resumeItem(card.item)
+  else if (key === 'restart') await resumeItem(card.item, true)
+  else if (key === 'fav') await toggleContinueFav(card)
+  else if (key === 'dismiss') {
     history.dismissFromContinue(card.historyKeys)
     notify('已从继续观看移除')
-    await nextTick()
-    if (nextCard instanceof HTMLElement) nextCard.focus({ preventScroll: true })
-    return
   }
-  await resumeItem(card.item, action === 'restart')
 }
 
-function closeContinueMenuOnLayoutChange(): void {
-  if (continueMenu.value) closeContinueMenu()
-}
-watch([() => player.route, () => player.homeTab], closeContinueMenuOnLayoutChange)
+watch(() => player.route, () => closeCtxMenu())
 watch(continueItems, (cards) => {
-  const active = continueMenu.value?.card.item.key
-  if (active && !cards.some(({ item }) => item.key === active)) closeContinueMenu()
+  const target = ctxTarget
+  if (target?.kind !== 'continue') return
+  if (!cards.some(({ item }) => item.key === target.card.item.key)) closeCtxMenu()
+})
+// 手动把关键词删空（没按搜索键/清空按钮）也要真的回到浏览，
+// 否则列表仍显示旧搜索结果，而结果栏标题已经变回浏览态，像是点了没反应
+watch(query, (v) => {
+  if (!v.trim() && searchCards.value) exitSearch()
 })
 
 /**
@@ -705,8 +765,7 @@ async function openCard(card: HomeCard) {
     return
   }
   if (card.favId) {
-    player.go('library')
-    notify('到媒体库选择片源播放')
+    await playFavoriteCard(card.favId)
     return
   }
   if (card.demo && !playingKey.value) {
@@ -753,7 +812,8 @@ interface Banner {
 const banners = computed<Banner[]>(() => {
   if (dataMode.value === 'real') {
     const src = bannerCards.value.length ? bannerCards.value : realCards.value
-    return src.slice(0, 4).map((c) => {
+    // 今日热门取前 10 部：轮播是首页唯一的「榜单」入口，只放 4 部撑不起这个位置
+    return src.slice(0, 10).map((c) => {
       const card = mapReal(c)
       return {
         key: card.key,
@@ -781,13 +841,185 @@ function onBannerImgErr(e: Event) {
   ;(e.target as HTMLImageElement).style.display = 'none'
 }
 
-const slideIdx = ref(0)
-let slideTimer: ReturnType<typeof setInterval> | null = null
+// ---------- 推荐位信息：当前这部的评分 / 简介 / 主创 ----------
+//
+// 列表接口只带评分与热度，简介、主演只在详情接口里。按「当前这张」懒加载并缓存：
+// 轮播切到新片才发一次请求，同一部来回切不重复打源站；失败只让简介退化为「暂无」，
+// 不影响轮播与起播。
+interface HeroInfo {
+  loading: boolean
+  intro: string
+  actor: string
+  director: string
+}
+const heroInfos = ref<Record<string, HeroInfo>>({})
+/** 每张卡片各取各的信息：简介卡跟着这张一起滑动，所以按卡片取而不是按「当前索引」 */
+function infoOf(card: HomeCard): HeroInfo | undefined {
+  return card.raw ? heroInfos.value[card.raw.key] : undefined
+}
+function introOf(card: HomeCard): string {
+  return infoOf(card)?.intro ?? ''
+}
+function actorOf(card: HomeCard): string {
+  return infoOf(card)?.actor ?? ''
+}
+function directorOf(card: HomeCard): string {
+  return infoOf(card)?.director ?? ''
+}
+/** 主评分：豆瓣优先，其次站内，最后 TMDB 人气分（无评分不显示，不能当 0 分） */
+function scoreOf(card: HomeCard): number {
+  const raw = card.raw
+  return raw ? raw.score ?? raw.siteScore ?? raw.tmdb?.rating ?? 0 : 0
+}
+function scoreLabelOf(card: HomeCard): string {
+  const raw = card.raw
+  if (!raw) return ''
+  return raw.score ? '豆瓣' : raw.siteScore ? '站内' : 'TMDB'
+}
 
-function goSlide(i: number) {
+/** 采集站简介常带 HTML：剥标签 + 还原实体 + 压缩空白（与详情弹层同款） */
+function cleanIntro(raw: string): string {
+  if (!raw) return ''
+  const text = raw
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li)>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;|&#0?39;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n: string) => String.fromCodePoint(Number(n)))
+    .replace(/&amp;/gi, '&')
+  return text.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
+}
+
+async function ensureHeroInfo(card?: HomeCard): Promise<void> {
+  const raw = card?.raw
+  const entry = raw?.entries?.[0]
+  if (dataMode.value !== 'real' || !raw || !entry) return
+  if (heroInfos.value[raw.key]) return
+  heroInfos.value = { ...heroInfos.value, [raw.key]: { loading: true, intro: '', actor: '', director: '' } }
+  let detail: { content?: string; actor?: string; director?: string } | null = null
+  try {
+    detail = await catalog.fetchDetail(entry.api, entry.vodId, entry.sourceId)
+  } catch {
+    /* 简介失败不影响轮播：下面按空信息收尾，UI 显示「暂无简介」 */
+  }
+  heroInfos.value = {
+    ...heroInfos.value,
+    [raw.key]: {
+      loading: false,
+      intro: cleanIntro(detail?.content ?? ''),
+      actor: detail?.actor ?? '',
+      director: detail?.director ?? ''
+    }
+  }
+}
+
+const slideIdx = ref(0)
+/** 轨道位：首尾各插一张克隆（0 = 末张克隆，n+1 = 首张克隆），真实位从 1 开始 */
+const slidePos = ref(0)
+/** 归位到真实位的那一帧要瞬时切换：带过渡归位会看到整条轨道倒着滑回去 */
+const slideAnim = ref(true)
+const slidesEl = ref<HTMLElement | null>(null)
+let slideTimer: ReturnType<typeof setInterval> | null = null
+/** 跨首尾的动画是否在跑（从落到克隆位到归位之间） */
+let wrapping = false
+let settling: Promise<void> | null = null
+
+/**
+ * 轨道内容：首尾各克隆一张。
+ * 有了克隆位，「末张 → 首张」和「首张 → 末张」才能都保持同一个滑动方向，
+ * 走到克隆位后再静默换成真实位，接缝对用户不可见。
+ */
+const loopBanners = computed<Banner[]>(() => {
+  const list = banners.value
+  if (list.length <= 1) return list
+  const last = list[list.length - 1]
+  const first = list[0]
+  return [{ ...last, key: `${last.key}@tail` }, ...list, { ...first, key: `${first.key}@head` }]
+})
+
+function isClonePos(): boolean {
+  const n = banners.value.length
+  return n > 1 && (slidePos.value === 0 || slidePos.value === n + 1)
+}
+
+/**
+ * 动画停在克隆位后静默换回真实位（视觉完全相同，用户看不出这一帧）。
+ * 关过渡的那一帧必须先落地（等 nextTick + 强制回流），下一次改 transform 才会重新起过渡。
+ */
+function settleClone(): Promise<void> {
+  if (settling) return settling
+  const n = banners.value.length
+  if (n <= 1 || !isClonePos()) {
+    wrapping = false
+    return Promise.resolve()
+  }
+  settling = (async () => {
+    slideAnim.value = false
+    slidePos.value = slidePos.value === 0 ? n : 1
+    await nextTick()
+    void slidesEl.value?.offsetWidth
+    slideAnim.value = true
+    wrapping = false
+    settling = null
+  })()
+  return settling
+}
+
+/** 等这次翻页动画落地：跨首尾还没走完就换目标，会看到整屏画面瞬移 */
+function waitSlideIdle(): Promise<void> {
+  const el = slidesEl.value
+  if (!el) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    let timer = 0
+    const finish = () => {
+      el.removeEventListener('transitionend', onEnd)
+      window.clearTimeout(timer)
+      resolve()
+    }
+    const onEnd = (e: TransitionEvent) => {
+      if (e.target !== el || e.propertyName !== 'transform') return
+      finish()
+    }
+    el.addEventListener('transitionend', onEnd)
+    // 兜底：窗口隐藏/过渡被取消时不会有 transitionend
+    timer = window.setTimeout(finish, 700)
+  })
+}
+
+function onSlideTransitionEnd(e: TransitionEvent) {
+  if (e.target !== slidesEl.value || e.propertyName !== 'transform') return
+  void settleClone()
+}
+
+async function goSlide(i: number, dir: 0 | 1 | -1 = 0) {
   const n = banners.value.length
   if (!n) return
-  slideIdx.value = (i + n) % n
+  if (n === 1) {
+    slideIdx.value = 0
+    slidePos.value = 0
+    return
+  }
+  // 上一次跨首尾还在滑：先等它落地并归位，再从真实位接着滑
+  if (wrapping) await waitSlideIdle()
+  await settleClone()
+  const target = ((i % n) + n) % n
+  const cur = slideIdx.value
+  if (dir === 1 && cur === n - 1 && target === 0) {
+    // 末张 → 首张：多走一格落到首张克隆，方向不调头
+    wrapping = true
+    slidePos.value = n + 1
+  } else if (dir === -1 && cur === 0 && target === n - 1) {
+    // 首张 → 末张：多走一格落到末张克隆
+    wrapping = true
+    slidePos.value = 0
+  } else {
+    slidePos.value = target + 1
+  }
+  slideIdx.value = target
   restartSlideTimer()
 }
 /** hover 暂停：用户正在看/正要点「立即播放」时别自动翻走 */
@@ -806,15 +1038,37 @@ function restartSlideTimer() {
   // prefers-reduced-motion：不自动翻页（翻页动画对前庭敏感用户是干扰）
   if (slidePaused || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
   slideTimer = setInterval(() => {
-    const n = banners.value.length
-    if (n) slideIdx.value = (slideIdx.value + 1) % n
+    void goSlide(slideIdx.value + 1, 1)
   }, 5000)
 }
 watch(
   () => banners.value.length,
   (n) => {
-    if (slideIdx.value >= n) slideIdx.value = 0
-  }
+    const keep = slideIdx.value < n ? slideIdx.value : 0
+    slideIdx.value = keep
+    // 换了一批片：轨道位跟着重算，且这一帧不要过渡（否则新列表会从旧位置滑进来）
+    wrapping = false
+    slideAnim.value = false
+    slidePos.value = n > 1 ? keep + 1 : 0
+    void nextTick(() => {
+      slideAnim.value = true
+    })
+  },
+  { immediate: true }
+)
+// 轮播切到哪张就补哪张的简介/主创，并**顺手预取后面两张**：
+// 切页要跨 0.55s 的滑动动画，等露出新片再请求就会看到「简介加载中…」的二次跳变。
+// 结果按片缓存，重复经过不重复请求。
+watch(
+  () => [slideIdx.value, banners.value[slideIdx.value]?.card.raw?.key ?? ''],
+  () => {
+    const n = banners.value.length
+    if (!n) return
+    for (const offset of [0, 1, 2]) {
+      void ensureHeroInfo(banners.value[(slideIdx.value + offset) % n]?.card)
+    }
+  },
+  { immediate: true }
 )
 
 let touchX = 0
@@ -823,19 +1077,133 @@ function onTouchStart(e: TouchEvent) {
 }
 function onTouchEnd(e: TouchEvent) {
   const dx = e.changedTouches[0].clientX - touchX
-  if (Math.abs(dx) > 40) goSlide(slideIdx.value + (dx < 0 ? 1 : -1))
+  if (Math.abs(dx) < 40) return
+  const dir = dx < 0 ? 1 : -1
+  void goSlide(slideIdx.value + dir, dir)
+}
+
+const favBusyKey = ref('')
+/** 收藏按「片名 + 年份」匹配：采集站卡片没有收藏 id，同名不同年要分开算 */
+function favoriteOf(card?: CatalogCard): Favorite | undefined {
+  if (!card) return undefined
+  return catalog.favorites.find((f) => f.name === card.name && (f.year ?? '') === (card.year ?? ''))
+}
+
+/** 卡片右上角星标：收藏 / 取消收藏（只对真实片库卡片生效，演示数据不给收藏） */
+async function toggleFav(v: HomeCard): Promise<void> {
+  if (v.favId) {
+    try {
+      await catalog.removeFavorite(v.favId)
+      notify(`已取消收藏「${v.title}」`)
+      realFavs.value = [...catalog.favorites]
+    } catch (e) {
+      notify(`取消收藏失败：${(e as Error).message}`)
+    }
+    return
+  }
+  const card = v.raw
+  if (!card || favBusyKey.value) return
+  favBusyKey.value = v.key
+  try {
+    const hit = favoriteOf(card)
+    if (hit) {
+      await catalog.removeFavorite(hit.id)
+      notify(`已取消收藏「${v.title}」`)
+    } else {
+      await catalog.addFavorite({ card })
+      notify(`已收藏「${v.title}」，可在「收藏」页签查看`)
+    }
+    realFavs.value = [...catalog.favorites]
+  } catch (e) {
+    notify(`收藏失败：${(e as Error).message}`)
+  } finally {
+    favBusyKey.value = ''
+  }
+}
+
+/** 收藏态：收藏页签的卡片看 favId，片库卡片按片名+年份匹配 */
+function isFavCard(v: HomeCard): boolean {
+  return !!(v.favId || (v.raw && favoriteOf(v.raw)))
+}
+
+// ---- 继续观看：收藏（历史记录没有聚合卡片，用当前片源合成一张最小卡片） ----
+const continueFavBusy = ref('')
+function isContinueFav(card: ContinueCard): boolean {
+  return !!favoriteByTitle(catalog.favorites, card.item.title)
+}
+
+async function toggleContinueFav(card: ContinueCard): Promise<void> {
+  if (continueFavBusy.value) return
+  continueFavBusy.value = card.item.key
+  try {
+    const hit = favoriteByTitle(catalog.favorites, card.item.title)
+    if (hit) {
+      await catalog.removeFavorite(hit.id)
+      notify(`已取消收藏「${card.title}」`)
+    } else {
+      const synth = cardFromHistory(card.item)
+      if (!synth) {
+        notify('这条记录缺少片源信息，无法收藏')
+        return
+      }
+      await catalog.addFavorite({ card: synth })
+      notify(`已收藏「${card.title}」，可在「收藏」页签查看`)
+    }
+    realFavs.value = [...catalog.favorites]
+  } catch (e) {
+    notify(`收藏失败：${(e as Error).message}`)
+  } finally {
+    continueFavBusy.value = ''
+  }
+}
+
+// ---- 收藏页签：播放 / 追更检查（原媒体库能力，收敛到首页） ----
+async function playFavoriteCard(favId: string): Promise<void> {
+  try {
+    await catalog.openFavorite(favId)
+    const src = catalog.favoriteSources[0]
+    const ep = src?.episodes?.[0]
+    if (!src || !ep) {
+      notify('该片源暂无剧集')
+      return
+    }
+    const title = catalog.favorites.find((f) => f.id === favId)?.name ?? ''
+    await catalog.playFavoriteEpisode(ep, title, src.episodes, {
+      siteName: src.siteName,
+      api: src.api,
+      vodId: src.vodId,
+      groups: [{ from: src.siteName || '片源', episodes: src.episodes }],
+      groupIndex: 0
+    })
+  } catch (e) {
+    notify(`播放失败：${(e as Error).message}`)
+  }
+}
+
+async function checkFavUpdates(): Promise<void> {
+  try {
+    const list = await catalog.refreshFavoriteUpdates()
+    notify(
+      list.length
+        ? `${list.length} 部收藏有更新（共 +${list.reduce((n, u) => n + u.added, 0)} 集）`
+        : '全部收藏暂无更新'
+    )
+    realFavs.value = [...catalog.favorites]
+  } catch (e) {
+    notify((e as Error).message)
+  }
 }
 
 onMounted(() => {
   restartSlideTimer()
   syncViewportHeight()
   window.addEventListener('resize', syncViewportHeight)
-  window.addEventListener('resize', closeContinueMenuOnLayoutChange)
-  window.addEventListener('blur', closeContinueMenuOnLayoutChange)
-  document.addEventListener('pointerdown', onContinuePointerDown)
-  document.addEventListener('scroll', closeContinueMenuOnLayoutChange, true)
   // 页头要显示「N 个源站」，发现页没进过也得有数
   if (!catalog.sources.length) catalog.refreshSources().catch(() => {})
+  // 收藏状态：卡片上的星标要判断「已收藏」，进首页先拉一次（保活页只跑一次）
+  if (player.mode === 'desktop' && !catalog.favorites.length) {
+    catalog.refreshFavorites().catch(() => {})
+  }
   // 继续观看：首页保活，进过一次就要有数据；之后靠 playSeq 增量刷新
   if (player.mode === 'desktop') void history.refresh().catch(() => {})
   void load()
@@ -844,10 +1212,6 @@ onBeforeUnmount(() => {
   if (slideTimer) clearInterval(slideTimer)
   if (histTimer !== null) window.clearTimeout(histTimer)
   window.removeEventListener('resize', syncViewportHeight)
-  window.removeEventListener('resize', closeContinueMenuOnLayoutChange)
-  window.removeEventListener('blur', closeContinueMenuOnLayoutChange)
-  document.removeEventListener('pointerdown', onContinuePointerDown)
-  document.removeEventListener('scroll', closeContinueMenuOnLayoutChange, true)
 })
 </script>
 
@@ -863,7 +1227,8 @@ onBeforeUnmount(() => {
           aria-label="搜索影片或剧集"
           allow-clear
           @press-enter="doSearch"
-          @clear="clearAll"
+          @clear="exitSearch"
+          @keydown.esc="exitSearch"
         >
           <template #prefix><IconSearch /></template>
         </AInput>
@@ -884,39 +1249,31 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <!-- P53：片库/收藏/发现 三段；发现已并入首页（DiscoverView 由 App 按 homeTab 切换） -->
+      <!-- 片库 / 收藏 两段；「发现」已移除：在线搜索与分类浏览都并进本页，不重复第二套 -->
       <div class="segmented view-seg" role="tablist" aria-label="视图">
         <button
           role="tab"
-          :aria-selected="player.homeTab === 'reco' && view === 'library'"
-          :class="{ active: player.homeTab === 'reco' && view === 'library' }"
+          :aria-selected="view === 'library'"
+          :class="{ active: view === 'library' }"
           @click="switchView('library')"
         >
           片库
         </button>
         <button
           role="tab"
-          :aria-selected="player.homeTab === 'reco' && view === 'favorites'"
-          :class="{ active: player.homeTab === 'reco' && view === 'favorites' }"
+          :aria-selected="view === 'favorites'"
+          :class="{ active: view === 'favorites' }"
           @click="switchView('favorites')"
         >
           收藏
-        </button>
-        <button
-          role="tab"
-          :aria-selected="player.homeTab === 'discover'"
-          :class="{ active: player.homeTab === 'discover' }"
-          @click="player.homeTab = 'discover'"
-        >
-          发现
         </button>
       </div>
       <button
         class="icon-btn"
         :disabled="loading"
-        title="按当前条件重新拉取"
+        :title="searchCards ? '重新搜索' : '按当前条件重新拉取'"
         aria-label="刷新片库"
-        @click="load"
+        @click="refresh"
       >
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
           <path d="M20 11a8 8 0 1 0-2.6 6.3" />
@@ -981,9 +1338,17 @@ onBeforeUnmount(() => {
       @focusout="resumeSlide"
       @touchstart.passive="onTouchStart"
       @touchend.passive="onTouchEnd"
+      @contextmenu.prevent
     >
-      <div class="slides" :style="{ transform: `translateX(-${slideIdx * 100}%)` }">
-        <div v-for="(b, i) in banners" :key="b.key" class="slide">
+      <div
+        ref="slidesEl"
+        class="slides"
+        :class="{ 'no-anim': !slideAnim }"
+        :style="{ transform: `translateX(-${slidePos * 100}%)` }"
+        @transitionend="onSlideTransitionEnd"
+        @transitioncancel="onSlideTransitionEnd"
+      >
+        <div v-for="(b, i) in loopBanners" :key="b.key" class="slide">
           <div class="slide-bg" :style="{ background: b.gradBg }"></div>
           <img v-if="b.img" :src="b.img" class="slide-img" alt="" @error="onBannerImgErr" />
           <div class="slide-shade"></div>
@@ -998,12 +1363,43 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
+
+          <!-- 这部片的评分 / 简介 / 主创：跟着这张一起滑动；无边框，直接排在背景上 -->
+          <div v-if="b.card.raw" class="slide-intro">
+            <div class="si-top">
+              <span v-if="scoreOf(b.card)" class="si-score">
+                <b>{{ scoreOf(b.card).toFixed(1) }}</b><i>{{ scoreLabelOf(b.card) }}</i>
+              </span>
+              <span class="si-stat">{{ b.card.raw.sourceCount }} 站收录</span>
+              <span v-if="b.card.raw.hits" class="si-stat">{{ formatViews(b.card.raw.hits) }} 次播放</span>
+              <span v-if="b.card.raw.remarks" class="si-stat">{{ b.card.raw.remarks }}</span>
+            </div>
+            <p class="si-label">剧情简介</p>
+            <p class="si-text" :class="{ dim: !introOf(b.card) }">
+              {{ infoOf(b.card)?.loading ? '简介加载中…' : introOf(b.card) || '暂无简介' }}
+            </p>
+            <p v-if="actorOf(b.card)" class="si-cast"><b>主演</b><span>{{ actorOf(b.card) }}</span></p>
+            <p v-if="directorOf(b.card)" class="si-cast"><b>导演</b><span>{{ directorOf(b.card) }}</span></p>
+          </div>
+          <!-- 演示数据没有详情接口：退回到平台说明 -->
+          <div v-else class="slide-intro si-demo">
+            <p class="hi-kicker">POLYFRAME PLAYER</p>
+            <h3 class="hi-title">一个播放器，聚合你的全部片源</h3>
+            <ul class="hi-list">
+              <li><b>多源聚合</b><span>一次搜索命中全部源站</span></li>
+              <li><b>多线路自愈</b><span>按健康度自动换线、绕行</span></li>
+              <li><b>预缓存连播</b><span>下一集提前下好，选集秒开</span></li>
+            </ul>
+            <p class="hi-foot">已启用 <b>{{ enabledSources }}</b> 个源站 · 支持断点续播与弹幕</p>
+          </div>
+
           <img v-if="b.img" :src="b.img" class="slide-poster" alt="" @error="onBannerImgErr" />
-          <div v-if="i === slideIdx" class="slide-live" aria-hidden="true"></div>
+          <div v-if="i === slidePos" class="slide-live" aria-hidden="true"></div>
         </div>
       </div>
-      <button class="car-btn prev" aria-label="上一张" @click="goSlide(slideIdx - 1)">‹</button>
-      <button class="car-btn next" aria-label="下一张" @click="goSlide(slideIdx + 1)">›</button>
+
+      <button class="car-btn prev" aria-label="上一张" @click="goSlide(slideIdx - 1, -1)">‹</button>
+      <button class="car-btn next" aria-label="下一张" @click="goSlide(slideIdx + 1, 1)">›</button>
       <div class="dots">
         <button
           v-for="(b, i) in banners"
@@ -1032,11 +1428,11 @@ onBeforeUnmount(() => {
           :aria-label="`继续观看 ${card.title}`"
           :aria-busy="catalog.boot?.key === card.item.key"
           aria-haspopup="menu"
-          :aria-expanded="continueMenu?.card.item.key === card.item.key"
+          :aria-expanded="ctxOpenKey === card.item.key"
           @click="resumeItem(card.item)"
           @keydown.enter.prevent="resumeItem(card.item)"
           @keydown.space.prevent="resumeItem(card.item)"
-          @keydown="onContinueCardKey($event, card)"
+          @keydown="onCardKeyMenu($event, { kind: 'continue', card })"
           @contextmenu.prevent="onContinueContext($event, card)"
         >
           <div class="c-poster">
@@ -1045,6 +1441,29 @@ onBeforeUnmount(() => {
             <span class="c-resume" aria-hidden="true">
               <span class="play-tri"></span>
             </span>
+            <!-- 悬停收藏：这条记录带源站信息才可收藏 -->
+            <button
+              v-if="card.item.api && card.item.vodId"
+              class="c-fav"
+              :class="{ on: isContinueFav(card), busy: continueFavBusy === card.item.key }"
+              :title="isContinueFav(card) ? '取消收藏' : '收藏'"
+              :aria-label="isContinueFav(card) ? `取消收藏 ${card.title}` : `收藏 ${card.title}`"
+              @click.stop="toggleContinueFav(card)"
+              @keydown.stop
+            >
+              <svg
+                viewBox="0 0 24 24"
+                width="13"
+                height="13"
+                :fill="isContinueFav(card) ? 'currentColor' : 'none'"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="m12 3.7 2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.8-5.2 2.8 1-5.8-4.2-4.1 5.8-.8z" />
+              </svg>
+            </button>
             <span class="c-bar"><i :style="{ width: historyPct(card.item) + '%' }"></i></span>
           </div>
           <div class="c-meta">
@@ -1056,44 +1475,20 @@ onBeforeUnmount(() => {
           </div>
         </article>
       </div>
-      <Teleport to="body">
-        <div
-          v-if="continueMenu"
-          ref="continueMenuEl"
-          class="c-menu"
-          role="menu"
-          :aria-label="continueMenu.card.title"
-          :style="{
-            left: continueMenu.left + 'px',
-            top: continueMenu.top + 'px',
-            visibility: continueMenu.positioned ? 'visible' : 'hidden'
-          }"
-          @keydown="onContinueMenuKey"
-          @focusout="onContinueMenuFocusOut"
-          @contextmenu.prevent
-        >
-          <div class="c-menu-heading" aria-hidden="true">
-            <strong>{{ continueMenu.card.title }}</strong>
-            <span v-if="continueMenu.card.episodeName">{{ continueMenu.card.episodeName }}</span>
-          </div>
-          <button class="c-menu-item" type="button" role="menuitem" tabindex="-1" @click="selectContinueAction('resume')">
-            <IconPlayArrow /> 继续播放
-          </button>
-          <button class="c-menu-item" type="button" role="menuitem" tabindex="-1" @click="selectContinueAction('restart')">
-            <IconRefresh /> 从本集开头播放
-          </button>
-          <div class="c-menu-divider" role="separator"></div>
-          <button class="c-menu-item" type="button" role="menuitem" tabindex="-1" @click="selectContinueAction('dismiss')">
-            <IconMinusCircle /> 从继续观看移除
-          </button>
-        </div>
-      </Teleport>
     </section>
 
     <!-- 结果栏：标题说清当前条件，排序放右侧 -->
     <div class="sec-head">
       <h3>{{ secTitle }}</h3>
       <span class="sec-count">{{ list.length }} 部</span>
+      <!-- 搜索态的退路：清空输入之外再给一个显眼入口，别让人卡在结果里 -->
+      <button v-if="searchCards || query" type="button" class="sec-back" @click="exitSearch">
+        <span class="sb-ico" aria-hidden="true">←</span>退出搜索
+      </button>
+      <!-- 收藏页签：追更检查（原媒体库能力） -->
+      <button v-if="view === 'favorites' && list.length" type="button" class="sec-back" @click="checkFavUpdates">
+        <IconRefresh /> 检查更新
+      </button>
       <!-- 只在演示数据时挂提示：真实数据下这枚徽章是纯噪音 -->
       <span
         v-if="dataMode !== 'real'"
@@ -1153,6 +1548,8 @@ onBeforeUnmount(() => {
         @click="openCard(v)"
         @keydown.enter.prevent="openCard(v)"
         @keydown.space.prevent="openCard(v)"
+        @keydown="onCardKeyMenu($event, { kind: 'poster', card: v })"
+        @contextmenu.prevent="onCardContext($event, v)"
       >
         <div class="p-poster">
           <span
@@ -1166,6 +1563,30 @@ onBeforeUnmount(() => {
           <span v-if="v.tag" class="p-tag" :class="{ live: v.isLive }">{{ v.isLive ? '● LIVE' : v.tag }}</span>
           <span v-if="v.heat" class="p-st">{{ v.heat }}</span>
           <span class="p-hover" aria-hidden="true"><span class="p-play"><span class="play-tri"></span></span></span>
+          <!-- 悬停/聚焦时露出收藏星标：不用跳详情就能收藏（演示卡片没有真实源站，不出这个按钮） -->
+          <button
+            v-if="v.raw || v.favId"
+            class="p-fav"
+            :class="{ on: isFavCard(v), busy: favBusyKey === v.key }"
+            :disabled="!!favBusyKey"
+            :title="isFavCard(v) ? '取消收藏' : '收藏'"
+            :aria-label="isFavCard(v) ? `取消收藏 ${v.title}` : `收藏 ${v.title}`"
+            @click.stop="toggleFav(v)"
+            @keydown.stop
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="14"
+              height="14"
+              :fill="isFavCard(v) ? 'currentColor' : 'none'"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="m12 3.7 2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.8-5.2 2.8 1-5.8-4.2-4.1 5.8-.8z" />
+            </svg>
+          </button>
           <div v-if="busyKey === v.key" class="p-loading">
             <span class="tl-spin" aria-hidden="true"></span>
             <span class="tl-main">{{ bootKey === v.key ? bootText : '正在起播…' }}</span>
@@ -1188,7 +1609,10 @@ onBeforeUnmount(() => {
       <div class="empty-ico">📭</div>
       <div class="empty-title">{{ emptyTitle }}</div>
       <div class="empty-sub">{{ emptyText }}</div>
-      <button v-if="filtered || query" class="btn primary" @click="clearAll">清空筛选条件</button>
+      <button v-if="view === 'favorites' && !realFavs.length" class="btn primary" @click="switchView('library')">
+        去片库找一部
+      </button>
+      <button v-else-if="filtered || query" class="btn primary" @click="clearAll">清空筛选条件</button>
       <button v-else class="btn primary" @click="load">重新加载</button>
     </div>
 
@@ -1200,6 +1624,18 @@ onBeforeUnmount(() => {
       </button>
       <span class="more-hint">已显示 {{ list.length }} 部 · 源站还有更多</span>
     </div>
+
+    <!-- 统一右键菜单：继续观看 / 片库 / 收藏 共用 -->
+    <CardContextMenu
+      v-if="ctxMenu"
+      :title="ctxMenu.title"
+      :subtitle="ctxMenu.subtitle"
+      :items="ctxMenu.items"
+      :x="ctxMenu.x"
+      :y="ctxMenu.y"
+      @select="selectCtxAction"
+      @close="closeCtxMenu"
+    />
 
     <div v-if="toast" class="toast">{{ toast }}</div>
   </section>
@@ -1510,7 +1946,10 @@ onBeforeUnmount(() => {
 /* ---- 推荐位 ---- */
 .hero {
   position: relative;
-  height: clamp(195px, 29vh, 310px);
+  /* 高度与海报尺寸共用一套变量：海报高度跟着 hero 高度走 */
+  --hero-h: clamp(195px, 29vh, 310px);
+  --poster-h: calc(var(--hero-h) * 0.8);
+  height: var(--hero-h);
   margin-bottom: var(--sp-4);
   border: 1px solid var(--line);
   border-radius: var(--r-xl);
@@ -1521,6 +1960,12 @@ onBeforeUnmount(() => {
   display: flex;
   height: 100%;
   transition: transform 0.55s var(--ease);
+  /* 提前交给合成层：滑动是纯 translate，别让 blur 背景在动画里反复重建 */
+  will-change: transform;
+}
+/* 从克隆位归位到真实位：这一帧必须瞬时完成，不能有过渡 */
+.slides.no-anim {
+  transition: none;
 }
 .slide {
   position: relative;
@@ -1529,6 +1974,7 @@ onBeforeUnmount(() => {
   height: 100%;
   display: flex;
   align-items: center;
+  gap: clamp(14px, 2vw, 40px);
   padding: 0 clamp(20px, 4%, 44px);
 }
 .slide-bg {
@@ -1550,15 +1996,17 @@ onBeforeUnmount(() => {
   inset: 0;
   background: linear-gradient(
     90deg,
-    rgb(6 9 14 / 0.9) 0%,
-    rgb(6 9 14 / 0.66) 44%,
-    rgb(6 9 14 / 0.1) 74%
+    rgb(6 9 14 / 0.92) 0%,
+    rgb(6 9 14 / 0.78) 34%,
+    rgb(6 9 14 / 0.52) 60%,
+    rgb(6 9 14 / 0.08) 88%
   );
 }
 .slide-info {
   position: relative;
   z-index: 2;
-  max-width: min(54%, 560px);
+  flex: 1 1 auto;
+  max-width: min(46%, 560px);
   min-width: 0;
 }
 .slide-tag {
@@ -1613,18 +2061,177 @@ onBeforeUnmount(() => {
   gap: 7px;
   box-shadow: 0 10px 24px -12px var(--accent);
 }
-/* 右海报：竖版，让「这是什么片」一眼可辨 */
+/* 右海报：竖版，让「这是什么片」一眼可辨（正常排列，不靠绝对定位） */
 .slide-poster {
-  position: absolute;
-  right: clamp(20px, 4%, 44px);
-  top: 50%;
-  transform: translateY(-50%);
-  height: 80%;
+  position: relative;
+  flex: none;
+  margin-left: auto;
+  height: var(--poster-h);
   aspect-ratio: 2 / 3;
   object-fit: cover;
   border-radius: var(--r-lg);
   box-shadow: 0 24px 48px -20px rgb(0 0 0 / 0.85), 0 0 0 1px rgb(255 255 255 / 0.1);
   z-index: 2;
+}
+/*
+ * 影片信息：跟这一张一起滑动（在 .slide 内），不再是盖在轮播上的固定层。
+ * 不加边框/底色 —— 直接排在压暗过的背景上，靠字号与行距建立层级，
+ * 读起来像海报上的文案，而不是界面上又贴了一张卡片。
+ */
+.slide-intro {
+  position: relative;
+  z-index: 2;
+  flex: 0 1 440px;
+  min-width: 0;
+  margin-left: auto;
+  color: #fff;
+  text-shadow: 0 1px 10px rgb(0 0 0 / 0.55);
+}
+/* 演示数据兜底：平台说明 */
+.si-demo {
+  max-width: 440px;
+}
+.hi-kicker {
+  margin: 0 0 4px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 1.4px;
+  color: rgb(255 255 255 / 0.55);
+}
+.hi-title {
+  margin: 0 0 9px;
+  font-size: var(--fs-md);
+  font-weight: 650;
+  line-height: 1.35;
+}
+.hi-list {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.hi-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+}
+.hi-list b {
+  flex: none;
+  font-size: var(--fs-2xs);
+  font-weight: 650;
+}
+.hi-list b::before {
+  content: '';
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  vertical-align: 1px;
+}
+.hi-list span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-2xs);
+  color: rgb(255 255 255 / 0.66);
+}
+.hi-foot {
+  margin: 9px 0 0;
+  padding-top: 7px;
+  border-top: 1px solid rgb(255 255 255 / 0.12);
+  font-size: 10px;
+  color: rgb(255 255 255 / 0.6);
+}
+.hi-foot b {
+  color: #fff;
+  font-weight: 650;
+}
+/* ---- 信息列：评分 / 数据 / 简介 / 主创（无卡片，靠排版分层） ---- */
+.si-top {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 14px;
+  margin-bottom: 13px;
+}
+.si-score {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  color: #ffc93c;
+}
+.si-score b {
+  font-size: 22px;
+  font-weight: 750;
+  line-height: 1;
+  letter-spacing: -0.8px;
+}
+.si-score i {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.6px;
+  color: rgb(255 201 60 / 0.78);
+}
+.si-stat {
+  font-size: 11px;
+  color: rgb(255 255 255 / 0.6);
+  white-space: nowrap;
+}
+/* 数据项之间用间隔点，而不是一排胶囊：更像一行说明文字 */
+.si-stat + .si-stat::before {
+  content: '·';
+  margin-right: 14px;
+  color: rgb(255 255 255 / 0.3);
+}
+.si-label {
+  margin: 0 0 6px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 1.6px;
+  color: rgb(255 255 255 / 0.4);
+}
+.si-text {
+  margin: 0 0 11px;
+  font-size: var(--fs-xs);
+  line-height: 1.8;
+  color: rgb(255 255 255 / 0.82);
+  /* 简介最多 3 行：轮播位不承担长文阅读，但要把梗概说清 */
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.si-text.dim {
+  color: rgb(255 255 255 / 0.45);
+}
+.si-cast {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0;
+  font-size: var(--fs-2xs);
+  color: rgb(255 255 255 / 0.6);
+}
+.si-cast + .si-cast {
+  margin-top: 4px;
+}
+.si-cast b {
+  flex: none;
+  color: rgb(255 255 255 / 0.36);
+  font-weight: 600;
+  letter-spacing: 0.5px;
+}
+.si-cast span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .play-tri {
   width: 0;
@@ -1758,68 +2365,6 @@ onBeforeUnmount(() => {
   min-width: 0;
   cursor: pointer;
 }
-.c-menu {
-  position: fixed;
-  z-index: 90;
-  width: min(204px, calc(100vw - 16px));
-  max-height: calc(100vh - 16px);
-  overflow-y: auto;
-  box-sizing: border-box;
-  padding: 5px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--r-md);
-  background: var(--panel-2);
-  color: var(--text);
-  box-shadow: var(--shadow-3);
-}
-.c-menu-heading {
-  display: grid;
-  gap: 3px;
-  padding: 7px 9px;
-  color: var(--text-faint);
-  font-size: var(--fs-2xs);
-}
-.c-menu-heading strong,
-.c-menu-heading span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.c-menu-heading strong {
-  color: var(--text);
-  font-size: var(--fs-xs);
-}
-.c-menu-item {
-  display: flex;
-  align-items: center;
-  /* 全局 button 带 justify-content: center，这里必须显式靠左 */
-  justify-content: flex-start;
-  gap: 8px;
-  width: 100%;
-  padding: 7px 9px;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  font-size: var(--fs-xs);
-  text-align: left;
-  cursor: pointer;
-}
-.c-menu-item:hover,
-.c-menu-item:focus-visible {
-  outline: none;
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-}
-.c-menu-item svg {
-  flex: none;
-  font-size: 15px;
-}
-.c-menu-divider {
-  margin: 4px 3px;
-  border-top: 1px solid var(--line);
-}
 .c-poster {
   position: relative;
   aspect-ratio: 2 / 3;
@@ -1827,6 +2372,52 @@ onBeforeUnmount(() => {
   overflow: hidden;
   background: linear-gradient(150deg, var(--fallback-a), var(--fallback-b));
   border: 1px solid var(--line);
+}
+/* 继续观看的收藏星标：与海报卡一致，默认隐形、悬停/已收藏时浮现 */
+.c-fav {
+  position: absolute;
+  right: 5px;
+  top: 5px;
+  z-index: 4;
+  width: 24px;
+  height: 24px;
+  /* 全局 button 带 min-height:34px / padding / line-height，不覆盖会把圆形徽标拉成长条 */
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  line-height: 0;
+  border: 1px solid rgb(255 255 255 / 0.18);
+  border-radius: 50%;
+  background: rgb(6 9 14 / 0.6);
+  color: #fff;
+  cursor: pointer;
+  opacity: 0;
+  transform: translateY(-2px);
+  transition: opacity var(--t-fast) var(--ease), transform var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
+}
+.c-fav svg,
+.p-fav svg {
+  display: block;
+  flex: none;
+}
+.c-card:hover .c-fav,
+.c-card:focus-within .c-fav,
+.c-fav.on {
+  opacity: 1;
+  transform: none;
+}
+.c-fav:hover {
+  border-color: rgb(255 255 255 / 0.42);
+}
+.c-fav.on {
+  color: var(--gold);
+  border-color: rgb(255 201 60 / 0.45);
+  background: rgb(34 26 6 / 0.72);
+}
+.c-fav.busy {
+  opacity: 0.5;
 }
 .c-img {
   position: absolute;
@@ -1930,6 +2521,29 @@ onBeforeUnmount(() => {
   font-size: var(--fs-2xs);
   color: var(--text-faint);
   font-variant-numeric: tabular-nums;
+}
+/* 搜索态的「退出搜索」：轻量胶囊，不抢结果栏的视觉重心 */
+.sec-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--fs-2xs);
+  cursor: pointer;
+  transition: color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
+}
+.sec-back:hover {
+  color: var(--text);
+  border-color: var(--line-hover);
+}
+.sec-back .sb-ico {
+  font-size: 11px;
+  line-height: 1;
 }
 /* 演示数据提示：页头撤掉后唯一还需要「告警」的信息 */
 .sec-badge {
@@ -2131,6 +2745,52 @@ onBeforeUnmount(() => {
 .p-card:focus-visible .p-hover {
   opacity: 1;
 }
+/* 收藏星标：默认隐形，悬停/键盘聚焦/已收藏时浮现；放右下角避开片名角标 */
+.p-fav {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  z-index: 5;
+  width: 26px;
+  height: 26px;
+  /* 同上：清掉全局 button 的 min-height，保持正圆 */
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  line-height: 0;
+  border: 1px solid rgb(255 255 255 / 0.18);
+  border-radius: 50%;
+  background: rgb(6 9 14 / 0.6);
+  color: #fff;
+  cursor: pointer;
+  opacity: 0;
+  transform: translateY(2px);
+  transition: opacity var(--t-fast) var(--ease), transform var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease),
+    background var(--t-fast) var(--ease);
+}
+.p-card:hover .p-fav,
+.p-card:focus-within .p-fav,
+.p-fav.on {
+  opacity: 1;
+  transform: none;
+}
+.p-fav:hover {
+  border-color: rgb(255 255 255 / 0.42);
+  background: rgb(6 9 14 / 0.82);
+}
+.p-fav.on {
+  color: var(--gold);
+  border-color: rgb(255 201 60 / 0.45);
+  background: rgb(34 26 6 / 0.72);
+}
+.p-fav.busy {
+  opacity: 0.5;
+}
+.p-fav:disabled {
+  cursor: default;
+}
 .p-play {
   width: 44px;
   height: 44px;
@@ -2273,6 +2933,13 @@ onBeforeUnmount(() => {
   .slide-info h2 {
     font-size: var(--fs-xl);
   }
+  /* 横向空间不够时不硬塞信息卡：它会压住标题或海报，先牺牲它 */
+  .slide-intro {
+    display: none;
+  }
+  .slide-info {
+    max-width: 64%;
+  }
 }
 @media (max-width: 900px) {
   .home-view {
@@ -2280,13 +2947,15 @@ onBeforeUnmount(() => {
   }
   /* 类型条按内容宽度收（不收满）：撑满会把胶囊右半边留成空白，比「筛选」单独一行更难看 */
   .hero {
-    height: clamp(180px, 26vh, 240px);
+    --hero-h: clamp(180px, 26vh, 240px);
+    --poster-h: calc(var(--hero-h) * 0.7);
+    height: var(--hero-h);
   }
   .slide-info {
     max-width: 62%;
   }
   .slide-poster {
-    height: 70%;
+    height: var(--poster-h);
   }
   .row-track {
     grid-auto-columns: 112px;

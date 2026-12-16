@@ -70,17 +70,27 @@ pub fn encode_share_url(url: &str) -> String {
 }
 
 /// 链接 + 提取码混排拆分：「链接 提取码: abcd」「链接（提取码：abcd）」等
+///
+/// 用户从网盘页面复制出来的文本常带前缀（「链接: …」），不能假设 URL 在开头；
+/// 这里先在整段文本里定位首个 http(s) URL，再从 URL 之后提取 4 位提取码。
 fn split_inline_pwd(raw: &str) -> (String, Option<String>) {
-    // 先切掉中文/英文提示语，只保留首个 URL token
-    let mut url_end = raw.len();
-    for (i, ch) in raw.char_indices() {
+    let lower = raw.to_ascii_lowercase();
+    let start = lower
+        .find("http://")
+        .or_else(|| lower.find("https://"))
+        .unwrap_or(0);
+    let text = &raw[start..];
+
+    // 切掉中文/英文提示语，只保留首个 URL token
+    let mut url_end = text.len();
+    for (i, ch) in text.char_indices() {
         if ch.is_whitespace() || ch == '，' || ch == ',' || ch == '（' || ch == '(' {
             url_end = i;
             break;
         }
     }
-    let url = raw[..url_end].to_string();
-    let rest = &raw[url_end..];
+    let url = text[..url_end].to_string();
+    let rest = &text[url_end..];
     // 提取码：4 位字母数字（百度）/ 阿里 4 位
     let pwd = rest
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -161,6 +171,12 @@ mod tests {
         // 混排「链接 提取码: abcd」
         let s2 = parse_share("https://pan.baidu.com/s/1AbCdEfGh 提取码: k9m2").unwrap();
         assert_eq!(s2.pwd.as_deref(), Some("k9m2"));
+        // 混排且带前缀（网盘页面复制出来的原文）
+        let s2b = parse_share("链接: https://pan.baidu.com/s/1AbCdEfGh 提取码: k9m2").unwrap();
+        assert_eq!(s2b.share_id, "1AbCdEfGh");
+        assert_eq!(s2b.pwd.as_deref(), Some("k9m2"));
+        // 无 URL 前缀且只有纯文本时仍按未知链接处理
+        assert!(parse_share("提取码: k9m2").is_err());
         // surl 形态补 1 前缀
         let s3 = parse_share("https://pan.baidu.com/share/init?surl=AbCdEf").unwrap();
         assert_eq!(s3.share_id, "1AbCdEf");

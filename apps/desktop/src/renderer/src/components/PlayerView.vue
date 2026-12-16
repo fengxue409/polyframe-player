@@ -3024,8 +3024,8 @@ function pct(x: number): string {
         <div v-if="!playCtx" class="side-empty">
           <div class="side-empty-ico" aria-hidden="true">🎬</div>
           <p class="side-empty-title">还没有正在播放的影片</p>
-          <p class="side-empty-sub">在「发现」页选一部片并点选集，这里会自动带出简介、剧集列表与来源。</p>
-          <button class="btn sm" @click="store.goDiscover()">去发现页</button>
+          <p class="side-empty-sub">在首页选一部片并点选集，这里会自动带出简介、剧集列表与来源。</p>
+          <button class="btn sm" @click="store.go('home')">去首页</button>
         </div>
 
         <template v-else>

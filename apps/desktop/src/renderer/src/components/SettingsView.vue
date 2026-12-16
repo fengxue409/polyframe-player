@@ -553,6 +553,63 @@ async function onRemoveSource(id: string): Promise<void> {
   await catalog.removeSource(id).catch((e) => notify((e as Error).message))
 }
 
+// ---- 批量导入 / 失效源站 / TMDB（原「发现」页，去重后并入设置） ----
+const showImport = ref(false)
+const importText = ref('')
+const importUrl = ref('')
+const importing = ref(false)
+async function onImportSources(): Promise<void> {
+  if (!importText.value.trim() && !importUrl.value.trim()) {
+    notify('请粘贴源清单或填写订阅地址')
+    return
+  }
+  importing.value = true
+  catalog.lastImportSummary = ''
+  try {
+    const r = await catalog.importSources({ text: importText.value, url: importUrl.value })
+    catalog.lastImportSummary =
+      `新增 ${r.importedCount} 个 · 跳过已存在 ${r.skipped} 个 · 探测失败 ${r.failedCount} 个` +
+      (r.adultDropped ? ` · 忽略成人向 ${r.adultDropped} 个` : '') +
+      (r.failed.length ? ` · ${r.failed.slice(0, 3).join('；')}` : '')
+    notify(`已导入 ${r.importedCount} 个源站`)
+    if (r.importedCount) {
+      importText.value = ''
+      importUrl.value = ''
+    }
+    await catalog.loadPresetStat().catch(() => {})
+  } catch (e) {
+    notify((e as Error).message)
+  } finally {
+    importing.value = false
+  }
+}
+/** 一键停用上次巡检发现的失效源站（GYING 域名容灾原则：失效站留着只会拖慢聚合） */
+async function onDisableDead(): Promise<void> {
+  try {
+    const n = await catalog.disableDeadSources()
+    notify(n > 0 ? `已停用 ${n} 个失效源站（可在列表中重新启用）` : '没有需要停用的源站')
+  } catch (e) {
+    notify((e as Error).message)
+  }
+}
+const tmdbKeyInput = ref('')
+const tmdbSaving = ref(false)
+void catalog
+  .loadTmdbKey()
+  .then((k) => (tmdbKeyInput.value = k))
+  .catch(() => {})
+async function onSaveTmdbKey(): Promise<void> {
+  tmdbSaving.value = true
+  try {
+    await catalog.saveTmdbKey(tmdbKeyInput.value)
+    notify(catalog.tmdbKey ? 'TMDB Key 已保存，详情页将展示评分' : 'TMDB Key 已清除')
+  } catch (e) {
+    notify((e as Error).message)
+  } finally {
+    tmdbSaving.value = false
+  }
+}
+
 // ---- P8 预设库同步 / 全量测速 ----
 const syncBusy = ref(false)
 const probeBusy = ref(false)
@@ -1108,7 +1165,7 @@ async function onProbeAll(): Promise<void> {
         <section id="sec-sources" class="sec">
           <header class="sec-head">
             <h2>内容源</h2>
-            <p>「发现」页在线搜索使用的 CMS 采集站</p>
+            <p>首页在线搜索与分类浏览使用的 CMS 采集站</p>
           </header>
           <section class="card">
             <div class="card-head">
@@ -1120,12 +1177,42 @@ async function onProbeAll(): Promise<void> {
                 <button class="mini" :disabled="probeBusy || !catalog.sources.length" @click="onProbeAll">
                   {{ probeBusy ? '测速中…' : '全部测速' }}
                 </button>
+                <button class="mini" :class="{ active: showImport }" @click="showImport = !showImport">
+                  批量导入
+                </button>
               </div>
             </div>
             <p class="note">
-              「发现」页的在线搜索走这些采集站（苹果CMS V10 API）；停用后不参与聚合搜索，删除内置源后重新添加 API 即可恢复。
-              预设库内置 {{ catalog.presetInstalled }}/{{ catalog.presetTotal }} 个实测可用源站，批量导入（粘贴清单 / 订阅地址）在「发现 → 源站」里。
+              首页搜索与分类浏览走的都是这些采集站（苹果CMS V10 API）；停用后不参与聚合搜索，删除内置源后重新添加 API 即可恢复。
+              预设库内置 {{ catalog.presetInstalled }}/{{ catalog.presetTotal }} 个实测可用源站。
             </p>
+            <!-- 巡检发现失效站：一键停用，避免拖慢聚合 -->
+            <div v-if="catalog.deadIds.length" class="dead-row">
+              <span class="dead-text" :title="catalog.deadNames.join('、')">
+                巡检发现 {{ catalog.deadIds.length }} 个失效源站（{{ catalog.deadNames.slice(0, 4).join('、') }}{{ catalog.deadNames.length > 4 ? '…' : '' }}），留着会拖慢聚合搜索
+              </span>
+              <button class="mini danger" :disabled="catalog.disablingDead" @click="onDisableDead">
+                {{ catalog.disablingDead ? '停用中…' : '一键停用' }}
+              </button>
+              <button class="mini" @click="catalog.dismissDead()">忽略</button>
+            </div>
+            <!-- 批量导入：粘贴清单 / 订阅地址 -->
+            <div v-if="showImport" class="import-panel">
+              <textarea
+                v-model="importText"
+                class="import-text"
+                rows="4"
+                placeholder="每行一个：名称$https://…/api.php/provide/vod&#10;也可整段粘贴 LibreTV / MoonTV 订阅 JSON，或 Base58 订阅文本"
+              ></textarea>
+              <div class="btn-row">
+                <input v-model="importUrl" class="w-api grow" placeholder="或填订阅地址（拉取后解析，如 Gist / 静态 JSON 的公开 URL）" />
+                <button class="primary" :disabled="importing" @click="onImportSources">
+                  {{ importing ? '解析中…' : '解析并导入' }}
+                </button>
+              </div>
+              <p class="note">导入会先探测：只收能返回数据的站；同 API 已在列表中的自动跳过；清单标注成人向（isAdult）的条目不导入。</p>
+              <p v-if="catalog.lastImportSummary" class="note">{{ catalog.lastImportSummary }}</p>
+            </div>
             <!-- 添加入口上移：源站表可能很长，放表格后面会被滚出视野 -->
             <div class="btn-row add-source">
               <input v-model="newSource.name" class="w-name" placeholder="源站名称" />
@@ -1162,6 +1249,27 @@ async function onProbeAll(): Promise<void> {
               </table>
             </div>
             <p v-else class="dim empty-hint">暂无源站（内核在线后载入）</p>
+          </section>
+
+          <!-- TMDB 评分增强：可选 Key，未配置时静默降级 -->
+          <section class="card mt-3">
+            <div class="card-head">
+              <h3>TMDB 评分</h3>
+            </div>
+            <p class="note">
+              可选。填 TMDB API Key 后，热榜与详情会带 TMDB 评分、人气；不填则完全不请求 TMDB，只用采集站自己的评分。
+            </p>
+            <div class="btn-row add-source">
+              <input
+                v-model="tmdbKeyInput"
+                class="w-api grow"
+                type="password"
+                placeholder="TMDB API Key（v3 auth）"
+              />
+              <button class="primary" :disabled="tmdbSaving" @click="onSaveTmdbKey">
+                {{ tmdbSaving ? '保存中…' : '保存' }}
+              </button>
+            </div>
           </section>
         </section>
 
@@ -1890,6 +1998,56 @@ async function onProbeAll(): Promise<void> {
 }
 .add-source .primary {
   flex: none;
+}
+
+/* 失效源站巡检结果：文案 + 一键停用，整行可读 */
+.dead-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  margin: var(--sp-2) 0 var(--sp-3);
+  padding: 8px 10px;
+  border: 1px solid var(--warn-line);
+  border-radius: var(--r-md);
+  background: var(--warn-bg);
+  font-size: var(--fs-2xs);
+  color: var(--warn);
+}
+.dead-row .dead-text {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.dead-row .mini {
+  flex: none;
+}
+/* 批量导入：多行清单 + 订阅地址 */
+.import-panel {
+  margin: var(--sp-2) 0 var(--sp-3);
+}
+.import-text {
+  width: 100%;
+  min-height: 92px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--panel-2);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--fs-2xs);
+  line-height: 1.6;
+  resize: vertical;
+}
+.import-text:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+.import-panel .btn-row {
+  margin-top: var(--sp-2);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
 }
 
 /* ---- 弹幕设置 ---- */

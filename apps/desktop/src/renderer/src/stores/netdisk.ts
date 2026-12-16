@@ -397,7 +397,7 @@ export const useNetdiskStore = defineStore('netdisk', {
           dirId: item.isDir ? item.id : undefined,
           name: item.name
         })
-        this.notice = `已收藏「${r.favorite.name}」，媒体库/继续观看可见`
+        this.notice = `已收藏「${r.favorite.name}」，在首页「收藏」与继续观看里可见`
       } catch (e) {
         this.error = (e as Error).message
       }

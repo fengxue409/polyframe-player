@@ -6,6 +6,8 @@
  */
 import { computed, ref, watch } from 'vue'
 import type { CatalogEpisode, CatalogEpisodeGroup } from '@polyframe/shared'
+import { IconCopy, IconLink, IconPlayArrow, IconStar } from '@arco-design/web-vue/es/icon'
+import CardContextMenu, { type CardMenuAction } from './CardContextMenu.vue'
 import { useCatalogStore } from '../stores/catalog'
 import { usePlayerStore } from '../stores/player'
 
@@ -91,6 +93,111 @@ function playGroupAll(group: CatalogEpisodeGroup): void {
   const first = group.episodes[0]
   if (first) void playDetailEpisode(group, first)
 }
+
+// ---- 右键菜单：与首页/历史共用 CardContextMenu（剧集 / 片源 chip / 海报标题） ----
+type DetailEntry = (typeof detailEntries.value)[number]
+type DetailTarget =
+  | { kind: 'episode'; group: CatalogEpisodeGroup; ep: CatalogEpisode }
+  | { kind: 'source'; entry: DetailEntry }
+  | { kind: 'title' }
+
+const ctxMenu = ref<{ title: string; subtitle: string; items: CardMenuAction[]; x: number; y: number } | null>(
+  null
+)
+let ctxTarget: DetailTarget | null = null
+let ctxAnchor: HTMLElement | null = null
+
+async function copyText(text: string, label: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text)
+    emit('toast', `已复制${label}`)
+  } catch {
+    emit('toast', '复制失败：剪贴板不可用')
+  }
+}
+
+function openCtxMenu(target: DetailTarget, anchor: HTMLElement, x: number, y: number): void {
+  const name = store.detail?.name ?? ''
+  let subtitle = ''
+  let items: CardMenuAction[] = []
+  if (target.kind === 'episode') {
+    subtitle = target.group.from
+    items = [
+      { key: 'play', label: '播放本集', icon: IconPlayArrow },
+      { key: 'copy-url', label: '复制播放地址', icon: IconCopy },
+      { key: 'copy-title', label: '复制片名与集数', icon: IconCopy }
+    ]
+  } else if (target.kind === 'source') {
+    subtitle = target.entry.siteName
+    items = [
+      { key: 'switch', label: '切换到此片源', icon: IconLink },
+      { key: 'copy-title', label: '复制片名', icon: IconCopy }
+    ]
+  } else {
+    items = [
+      { key: 'fav', label: '收藏此片', icon: IconStar },
+      { key: 'copy-title', label: '复制片名', icon: IconCopy }
+    ]
+  }
+  ctxTarget = target
+  ctxAnchor = anchor
+  ctxMenu.value = {
+    title: target.kind === 'episode' ? `${name} ${target.ep.name}` : name,
+    subtitle,
+    items,
+    x,
+    y
+  }
+}
+
+function onEpisodeContext(event: MouseEvent, group: CatalogEpisodeGroup, ep: CatalogEpisode): void {
+  openCtxMenu({ kind: 'episode', group, ep }, event.currentTarget as HTMLElement, event.clientX, event.clientY)
+}
+
+function onSourceContext(event: MouseEvent, entry: DetailEntry): void {
+  openCtxMenu({ kind: 'source', entry }, event.currentTarget as HTMLElement, event.clientX, event.clientY)
+}
+
+function onTitleContext(event: MouseEvent): void {
+  openCtxMenu({ kind: 'title' }, event.currentTarget as HTMLElement, event.clientX, event.clientY)
+}
+
+/** 菜单键 / Shift+F10 */
+function onCtxKey(event: KeyboardEvent, target: DetailTarget): void {
+  if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
+  event.preventDefault()
+  const anchor = event.currentTarget as HTMLElement
+  const rect = anchor.getBoundingClientRect()
+  openCtxMenu(target, anchor, rect.left + 12, rect.top + 12)
+}
+
+function closeCtxMenu(restoreFocus = false): void {
+  const anchor = ctxAnchor
+  ctxTarget = null
+  ctxAnchor = null
+  ctxMenu.value = null
+  if (restoreFocus) anchor?.focus({ preventScroll: true })
+}
+
+async function selectCtxAction(key: string): Promise<void> {
+  const target = ctxTarget
+  closeCtxMenu(true)
+  if (!target) return
+  const name = store.detail?.name ?? ''
+  if (target.kind === 'episode') {
+    if (key === 'play') await playDetailEpisode(target.group, target.ep)
+    else if (key === 'copy-url') await copyText(target.ep.url, '播放地址')
+    else if (key === 'copy-title') await copyText(`${name} ${target.ep.name}`, '片名与集数')
+    return
+  }
+  if (target.kind === 'source') {
+    if (key === 'switch') switchSource(target.entry)
+    else if (key === 'copy-title') await copyText(name, '片名')
+    return
+  }
+  if (key === 'fav') await favDetail()
+  else if (key === 'copy-title') await copyText(name, '片名')
+}
 </script>
 
 <template>
@@ -115,7 +222,7 @@ function playGroupAll(group: CatalogEpisodeGroup): void {
 
       <template v-else-if="store.detail">
         <header class="detail-head">
-          <div class="detail-poster">
+          <div class="detail-poster" @contextmenu.prevent="onTitleContext">
             <img v-if="store.detail.poster" :src="store.posterUrl(store.detail.poster)" alt="" />
             <div v-else class="poster-empty">无海报</div>
           </div>
@@ -167,6 +274,8 @@ function playGroupAll(group: CatalogEpisodeGroup): void {
                   :disabled="store.detailSwitching"
                   :title="`${e.siteName}${e.remarks ? ' · ' + e.remarks : ''}`"
                   @click="switchSource(e)"
+                  @keydown="onCtxKey($event, { kind: 'source', entry: e })"
+                  @contextmenu.prevent="onSourceContext($event, e)"
                 >
                   {{ e.siteName }}<span v-if="e.remarks" class="chip-remark"> · {{ e.remarks }}</span>
                 </button>
@@ -198,6 +307,8 @@ function playGroupAll(group: CatalogEpisodeGroup): void {
                   class="ep-btn"
                   :class="{ active: ep.url === playingEpisodeUrl }"
                   @click="playDetailEpisode(g, ep)"
+                  @keydown="onCtxKey($event, { kind: 'episode', group: g, ep })"
+                  @contextmenu.prevent="onEpisodeContext($event, g, ep)"
                 >
                   {{ ep.name }}
                 </button>
@@ -227,6 +338,18 @@ function playGroupAll(group: CatalogEpisodeGroup): void {
         <div class="empty-sub">{{ store.detailError || '该片源没有返回数据，换个站再试' }}</div>
       </div>
     </div>
+
+    <!-- 统一右键菜单：剧集 / 片源 / 标题共用 -->
+    <CardContextMenu
+      v-if="ctxMenu"
+      :title="ctxMenu.title"
+      :subtitle="ctxMenu.subtitle"
+      :items="ctxMenu.items"
+      :x="ctxMenu.x"
+      :y="ctxMenu.y"
+      @select="selectCtxAction"
+      @close="closeCtxMenu"
+    />
   </div>
 </template>
 
