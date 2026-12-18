@@ -513,25 +513,32 @@ const emptyText = computed(() => {
   return '这些条件下没有内容，试试放宽条件'
 })
 
-/**
- * 首屏高度不够时先不放推荐位：720p 下「页头+搜索+筛选面板」已占掉大半，
- * 轮播再压进来会让片库一张卡都看不到 —— 内容优先于装饰。
- */
-const tallEnough = ref(true)
 /** 窄屏（与 CSS 的 720 断点对齐）：用于「推荐位 vs 继续观看」二选一 */
 const narrow = ref(false)
 function syncViewportHeight() {
-  tallEnough.value = window.innerHeight >= 820
   narrow.value = window.innerWidth <= 720
 }
 
-/** 轮播只在「片库 + 无筛选 + 无搜索 + 首屏够高」时出现：筛选中它只会挤走结果 */
+// ---------- 回到顶部 ----------
+// 滚动容器是 App.vue 的 .content（全应用唯一的纵向滚动区），本组件不自己开滚动条。
+const rootEl = ref<HTMLElement | null>(null)
+let scrollEl: HTMLElement | null = null
+const showBackTop = ref(false)
+/** 滚过约一屏才出现：刚滚一点就浮出来的按钮只会挡内容 */
+const BACK_TOP_AT = 600
+function onContentScroll() {
+  showBackTop.value = (scrollEl?.scrollTop ?? 0) > BACK_TOP_AT
+}
+function backToTop() {
+  scrollEl?.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+/** 轮播只在「片库 + 无筛选 + 无搜索」时出现：筛选中它只会挤走结果 */
 const showCarousel = computed(
   () =>
     view.value === 'library' &&
     !filtered.value &&
     !query.value &&
-    tallEnough.value &&
     banners.value.length > 0 &&
     // 窄屏一屏放不下两段：用户自己的进度优先于编辑推荐
     !(narrow.value && continueItems.value.length > 0)
@@ -1198,6 +1205,10 @@ onMounted(() => {
   restartSlideTimer()
   syncViewportHeight()
   window.addEventListener('resize', syncViewportHeight)
+  // 回到顶部按钮跟着 .content 的滚动位置走
+  scrollEl = (rootEl.value?.closest('.content') as HTMLElement | null) ?? null
+  scrollEl?.addEventListener('scroll', onContentScroll, { passive: true })
+  onContentScroll()
   // 页头要显示「N 个源站」，发现页没进过也得有数
   if (!catalog.sources.length) catalog.refreshSources().catch(() => {})
   // 收藏状态：卡片上的星标要判断「已收藏」，进首页先拉一次（保活页只跑一次）
@@ -1212,11 +1223,13 @@ onBeforeUnmount(() => {
   if (slideTimer) clearInterval(slideTimer)
   if (histTimer !== null) window.clearTimeout(histTimer)
   window.removeEventListener('resize', syncViewportHeight)
+  scrollEl?.removeEventListener('scroll', onContentScroll)
+  scrollEl = null
 })
 </script>
 
 <template>
-  <section class="home-view">
+  <section ref="rootEl" class="home-view">
     <!-- 工具条：搜索（核心动作）+ 类型快捷筛选 + 高级筛选，宽屏一行、窄屏自动折行 -->
     <div class="toolbar" data-tauri-drag-region="deep">
       <div class="search-bar" data-tauri-drag-region="false">
@@ -1326,7 +1339,7 @@ onBeforeUnmount(() => {
       <button class="af-clear" @click="clearAll">清空全部</button>
     </div>
 
-    <!-- 推荐位：只在「片库 · 无筛选 · 无搜索 · 首屏够高」时出现 -->
+    <!-- 推荐位：只在「片库 · 无筛选 · 无搜索」时出现 -->
     <div
       v-if="showCarousel"
       class="hero"
@@ -1638,6 +1651,23 @@ onBeforeUnmount(() => {
     />
 
     <div v-if="toast" class="toast">{{ toast }}</div>
+
+    <!-- 回到顶部：右下角悬浮，仅在滚过一段后出现 -->
+    <Transition name="back-top">
+      <button
+        v-if="showBackTop"
+        class="back-top"
+        type="button"
+        title="回到顶部"
+        aria-label="回到顶部"
+        @click="backToTop"
+      >
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 19V5" />
+          <path d="m5 12 7-7 7 7" />
+        </svg>
+      </button>
+    </Transition>
   </section>
 </template>
 
@@ -1650,11 +1680,51 @@ onBeforeUnmount(() => {
  * 1) 只吃 App.vue 的全局 token（颜色/圆角/间距/字号/动效），组件里不许出现写死的底色，
  *    否则亮色皮肤下必然冒出深色残留（P34 教训）。
  * 2) 海报是 2:3 竖版：源站给的 cover 就是竖版，硬塞 16:9 会把人物裁成一条缝。
- * 3) 首屏优先给内容：筛选面板默认收起、推荐位只在够高时出现（≤820px 高度直接不出）。
+ * 3) 首屏优先给内容：筛选面板默认收起、推荐位在搜索/筛选态下让位。
  */
 .home-view {
   --poster-min: 152px;
   min-width: 0;
+}
+
+/* ---- 回到顶部：右下角悬浮（fixed 对齐窗口，扣掉 .content 的右内边距与滚动条） ---- */
+.back-top {
+  position: fixed;
+  right: calc(var(--content-padding-inline, var(--sp-6)) + 10px);
+  bottom: var(--sp-6);
+  z-index: var(--z-sticky);
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: var(--r-pill);
+  background: var(--panel);
+  color: var(--text-dim);
+  box-shadow: var(--shadow-2);
+  cursor: pointer;
+  transition: color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease),
+    background var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
+}
+.back-top:hover {
+  border-color: var(--line-hover);
+  background: var(--btn-hover);
+  color: var(--accent);
+  transform: translateY(-2px);
+}
+.back-top:active {
+  transform: translateY(0);
+}
+/* 出现/消失只做轻微上浮 + 淡入：悬浮按钮不该抢视线 */
+.back-top-enter-active,
+.back-top-leave-active {
+  transition: opacity var(--t-base) var(--ease), transform var(--t-base) var(--ease);
+}
+.back-top-enter-from,
+.back-top-leave-to {
+  opacity: 0;
+  transform: translateY(8px);
 }
 
 .icon-btn {

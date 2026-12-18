@@ -72,6 +72,29 @@ fn error(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
 
+/// 交给系统默认浏览器打开链接。
+/// 应用是 windows 子系统、本身没有控制台，直接 spawn 的 `cmd` 会自己新建一块黑框，
+/// 必须带 CREATE_NO_WINDOW 让它全程隐藏，且不继承父进程的 stdio。
+#[cfg(windows)]
+fn open_external(url: &str) -> Result<(), String> {
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    let mut cmd = Command::new("cmd");
+    cmd.args(["/C", "start", "", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000); // CREATE_NO_WINDOW
+    cmd.spawn().map(|_| ()).map_err(|err| format!("打开链接失败：{err}"))
+}
+
+#[cfg(not(windows))]
+fn open_external(_url: &str) -> Result<(), String> {
+    Err("当前平台不支持打开外部链接".into())
+}
+
 async fn export_task(app: &AppHandle, window: WebviewWindow, task: &str) -> Result<Value, String> {
     let core = app.state::<core::Core>();
     let limit = Duration::from_secs(35);
@@ -208,18 +231,8 @@ async fn desktop(
             {
                 return Err("仅支持打开 http(s) 链接".into());
             }
-            #[cfg(windows)]
-            {
-                std::process::Command::new("cmd")
-                    .args(["/C", "start", "", url])
-                    .spawn()
-                    .map_err(error)?;
-                Ok(json!(true))
-            }
-            #[cfg(not(windows))]
-            {
-                Err("当前平台不支持打开外部链接".into())
-            }
+            open_external(url)?;
+            Ok(json!(true))
         }
         "overlay" => {
             app.state::<windows::Overlay>().command(&app, payload)?;
