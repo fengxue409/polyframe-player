@@ -556,18 +556,20 @@ watch(visibleTasks, pruneSelection)
                 </td>
                 <td class="mono col-speed"><span class="compact-field">速度 </span>{{ fmtSpeed(t.speedBps) }}</td>
                 <td class="col-mode" @click.stop>
-                  <select
-                    class="mode-select inline"
-                    :class="cacheModeClass[t.cacheMode]"
-                    :value="t.cacheMode"
-                    title="切换缓存模式，已暂停的任务可手动启动"
-                    :disabled="!!busy"
-                    @change="onSetCacheMode(t, $event)"
-                  >
-                    <option v-for="o in cacheModeOptions" :key="o.value" :value="o.value">
-                      {{ cacheModeLabel[o.value] }}
-                    </option>
-                  </select>
+                  <span class="sel-box">
+                    <select
+                      class="mode-select inline"
+                      :class="cacheModeClass[t.cacheMode]"
+                      :value="t.cacheMode"
+                      title="切换缓存模式，已暂停的任务可手动启动"
+                      :disabled="!!busy"
+                      @change="onSetCacheMode(t, $event)"
+                    >
+                      <option v-for="o in cacheModeOptions" :key="o.value" :value="o.value">
+                        {{ cacheModeLabel[o.value] }}
+                      </option>
+                    </select>
+                  </span>
                 </td>
                 <td class="dim col-retain" :class="deadlines.get(t.id)?.state">
                   <span class="compact-field">保留至 </span>

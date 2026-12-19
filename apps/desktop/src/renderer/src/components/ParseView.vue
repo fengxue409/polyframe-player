@@ -522,18 +522,35 @@ function onPickHistory(u: string): void {
   align-items: center;
   flex: none;
 }
-/* 接口下拉：带状态点，右侧留出圆点位置 */
+/*
+ * 箭头画在包裹层上：旧版 WebView2 的下拉弹层会让「当前选中行」继承 select 的
+ * background-image 并平铺成花纹，伪元素不参与 option 继承。
+ */
+.sel-wrap::after {
+  content: '';
+  position: absolute;
+  right: 9px;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  margin-top: -5px;
+  border-right: 1.6px solid var(--sel-arrow);
+  border-bottom: 1.6px solid var(--sel-arrow);
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+/* 接口下拉：右侧从内到外是「箭头 + 状态点」，两者各占一段，别叠在一起 */
 .sel {
   appearance: none;
   width: auto;
   min-width: 176px;
   max-width: 220px;
-  padding: 7px 30px 7px 11px;
+  padding: 7px 40px 7px 11px;
   font-size: var(--fs-sm);
 }
 .sel-wrap .dot {
   position: absolute;
-  right: 12px;
+  right: 24px;
   width: 6px;
   height: 6px;
   border-radius: 50%;

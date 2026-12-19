@@ -731,13 +731,15 @@ async function onProbeAll(): Promise<void> {
                     <p class="row-desc">启动新片、换集、换线路都按此建任务；直播自动退化为边下边播。</p>
                   </div>
                   <div class="row-control">
-                    <select
-                      v-model="store.newTaskCacheMode"
-                      class="mode-select"
-                      @change="store.saveCacheModePref()"
-                    >
-                      <option v-for="o in cacheModeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
-                    </select>
+                    <span class="sel-box">
+                      <select
+                        v-model="store.newTaskCacheMode"
+                        class="mode-select"
+                        @change="store.saveCacheModePref()"
+                      >
+                        <option v-for="o in cacheModeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                      </select>
+                    </span>
                   </div>
                 </div>
                 <div class="row">
@@ -746,17 +748,19 @@ async function onProbeAll(): Promise<void> {
                     <p class="row-desc">{{ prefetchHint }}</p>
                   </div>
                   <div class="row-control">
-                    <select
-                      v-model="prefetchChoice"
-                      class="mode-select"
-                      :disabled="!store.online"
-                      @change="onSavePrefetch"
-                    >
-                      <option value="off">关闭</option>
-                      <option value="three">后续 3 集</option>
-                      <option value="all">剩余全部</option>
-                      <option value="custom">自定义集数</option>
-                    </select>
+                    <span class="sel-box">
+                      <select
+                        v-model="prefetchChoice"
+                        class="mode-select"
+                        :disabled="!store.online"
+                        @change="onSavePrefetch"
+                      >
+                        <option value="off">关闭</option>
+                        <option value="three">后续 3 集</option>
+                        <option value="all">剩余全部</option>
+                        <option value="custom">自定义集数</option>
+                      </select>
+                    </span>
                   </div>
                 </div>
                 <div v-if="prefetchChoice === 'custom'" class="row">
@@ -793,13 +797,15 @@ async function onProbeAll(): Promise<void> {
                       <p class="row-desc">覆盖 ≥90% 且到达片尾附近才算播完，按此保留 {{ retainDayLabel(policy.retainDays) }}。</p>
                     </div>
                     <div class="row-control">
-                      <select v-model.number="policy.retainDays" class="mode-select" @change="onSavePolicy">
-                        <option :value="-1">永久</option>
-                        <option :value="0">到期即清理</option>
-                        <option :value="1">1 天</option>
-                        <option :value="7">7 天</option>
-                        <option :value="30">30 天</option>
-                      </select>
+                      <span class="sel-box">
+                        <select v-model.number="policy.retainDays" class="mode-select" @change="onSavePolicy">
+                          <option :value="-1">永久</option>
+                          <option :value="0">到期即清理</option>
+                          <option :value="1">1 天</option>
+                          <option :value="7">7 天</option>
+                          <option :value="30">30 天</option>
+                        </select>
+                      </span>
                     </div>
                   </div>
                   <div class="row">
@@ -808,11 +814,13 @@ async function onProbeAll(): Promise<void> {
                       <p class="row-desc">按最近播放时间计算，超时后清理。</p>
                     </div>
                     <div class="row-control">
-                      <select v-model.number="policy.unfinishedDays" class="mode-select" @change="onSavePolicy">
-                        <option :value="7">7 天</option>
-                        <option :value="14">14 天</option>
-                        <option :value="30">30 天</option>
-                      </select>
+                      <span class="sel-box">
+                        <select v-model.number="policy.unfinishedDays" class="mode-select" @change="onSavePolicy">
+                          <option :value="7">7 天</option>
+                          <option :value="14">14 天</option>
+                          <option :value="30">30 天</option>
+                        </select>
+                      </span>
                     </div>
                   </div>
                   <div class="row">
@@ -1069,14 +1077,16 @@ async function onProbeAll(): Promise<void> {
                     <p class="row-label">检查间隔</p>
                   </div>
                   <div class="row-control">
-                    <select class="mode-select" :value="upd.st.config.intervalHours" @change="onUpdInterval">
-                      <option :value="1">每小时</option>
-                      <option :value="3">每 3 小时</option>
-                      <option :value="6">每 6 小时</option>
-                      <option :value="12">每 12 小时</option>
-                      <option :value="24">每天</option>
-                      <option :value="72">每 3 天</option>
-                    </select>
+                    <span class="sel-box">
+                      <select class="mode-select" :value="upd.st.config.intervalHours" @change="onUpdInterval">
+                        <option :value="1">每小时</option>
+                        <option :value="3">每 3 小时</option>
+                        <option :value="6">每 6 小时</option>
+                        <option :value="12">每 12 小时</option>
+                        <option :value="24">每天</option>
+                        <option :value="72">每 3 天</option>
+                      </select>
+                    </span>
                   </div>
                 </div>
               </div>
@@ -1383,11 +1393,13 @@ async function onProbeAll(): Promise<void> {
                     </p>
                   </div>
                   <div class="row-control">
-                    <select class="mode-select" :value="dm.settings.provider" @change="onDmProvider">
-                      <option value="dandanplay">弹弹play（在线弹幕库）</option>
-                      <option value="local">仅本地弹幕</option>
-                      <option value="off">关闭弹幕</option>
-                    </select>
+                    <span class="sel-box">
+                      <select class="mode-select" :value="dm.settings.provider" @change="onDmProvider">
+                        <option value="dandanplay">弹弹play（在线弹幕库）</option>
+                        <option value="local">仅本地弹幕</option>
+                        <option value="off">关闭弹幕</option>
+                      </select>
+                    </span>
                   </div>
                 </div>
               </div>

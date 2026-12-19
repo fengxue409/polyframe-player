@@ -2901,17 +2901,21 @@ function pct(x: number): string {
             placeholder="发条弹幕…（落在当前播放时间点）"
             @keyup.enter="onSendDanmaku"
           />
-          <select v-model="dmMode" class="mode-select" title="弹幕类型">
-            <option value="scroll">滚动</option>
-            <option value="top">顶部</option>
-            <option value="bottom">底部</option>
-          </select>
+          <span class="sel-box">
+            <select v-model="dmMode" class="mode-select" title="弹幕类型">
+              <option value="scroll">滚动</option>
+              <option value="top">顶部</option>
+              <option value="bottom">底部</option>
+            </select>
+          </span>
           <input v-model="dmColor" class="dm-color" type="color" title="弹幕颜色" />
-          <select v-model="dmFx" class="mode-select" title="弹幕样式（特效在设置页开启覆盖层后 mpv 下也生效）">
-            <option :value="null">普通</option>
-            <option value="glow">发光</option>
-            <option value="gradient">渐变</option>
-          </select>
+          <span class="sel-box">
+            <select v-model="dmFx" class="mode-select" title="弹幕样式（特效在设置页开启覆盖层后 mpv 下也生效）">
+              <option :value="null">普通</option>
+              <option value="glow">发光</option>
+              <option value="gradient">渐变</option>
+            </select>
+          </span>
           <button :disabled="dmImporting || !dm.channelId" title="导入本地弹幕文件（B 站 XML / 弹弹play JSON）" @click="onImportDanmaku">
             {{ dmImporting ? '导入中…' : '导入' }}
           </button>
@@ -2931,27 +2935,21 @@ function pct(x: number): string {
             :value="store.mpvState?.timePos ?? 0"
             @change="onMpvSeek"
           />
-          <select
-            v-if="store.mpvTracks.some((t) => t.kind === 'sub')"
-            class="mode-select"
-            title="字幕轨道"
-            @change="onTrackSelect('sub', $event)"
-          >
-            <option value="0">字幕：关闭</option>
-            <option v-for="t in store.mpvTracks.filter((t) => t.kind === 'sub')" :key="t.id" :value="t.id">
-              {{ t.title || t.lang || `字幕#${t.id}` }}{{ t.selected ? ' ✓' : '' }}
-            </option>
-          </select>
-          <select
-            v-if="store.mpvTracks.filter((t) => t.kind === 'audio').length > 1"
-            class="mode-select"
-            title="音频轨道"
-            @change="onTrackSelect('audio', $event)"
-          >
-            <option v-for="t in store.mpvTracks.filter((t) => t.kind === 'audio')" :key="t.id" :value="t.id">
-              {{ t.title || t.lang || `音轨#${t.id}` }}{{ t.selected ? ' ✓' : '' }}
-            </option>
-          </select>
+          <span v-if="store.mpvTracks.some((t) => t.kind === 'sub')" class="sel-box">
+            <select class="mode-select" title="字幕轨道" @change="onTrackSelect('sub', $event)">
+              <option value="0">字幕：关闭</option>
+              <option v-for="t in store.mpvTracks.filter((t) => t.kind === 'sub')" :key="t.id" :value="t.id">
+                {{ t.title || t.lang || `字幕#${t.id}` }}{{ t.selected ? ' ✓' : '' }}
+              </option>
+            </select>
+          </span>
+          <span v-if="store.mpvTracks.filter((t) => t.kind === 'audio').length > 1" class="sel-box">
+            <select class="mode-select" title="音频轨道" @change="onTrackSelect('audio', $event)">
+              <option v-for="t in store.mpvTracks.filter((t) => t.kind === 'audio')" :key="t.id" :value="t.id">
+                {{ t.title || t.lang || `音轨#${t.id}` }}{{ t.selected ? ' ✓' : '' }}
+              </option>
+            </select>
+          </span>
         </div>
         <!-- 手动播放 / 高级：默认折叠，有内容在播时不再占主视觉 -->
         <details class="manual" :open="!store.playing">
@@ -2977,14 +2975,16 @@ function pct(x: number): string {
               spellcheck="false"
               placeholder="镜像 URL（可选，多个用逗号分隔；多源聚合逐片换源）"
             />
-            <select
-              v-model="store.newTaskCacheMode"
-              class="mode-select"
-              title="新建任务的缓存模式（默认预缓存）"
-              @change="store.saveCacheModePref()"
-            >
-              <option v-for="o in cacheModeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
-            </select>
+            <span class="sel-box">
+              <select
+                v-model="store.newTaskCacheMode"
+                class="mode-select"
+                title="新建任务的缓存模式（默认预缓存）"
+                @change="store.saveCacheModePref()"
+              >
+                <option v-for="o in cacheModeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+              </select>
+            </span>
           </div>
           <p class="url-hint">
             支持 m3u8 / mpd / mp4 直链；网页链接会自动扫描内嵌流，安装
@@ -3077,45 +3077,49 @@ function pct(x: number): string {
             </div>
             <label class="field">
               <span class="field-label">片源</span>
-              <select
-                class="side-select"
-                :value="playCtx.sourceIndex ?? 0"
-                :disabled="switchingSource || (playCtx.sources?.length ?? 0) < 2"
-                :title="
-                  catalog.playSourcesLoading
-                    ? '正在加载全部片源…'
-                    : (playCtx.sources?.length ?? 0) < 2
-                      ? '该片只有当前这一个片源'
-                      : '换到同片的另一个采集站'
-                "
-                @change="onPickSource"
-              >
-                <option v-if="!playCtx.sources?.length" :value="0">
-                  {{ playCtx.siteName || '当前来源' }}
-                </option>
-                <option
-                  v-for="(s, si) in playCtx.sources || []"
-                  :key="`${s.api}-${s.vodId}`"
-                  :value="si"
+              <span class="sel-box grow">
+                <select
+                  class="side-select"
+                  :value="playCtx.sourceIndex ?? 0"
+                  :disabled="switchingSource || (playCtx.sources?.length ?? 0) < 2"
+                  :title="
+                    catalog.playSourcesLoading
+                      ? '正在加载全部片源…'
+                      : (playCtx.sources?.length ?? 0) < 2
+                        ? '该片只有当前这一个片源'
+                        : '换到同片的另一个采集站'
+                  "
+                  @change="onPickSource"
                 >
-                  {{ sourceLabel(s) }}{{ si === playCtx.sourceIndex ? '（当前）' : '' }}
-                </option>
-              </select>
+                  <option v-if="!playCtx.sources?.length" :value="0">
+                    {{ playCtx.siteName || '当前来源' }}
+                  </option>
+                  <option
+                    v-for="(s, si) in playCtx.sources || []"
+                    :key="`${s.api}-${s.vodId}`"
+                    :value="si"
+                  >
+                    {{ sourceLabel(s) }}{{ si === playCtx.sourceIndex ? '（当前）' : '' }}
+                  </option>
+                </select>
+              </span>
             </label>
             <label class="field">
               <span class="field-label">线路</span>
-              <select
-                class="side-select"
-                :value="playCtx.groupIndex ?? 0"
-                :disabled="switchingGroup || playGroups.length < 2"
-                :title="playGroups.length < 2 ? '该片源只有一个线路' : '换同一片源内的其它播放线路'"
-                @change="onPickGroupSelect"
-              >
-                <option v-if="!playGroups.length" :value="0">默认线路</option>
-                <option v-for="(g, gi) in playGroups" :key="`${g.from}-${gi}`" :value="gi">
-                  {{ g.from }} · {{ g.episodes.length }} 集{{ gi === playCtx.groupIndex ? '（当前）' : '' }}
-                </option>
-              </select>
+              <span class="sel-box grow">
+                <select
+                  class="side-select"
+                  :value="playCtx.groupIndex ?? 0"
+                  :disabled="switchingGroup || playGroups.length < 2"
+                  :title="playGroups.length < 2 ? '该片源只有一个线路' : '换同一片源内的其它播放线路'"
+                  @change="onPickGroupSelect"
+                >
+                  <option v-if="!playGroups.length" :value="0">默认线路</option>
+                  <option v-for="(g, gi) in playGroups" :key="`${g.from}-${gi}`" :value="gi">
+                    {{ g.from }} · {{ g.episodes.length }} 集{{ gi === playCtx.groupIndex ? '（当前）' : '' }}
+                  </option>
+                </select>
+              </span>
             </label>
             <p class="field-hint">换片源 / 线路会自动停在同名的集上。</p>
           </div>
@@ -4399,7 +4403,7 @@ h4 {
   flex: 1;
   min-width: 0;
   height: 30px;
-  padding: 0 26px 0 9px;
+  padding: 0 9px;
   border: 1px solid var(--line-2);
   border-radius: var(--r-sm);
   background-color: var(--panel-2);
@@ -4407,9 +4411,6 @@ h4 {
   font-size: var(--fs-2xs);
   cursor: pointer;
   appearance: none;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%237b879b' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 9px center;
   text-overflow: ellipsis;
 }
 .side-select:hover:not(:disabled) {

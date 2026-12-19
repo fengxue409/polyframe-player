@@ -202,6 +202,7 @@ function onDetailToast(msg: string) {
   --card-highlight: inset 0 1px 0 rgb(255 255 255 / 0.028); /* 卡片顶部高光 */
   --scroll-thumb: #302f38;
   --scroll-thumb-hi: #484650;
+  --sel-arrow: #7b879b; /* 下拉箭头（.sel-box 伪元素）描边色 */
   --skeleton: #222229;
   --skeleton-glow: rgb(255 255 255 / 0.055);
   --toast-bg: rgb(33 31 39 / 0.96);
@@ -272,6 +273,7 @@ function onDetailToast(msg: string) {
   --card-highlight: none;
   --scroll-thumb: #c6cedd;
   --scroll-thumb-hi: #a9b4c8;
+  --sel-arrow: #4d5972;
   --skeleton: #e8ecf4;
   --skeleton-glow: rgb(255 255 255 / 0.9);
   --toast-bg: rgb(255 255 255 / 0.97);
@@ -577,24 +579,50 @@ textarea {
 }
 select {
   cursor: pointer;
-  padding-right: 26px;
+  /*
+   * 箭头不能画在 select 自己的 background-image 上：旧版 WebView2 的下拉弹层
+   * 会让「当前选中行」继承 select 的背景图，并在弹层里平铺成箭头花纹。
+   * 现在统一由外层 .sel-box 的伪元素画箭头，select 只负责盒子本身。
+   */
   appearance: none;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%237b879b' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 9px center;
 }
 /*
- * 亮色皮肤的下拉箭头：色值写在 data URI 里，没法用变量插值，
- * 只能整条重写。不改的话浅底上是一条几乎看不见的浅灰箭头。
+ * 下拉的外壳：相对定位容器 + 右侧自绘箭头。
+ * 结构与布局无关紧要，关键是伪元素不会被 option 行继承。
  */
-:root[data-theme='light'] select {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%234d5972' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E");
+.sel-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  vertical-align: middle;
+}
+/* 表单里需要占满一行的下拉（父级是 flex 行时） */
+.sel-box.grow {
+  flex: 1 1 0%;
+}
+.sel-box > select {
+  width: 100%;
+  padding-right: 26px;
+}
+.sel-box::after {
+  content: '';
+  position: absolute;
+  right: 9px;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  margin-top: -5px;
+  border-right: 1.6px solid var(--sel-arrow);
+  border-bottom: 1.6px solid var(--sel-arrow);
+  transform: rotate(45deg);
+  pointer-events: none;
 }
 /*
- * 下拉弹层里的每一行都是原生渲染的，尺寸/底色跟着 <select> 自己的计算样式走：
- * select 为了放自绘箭头带了 26px 右内边距和一条 background-image，弹层就会
- * 首项高度塌陷、箭头纹理被平铺成一片花纹（Windows/WebView2 上尤其明显）。
- * 给 option 一套显式样式，切断从 select 继承下来的边距与背景。
+ * 下拉弹层里的每一行都是原生渲染的，尺寸/底色跟着 <select> 自己的计算样式走。
+ * 旧版 WebView2 会忽略 option 的 background 覆盖，把 select 的箭头背景图平铺成花纹，
+ * 所以箭头已改由 .sel-box 伪元素绘制，这里再补一层显式样式兜底。
  */
 select option,
 select optgroup {
@@ -636,7 +664,7 @@ input[type='number'] {
   font-variant-numeric: tabular-nums;
 }
 
-/* 下拉（带语义底色：任务缓存模式用） */
+/* 下拉（带语义底色：任务缓存模式用）；右内边距由 .sel-box > select 统一给 */
 .mode-select {
   flex: none;
   width: auto;
@@ -644,14 +672,13 @@ input[type='number'] {
   border-color: var(--line-2);
   color: var(--text);
   font-size: var(--fs-xs);
-  padding: 6px 26px 6px 9px;
+  padding: 6px 9px;
   border-radius: var(--r-sm);
 }
 .mode-select.inline {
-  padding: 2px 22px 2px 6px;
+  padding: 2px 6px;
   font-size: var(--fs-2xs);
   border-radius: var(--r-sm);
-  background-position: right 7px center;
 }
 select.cm-online {
   background-color: var(--warn-bg);

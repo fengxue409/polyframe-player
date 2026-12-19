@@ -77,11 +77,13 @@ function providerHint(kind: string): string {
         <h3>添加账号</h3>
         <div class="field">
           <label>网盘</label>
-          <select v-model="nd.form.provider">
-            <option v-for="p in nd.providers" :key="p.kind" :value="p.kind">
-              {{ p.name }}{{ p.supportsShare ? '（支持分享）' : '' }}
-            </option>
-          </select>
+          <span class="sel-box grow">
+            <select v-model="nd.form.provider">
+              <option v-for="p in nd.providers" :key="p.kind" :value="p.kind">
+                {{ p.name }}{{ p.supportsShare ? '（支持分享）' : '' }}
+              </option>
+            </select>
+          </span>
         </div>
         <div class="field">
           <label>备注名</label>
