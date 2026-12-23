@@ -18,6 +18,23 @@ pub fn decrypt_aes128(ciphertext: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Resul
         .map_err(|e| format!("解密失败（PKCS7 校验不过）: {e:?}"))
 }
 
+/// AES-128-CBC 按块解密（不做 PKCS7 去填充）。
+///
+/// 源探测只抓分片头部若干 KB，密文被截断时 PKCS7 校验必然失败；这里按整块解出
+/// 明文前缀即可（TS 的 PAT/PMT/SPS 都在开头）。
+pub fn decrypt_aes128_blocks(ciphertext: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Result<Vec<u8>, String> {
+    let n = ciphertext.len() / 16 * 16;
+    if n == 0 {
+        return Err("密文不足一个 AES 块".into());
+    }
+    let mut buf = ciphertext[..n].to_vec();
+    let mut dec = Aes128CbcDec::new_from_slices(key, iv).map_err(|e| format!("key/iv 非法: {e}"))?;
+    for chunk in buf.chunks_exact_mut(16) {
+        dec.decrypt_block_mut(chunk.try_into().expect("chunk is 16 bytes"));
+    }
+    Ok(buf)
+}
+
 /// IV 解析：显式 hex（0x 可选）或媒体序列号派生（u128 big-endian）
 pub fn iv_from(spec: Option<&str>, media_seq: u64) -> Result<[u8; 16], String> {
     match spec {
@@ -63,6 +80,18 @@ mod tests {
     fn wrong_key_fails() {
         let ct = encrypt(b"hello world pad!!", &[1u8; 16], &[2u8; 16]);
         assert!(decrypt_aes128(&ct, &[3u8; 16], &[2u8; 16]).is_err());
+    }
+
+    #[test]
+    fn block_decrypt_ignores_padding() {
+        let key = [7u8; 16];
+        let iv = [9u8; 16];
+        let plain: Vec<u8> = (0..188).map(|i| (i % 251) as u8).collect();
+        let ct = encrypt(&plain, &key, &iv);
+        // 模拟只抓到前 128 字节（不是 16 倍数也无妨，按块解）
+        let pt = decrypt_aes128_blocks(&ct[..130], &key, &iv).unwrap();
+        assert_eq!(pt.len(), 128);
+        assert_eq!(&pt[..], &plain[..128]);
     }
 
     #[test]

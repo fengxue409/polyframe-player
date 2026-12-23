@@ -57,7 +57,7 @@ impl Diagnostics {
     }
 }
 
-fn data_root(app: &AppHandle) -> tauri::Result<PathBuf> {
+pub(crate) fn data_root(app: &AppHandle) -> tauri::Result<PathBuf> {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         return Ok(PathBuf::from(local).join("PolyFrame"));
     }

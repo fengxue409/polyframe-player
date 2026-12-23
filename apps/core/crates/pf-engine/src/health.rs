@@ -245,29 +245,6 @@ pub fn pick_source(
     Some(cands[(seq % cands.len() as u64) as usize])
 }
 
-/// 播放头水位优先级（值越小越先下载，DESIGN §4.2 buffer_target）：
-///   无锚点 → 顺序下载；锚点前向 0..7 片最高优；后向 ±60s 回看补齐；
-///   前向 8..14 片中优；远前向顺序低优；更早历史最后补。
-pub fn priority(seq: u64, anchor: Option<u64>) -> (u8, i64) {
-    match anchor {
-        None => (2, seq as i64),
-        Some(a) => {
-            let d = seq as i64 - a as i64;
-            if d >= 0 && d <= 7 {
-                (0, d) // 播放头前向 ~60s：马上要播
-            } else if d < 0 && d >= -7 {
-                (1, d) // 后向 ~60s：回看缓存补齐
-            } else if d > 7 && d <= 14 {
-                (2, d) // 前向缓冲窗口
-            } else if d > 14 {
-                (3, d) // 远前向：低优顺序
-            } else {
-                (4, d) // 更早历史：最后补齐
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,33 +355,5 @@ mod tests {
         let now = Instant::now();
         assert_eq!(pick_source(&[a.clone(), b.clone()], &[], now, 0, false), Some(0));
         assert_eq!(pick_source(&[a, b], &[0], now, 0, false), Some(1));
-    }
-
-    #[test]
-    fn priority_windows() {
-        let a = Some(10);
-        // 前向最高优，按距离递增
-        assert_eq!(priority(10, a), (0, 0));
-        assert_eq!(priority(11, a), (0, 1));
-        assert_eq!(priority(17, a), (0, 7));
-        // 后向回看次优
-        assert_eq!(priority(9, a), (1, -1));
-        assert_eq!(priority(3, a), (1, -7));
-        // 前向窗口
-        assert_eq!(priority(18, a), (2, 8));
-        assert_eq!(priority(24, a), (2, 14));
-        // 远前向 / 历史
-        assert_eq!(priority(100, a), (3, 90));
-        assert_eq!(priority(0, a), (4, -10));
-        // 无锚点顺序
-        assert_eq!(priority(5, None), (2, 5));
-        // 水位调度整体次序：前向 < 回看 < 窗口 < 远前向 < 历史
-        let mut v = vec![priority(0, a), priority(100, a), priority(11, a), priority(20, a), priority(9, a)];
-        v.sort();
-        assert_eq!(v[0], (0, 1));
-        assert_eq!(v[1], (1, -1));
-        assert_eq!(v[2], (2, 10));
-        assert_eq!(v[3], (3, 90));
-        assert_eq!(v[4], (4, -10));
     }
 }

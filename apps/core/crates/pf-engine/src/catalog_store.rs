@@ -324,6 +324,26 @@ impl CacheStore {
         Ok(n > 0)
     }
 
+    /// 批量替换已落盘显示名中的旧标注（源站、收藏片源快照、播放历史）
+    pub fn simplify_ad_label(&self, old: &str, new: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        for (table, column) in [
+            ("catalog_sources", "name"),
+            ("favorite_sources", "site_name"),
+            ("play_history", "site_name"),
+        ] {
+            conn.execute(
+                &format!(
+                    "UPDATE {table} SET {column}=REPLACE({column}, ?1, ?2) \
+                     WHERE {column} LIKE '%' || ?1 || '%'"
+                ),
+                rusqlite::params![old, new],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     // ---------- 收藏（favorites + favorite_sources） ----------
 
     fn row_to_fav(r: &rusqlite::Row) -> rusqlite::Result<FavoriteRow> {

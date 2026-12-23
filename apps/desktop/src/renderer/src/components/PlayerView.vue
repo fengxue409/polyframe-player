@@ -4,7 +4,7 @@ import { isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { RpcMethod, type CacheMode } from '@polyframe/shared'
 import { usePlayerStore } from '../stores/player'
-import { useCatalogStore } from '../stores/catalog'
+import { useCatalogStore, formatSourceResolution, parseSeason, type PlaySeasonRef } from '../stores/catalog'
 import { useHistoryStore } from '../stores/history'
 import { useDanmakuStore } from '../stores/danmaku'
 import DanmakuLayer from './DanmakuLayer.vue'
@@ -46,6 +46,8 @@ const switchingGroup = ref(false)
 /** P22 跨站换源进行中 */
 const switchingSource = ref(false)
 const sideError = ref('')
+/** 正在切换系列中的另一季 */
+const switchingSeason = ref(false)
 /** 当前播放位置/时长（侧栏进度条；与进度上报的 5s 节流互不影响） */
 const playPos = ref(0)
 const playDur = ref(0)
@@ -58,6 +60,11 @@ const currentEpName = computed(
   () => catalog.currentEpisode?.name ?? playCtx.value?.subtitle ?? ''
 )
 const ctxContent = computed(() => cleanRichText(playCtx.value?.content ?? ''))
+
+/** 侧栏「系列」：同系列各季（自动搜索聚合，只有 ≥2 季时才渲染） */
+const playSeasons = computed(() => catalog.seasonList)
+/** 当前片名里的季号（无季标记按第 1 季算，与聚合口径一致） */
+const currentSeason = computed(() => parseSeason(playCtx.value?.title ?? '')?.season ?? 1)
 
 /** 剧集折叠后的可见窗口：始终把当前集包含在预览里，否则换集后「当前集看不见」 */
 const visibleEps = computed(() => {
@@ -205,7 +212,25 @@ function onPickGroupSelect(ev: Event): void {
 
 /** 手动刷新片源列表（自动补齐失败 / 刚增删了采集站时用） */
 function refreshPlaySources(): void {
-  void catalog.syncPlaySources(true)
+  void (async () => {
+    await catalog.syncPlaySources(true)
+    await catalog.probePlaySources(true)
+  })()
+}
+
+/** 侧栏切系列里的另一季：看过的那一季续播，没看过的从第 1 集开始 */
+async function onPickSeason(season: PlaySeasonRef): Promise<void> {
+  if (switchingSeason.value || season.season === currentSeason.value || picking.value >= 0) return
+  sideError.value = ''
+  flushProgress()
+  switchingSeason.value = true
+  try {
+    await catalog.switchPlaySeason(season)
+  } catch (e) {
+    sideError.value = (e as Error).message
+  } finally {
+    switchingSeason.value = false
+  }
 }
 
 /** 片源显示名：同名采集站（镜像/同名站）补上域名，避免下拉里出现两个一模一样的名字 */
@@ -218,6 +243,19 @@ function sourceLabel(source: { api: string; siteName: string }): string {
   } catch {
     return base
   }
+}
+
+/** 片源检测结果（catalog.source.probe，按 api|vodId 缓存） */
+function sourceProbeOf(source: { api: string; vodId: string }) {
+  return catalog.sourceProbes[`${source.api}|${source.vodId}`]
+}
+
+/** 片源下拉里的清晰度标签：检测中 / 不可用 / 1080P / 原画 */
+function sourceResolutionLabel(source: { api: string; vodId: string }): string {
+  const p = sourceProbeOf(source)
+  if (!p) return catalog.sourceProbing ? '检测中…' : ''
+  if (!p.ok) return '不可用'
+  return formatSourceResolution(p)
 }
 
 /** 下拉跨站换源：拉目标站详情后按集名对齐续播 */
@@ -234,6 +272,7 @@ async function onPickSource(ev: Event): Promise<void> {
   switchingSource.value = true
   try {
     await catalog.switchPlaySource(idx)
+    void catalog.probePlaySources()
   } catch (e) {
     sideError.value = (e as Error).message
     el.value = String(playCtx.value?.sourceIndex ?? cur)
@@ -261,6 +300,8 @@ watch(
     epExpanded.value = false
     // 侧栏「播放源」自动补齐：同一部片在全部采集站的条目（只影响下拉，不动播放）
     void catalog.syncPlaySources()
+    // 侧栏「系列」自动补齐：同系列其它季（只影响胶囊，不动播放）
+    void catalog.syncPlaySeasons()
   }
 )
 
@@ -305,6 +346,10 @@ watch(
     })
     // 起播后补一次片源列表：收藏/历史/本地任务起播时上下文里往往只有 1 个片源
     void catalog.syncPlaySources()
+    // 播放源自动检测：可播性 + 最高支持分辨率，不可用的源自动剔除
+    void catalog.probePlaySources()
+    // 系列列表同理（同一部片的其它季）
+    void catalog.syncPlaySeasons()
   },
   { flush: 'post' }
 )
@@ -314,6 +359,7 @@ watch(
   () => store.route === 'player',
   (visible) => {
     if (visible) void catalog.syncPlaySources()
+    if (visible) void catalog.syncPlaySeasons()
   }
 )
 
@@ -409,12 +455,83 @@ function onTimeUpdate(ev: Event): void {
   // 侧栏进度条每拍都跟（不节流），进度上报才按 5s 节流
   playPos.value = Number.isFinite(v.currentTime) ? v.currentTime : 0
   playDur.value = Number.isFinite(v.duration) ? v.duration : 0
+  // 续播定位/跳转进行中不碰时间轴，避免和 pendingSeek 抢
   if (catalog.pendingSeek > 0 || v.seeking) return
+  jumpBufferedGap()
   store.flushWatchProgress(false)
   const now = Date.now()
   if (now - lastReport < 5000) return
   lastReport = now
   reportProgress(v.currentTime, v.duration)
+}
+
+// ---- 失败分片兜底：自动跨过缓冲缺口 ----
+/**
+ * 个别分片下载失败时，hls.js 会跳过它继续拉后面的分片，播放器的缓冲区里就留下
+ * 一段空洞（buffered 出现两段）。浏览器不会自己跨过缺口 —— 播放头撞到前一段末尾
+ * 就停住转圈，看起来和卡死一样。这里在播放头贴近缺口时把时间轴拨到下一段已缓冲内容，
+ * 等于「跳过这几秒坏分片继续看」。
+ */
+const GAP_JUMP_MAX_SEC = 30
+const gapHint = ref('')
+let gapHintTimer: number | null = null
+let lastGapLogAt = 0
+
+function jumpBufferedGap(): boolean {
+  const v = videoEl.value
+  if (!v || store.engine !== 'hls' || store.miniActive || !store.playing || v.seeking || v.paused) return false
+  const b = v.buffered
+  if (!b || b.length < 2) return false
+  const t = v.currentTime
+  let idx = -1
+  for (let i = 0; i < b.length; i += 1) {
+    if (t >= b.start(i) - 0.05 && t <= b.end(i) + 0.3) {
+      idx = i
+      break
+    }
+  }
+  if (idx < 0 || idx + 1 >= b.length) return false
+  const end = b.end(idx)
+  const next = b.start(idx + 1)
+  // 还没贴到缺口；缺口大得像整段没下下来 —— 都不该悄悄跳
+  if (t < end - 0.3 || next <= end || next - end > GAP_JUMP_MAX_SEC) return false
+  const skipped = next - end
+  v.currentTime = next + 0.05
+  markStall(false)
+  if (Date.now() - lastGapLogAt > 3000) {
+    lastGapLogAt = Date.now()
+    store.pushLog('warn', `跳过 ${skipped.toFixed(1)} 秒无法下载的分片，继续播放`)
+  }
+  gapHint.value = `已跳过 ${skipped.toFixed(1)} 秒无法下载的分片`
+  if (gapHintTimer !== null) window.clearTimeout(gapHintTimer)
+  gapHintTimer = window.setTimeout(() => {
+    gapHintTimer = null
+    gapHint.value = ''
+  }, 2600)
+  return true
+}
+
+/** waiting/stalled：先看是不是卡在缺口上，跳过去；否则才进入「无画面」提示 */
+function onVideoWaiting(): void {
+  if (jumpBufferedGap()) return
+  markStall(true)
+  // 卡在缺口时不会再触发 timeupdate：等后续分片落进缓冲区后自己再跳一次
+  scheduleGapRetry()
+}
+
+/** 缺口重试：每 700ms 看一眼，最多 5.6s（足够一个分片重新下回来） */
+let gapRetryTimer: number | null = null
+function scheduleGapRetry(): void {
+  if (gapRetryTimer !== null) return
+  let tries = 0
+  const tick = (): void => {
+    gapRetryTimer = null
+    if (tries >= 8 || !store.playing || store.engine !== 'hls') return
+    if (jumpBufferedGap()) return
+    tries += 1
+    gapRetryTimer = window.setTimeout(tick, 700)
+  }
+  gapRetryTimer = window.setTimeout(tick, 700)
 }
 
 /** 续播定位：pendingSeek > 0 时在 canplay 后 seek 一次 */
@@ -1639,6 +1756,8 @@ const fsBarHover = ref(false)
  * 依赖 Tauri 的 isMaximized + onResized（与标题栏的 WindowControls 同一套 API）。
  */
 const winMaximized = ref(false)
+/** 是否跑在桌面壳里：浏览器里没有窗口可放大，控制条不显示这一档 */
+const desktopReady = isTauri()
 let winMaxUnlisten: (() => void) | undefined
 onMounted(() => {
   if (!isTauri()) return
@@ -1649,6 +1768,24 @@ onMounted(() => {
   refresh()
   win.onResized(refresh).then((un) => { winMaxUnlisten = un }).catch(() => {})
 })
+
+/**
+ * 「放大」= 窗口最大化，**不是**全屏。
+ *
+ * 与全屏的差别就在这一条边界：不接管整块屏幕，标题栏和 Windows 任务栏都保留，
+ * 画面随窗口一起变大；窗口已是最大化时再点一次就是还原。
+ * 控制条的收起/唤出沿用 winMaximized 那套既有逻辑（见 fsIdleBlocked）。
+ */
+async function toggleWinMaximize(): Promise<void> {
+  if (!isTauri()) return
+  const win = getCurrentWindow()
+  try {
+    await win.toggleMaximize()
+    winMaximized.value = await win.isMaximized()
+  } catch (e) {
+    store.pushLog('warn', `切换放大模式失败：${(e as Error).message}`)
+  }
+}
 
 /**
  * 什么情况下禁止收起。逐条都是「收起来会让人骂」的场景：
@@ -1763,6 +1900,8 @@ watch(
  * 都不覆盖时退回最远的一段 —— 浅色底只做「还能拖多远」的提示，不追求精确。
  */
 function syncBuffered(): void {
+  // 缓冲区有新内容：若播放头正卡在失败分片的缺口上，立刻跨过去
+  jumpBufferedGap()
   const v = videoEl.value
   if (!v || store.engine === 'mpv') {
     bufEnd.value = 0
@@ -2488,8 +2627,8 @@ function pct(x: number): string {
             @error="onVideoError"
             @durationchange="onDurationChange"
             @seeking="onSeeking"
-            @waiting="markStall(true)"
-            @stalled="markStall(true)"
+            @waiting="onVideoWaiting"
+            @stalled="onVideoWaiting"
             @playing="onPlaying"
             @play="onVideoPlayState(false)"
             @pause="onVideoPlayState(true)"
@@ -2502,6 +2641,8 @@ function pct(x: number): string {
           <DanmakuLayer ref="dmLayer" :video="videoEl" :duration="mediaDuration" />
           <!-- P48：← → 跳转的即时反馈（1.1s 后自动消失，不占布局、不挡控制条） -->
           <div v-if="seekHint" class="seek-hint">{{ seekHint }}</div>
+          <!-- 失败分片兜底：自动跨过缓冲缺口时给一句反馈（2.6s 自动消失） -->
+          <div v-if="gapHint" class="gap-hint">{{ gapHint }}</div>
           <div v-if="!store.playing && !store.playerError" class="placeholder">
             <p>输入 HLS / MP4 直链后点击「播放」</p>
             <p class="dim small">双内核：hls.js 页内播放 / libmpv 子窗口渲染 · 经本地代理分片缓存</p>
@@ -2811,6 +2952,50 @@ function pct(x: number): string {
                   <rect x="8.1" y="8.4" width="5" height="3.6" rx="0.9" fill="currentColor" />
                 </svg>
               </button>
+              <!--
+                放大：窗口最大化，不是全屏 —— 标题栏与 Windows 任务栏都保留，
+                画面随窗口一起放大。全屏已经接管整屏，这一档就让位给「全屏」按钮。
+              -->
+              <button
+                v-if="!isFullscreen && desktopReady"
+                class="fs-icon tip-end"
+                :data-tip="winMaximized ? '还原窗口' : '放大（窗口最大化，保留任务栏）'"
+                :aria-label="winMaximized ? '还原窗口' : '放大窗口'"
+                @click="toggleWinMaximize"
+              >
+                <svg class="ico-max" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                  <template v-if="winMaximized">
+                    <rect
+                      x="2.2"
+                      y="4.9"
+                      width="8.9"
+                      height="8.9"
+                      rx="1.3"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.4"
+                    />
+                    <path
+                      d="M5.3 4.9V3.4a1.3 1.3 0 011.3-1.3h5.9a1.3 1.3 0 011.3 1.3v5.9a1.3 1.3 0 01-1.3 1.3h-1.5"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.4"
+                      stroke-linecap="round"
+                    />
+                  </template>
+                  <rect
+                    v-else
+                    x="2.55"
+                    y="2.55"
+                    width="10.9"
+                    height="10.9"
+                    rx="1.4"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                  />
+                </svg>
+              </button>
               <button
                 class="fs-icon tip-end"
                 :data-tip="fsAny ? '退出全屏（Esc）' : '全屏'"
@@ -3050,6 +3235,35 @@ function pct(x: number): string {
             </div>
           </div>
 
+          <!-- 系列：同系列其它季（按片名自动搜索聚合；只有 ≥2 季时才出现） -->
+          <div v-if="playSeasons.length > 1" class="side-block series-block">
+            <div class="block-head">
+              <h4>系列<span class="count">{{ playSeasons.length }}</span></h4>
+              <div class="nav-mini">
+                <span v-if="switchingSeason" class="switching">
+                  <span class="spin" aria-hidden="true"></span>切换中…
+                </span>
+                <span v-else-if="catalog.playSeasonsLoading" class="switching">
+                  <span class="spin" aria-hidden="true"></span>加载系列…
+                </span>
+              </div>
+            </div>
+            <div class="season-chips">
+              <button
+                v-for="s in playSeasons"
+                :key="s.season"
+                type="button"
+                class="season-chip"
+                :class="{ active: s.season === currentSeason }"
+                :title="s.name"
+                :disabled="switchingSeason || picking >= 0"
+                @click="onPickSeason(s)"
+              >
+                {{ s.label }}
+              </button>
+            </div>
+          </div>
+
           <!-- P22 播放源：片源（跨站）+ 线路集中在一处，统一用下拉切换 -->
           <div class="side-block source-block">
             <div class="block-head">
@@ -3061,8 +3275,13 @@ function pct(x: number): string {
                 <span v-else-if="catalog.playSourcesLoading" class="switching">
                   <span class="spin" aria-hidden="true"></span>加载片源…
                 </span>
+                <span v-else-if="catalog.sourceProbing" class="switching">
+                  <span class="spin" aria-hidden="true"></span>检测片源…
+                </span>
                 <span v-else-if="playCtx.sources?.length" class="src-count">
-                  {{ playCtx.sources.length }} 个片源
+                  {{ playCtx.sources.length }} 个片源{{
+                    catalog.playSourcesRemoved ? `（已剔除 ${catalog.playSourcesRemoved} 个不可用）` : ''
+                  }}
                 </span>
                 <button
                   class="mini"
@@ -3099,7 +3318,9 @@ function pct(x: number): string {
                     :key="`${s.api}-${s.vodId}`"
                     :value="si"
                   >
-                    {{ sourceLabel(s) }}{{ si === playCtx.sourceIndex ? '（当前）' : '' }}
+                    {{ sourceLabel(s) }}{{
+                      sourceResolutionLabel(s) ? ` · ${sourceResolutionLabel(s)}` : ''
+                    }}{{ si === playCtx.sourceIndex ? '（当前）' : '' }}
                   </option>
                 </select>
               </span>
@@ -3121,7 +3342,7 @@ function pct(x: number): string {
                 </select>
               </span>
             </label>
-            <p class="field-hint">换片源 / 线路会自动停在同名的集上。</p>
+            <p class="field-hint">换片源 / 线路会自动停在同名的集上；播放时自动检测片源，不可用的源会被剔除。</p>
           </div>
 
           <!-- 播放状态与进度：切集/收起侧栏都不打断播放，这里实时跟随 -->
@@ -3444,6 +3665,22 @@ video {
   white-space: nowrap;
   pointer-events: none;
   z-index: 6;
+}
+/* 分片失败兜底提示：与 seek-hint 同一套观感，位置更靠上，不挡控制条 */
+.gap-hint {
+  position: absolute;
+  left: 50%;
+  top: 14px;
+  transform: translateX(-50%);
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.68);
+  color: #ffd8a8;
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 7;
 }
 .placeholder {
   position: absolute;
@@ -4388,6 +4625,43 @@ h4 {
 .source-block {
   gap: 8px;
 }
+/* 系列（季）胶囊：当前季高亮，其余点一下换季 */
+.series-block {
+  gap: 8px;
+}
+.season-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.season-chip {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-pill);
+  background: var(--panel-2);
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+.season-chip:hover:not(:disabled) {
+  border-color: var(--line-hover);
+  color: var(--text);
+}
+.season-chip.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--text);
+}
+.season-chip:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
 .field {
   display: flex;
   align-items: center;
@@ -4946,7 +5220,8 @@ h4 {
 .vc-vol-mute.active {
   color: var(--accent-ink);
 }
-.ico-fullscreen {
+.ico-fullscreen,
+.ico-max {
   display: block;
 }
 

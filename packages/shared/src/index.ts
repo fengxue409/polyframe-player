@@ -195,6 +195,28 @@ export interface CachePolicy {
   capacityGb: number
 }
 
+/** P59 下载并发配置（与 Rust pf_engine::DownloadConfig 同构） */
+export interface DownloadConfig {
+  /** 单任务最大下载连接数（1..=16，下一次起 job 生效） */
+  connections: number
+  /** 播放任务出网时预取任务保留的并发分片数（1..=4，下一轮取件生效） */
+  prefetchSlots: number
+}
+
+/**
+ * 网络出口（与 Rust pf_parser::ProxyMode 同构）
+ *
+ * - `system`：跟随 Windows 系统代理（默认，历史行为）
+ * - `direct`：忽略系统/环境代理直连
+ *
+ * 源站对海外出口 IP 常见 HTTP 444 直拒，表现为「换了好几个源都播不了」。
+ */
+export type NetProxyMode = 'system' | 'direct'
+
+export interface NetConfig {
+  mode: NetProxyMode
+}
+
 // ---------- P46 剧集预缓存（与 Rust pf_engine::PrefetchStatus 同构） ----------
 
 /** off = 只保留「播完顺延」；ahead = 后续 N 集；all = 剩余全部 */
@@ -364,6 +386,25 @@ export interface CatalogProbeAllItem {
   latencyMs?: number | null
   samples?: number
   error?: string | null
+}
+
+/** 播放源检测结果（catalog.source.probe 单条）：是否可播 + 最高支持分辨率 */
+export interface SourceProbeResult {
+  api: string
+  vodId: string
+  ok: boolean
+  /** 最高支持高度（如 1080）；源只有单档且无法从流里读出时为 null */
+  maxHeight?: number | null
+  width?: number | null
+  height?: number | null
+  /** 规范化分辨率文本，如 1920x1080 */
+  resolution?: string | null
+  /** hls-master / hls-media / mp4 */
+  kind?: string
+  episodeName?: string
+  resolvedUrl?: string
+  latencyMs?: number
+  error?: string
 }
 
 /** 搜索聚合卡片：同一影片（normalize(name)+year 去重后）跨站聚合 */
@@ -916,6 +957,12 @@ export const RpcMethod = {
   SeriesPrefetchStatus: 'series.prefetch_status',
   ConfigGetSeriesPrefetch: 'config.get_series_prefetch',
   ConfigSetSeriesPrefetch: 'config.set_series_prefetch',
+  // ---------- 网络出口（系统代理 / 直连） ----------
+  ConfigGetNet: 'config.get_net',
+  ConfigSetNet: 'config.set_net',
+  // ---------- P59 多连接分段预缓存 ----------
+  ConfigGetDownload: 'config.get_download',
+  ConfigSetDownload: 'config.set_download',
   // P19 片源内容缓存
   CacheSrcStats: 'cache.src_stats',
   CacheSrcClear: 'cache.src_clear',
@@ -948,6 +995,7 @@ export const RpcMethod = {
   CatalogSourcePresets: 'catalog.source.presets',
   CatalogSourceImport: 'catalog.source.import',
   CatalogSourceProbeAll: 'catalog.source.probe_all',
+  CatalogSourceProbe: 'catalog.source.probe',
   CatalogSearch: 'catalog.search',
   CatalogDetail: 'catalog.detail',
   CatalogFavoriteList: 'catalog.favorite.list',
@@ -1144,6 +1192,16 @@ export interface RpcMethodMap {
     params: { retainDays?: number; unfinishedDays?: number; capacityGb?: number }
     result: CachePolicy
   }
+  // ---------- 网络出口（系统代理 / 直连） ----------
+  'config.get_net': { params: undefined; result: NetConfig }
+  'config.set_net': { params: { mode: NetProxyMode }; result: NetConfig }
+  // ---------- P59 多连接分段预缓存 ----------
+  /** 下载并发配置（connections 下一次起 job 生效；prefetchSlots 下一轮取件生效） */
+  'config.get_download': { params: undefined; result: DownloadConfig }
+  'config.set_download': {
+    params: { connections?: number; prefetchSlots?: number }
+    result: DownloadConfig
+  }
   // ---------- P19 片源内容缓存 ----------
   'cache.src_stats': { params: undefined; result: { stats: SrcCacheStats; policy: SrcCachePolicy } }
   /** 清空片源缓存（kind 缺省 = 全清）；返回删除条数与释放字节 */
@@ -1234,6 +1292,14 @@ export interface RpcMethodMap {
   'catalog.source.probe_all': {
     params: { ids?: string[] }
     result: { ok: number; fail: number; results: CatalogProbeAllItem[] }
+  }
+  /** 播放源自动检测：逐源判定是否可播 + 最高支持分辨率（不可用的由前端剔除） */
+  'catalog.source.probe': {
+    params: {
+      sources: Array<{ api: string; vodId: string; sourceId?: string; siteName?: string }>
+      episodeName?: string
+    }
+    result: { results: SourceProbeResult[] }
   }
   /** 聚合全部启用源站。相似搜索在结果第一页补充近似片名。 */
   'catalog.search': {

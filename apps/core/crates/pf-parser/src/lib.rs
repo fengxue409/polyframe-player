@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub mod cms;
+pub mod crypto;
 pub mod parseurl;
+pub mod resolution;
 pub mod sourcelist;
 
 /// 视频协议类型（与 packages/shared 的 Protocol 同构）
@@ -443,6 +445,51 @@ async fn read_limited(resp: &mut reqwest::Response, max: usize, url: &str) -> Re
 pub const BROWSER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
+// ---------- 网络出口策略（设置页「网络出口」） ----------
+
+/// 内核出网走哪条路。
+///
+/// - `System`：沿用 reqwest 的 `system-proxy` 特性，跟随 Windows 系统代理（历史行为，默认）
+/// - `Direct`：构造 client 时显式 `no_proxy()`，忽略系统/环境代理直连
+///
+/// 为什么要做成开关：系统代理（如 v2rayN 的 127.0.0.1:10808）会把源站请求送到海外出口，
+/// 而不少采集站/播放页对海外 IP 直接回 `HTTP 444` 并关连接 —— 症状就是「换了好几个源
+/// 都播不了、页面也扫不出流」。同一 URL 直连 200、走代理 444，靠开关兜住。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProxyMode {
+    System,
+    Direct,
+}
+
+/// 进程级出口策略（0 = System，1 = Direct）
+static PROXY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_proxy_mode(mode: ProxyMode) {
+    PROXY_MODE.store(
+        match mode {
+            ProxyMode::System => 0,
+            ProxyMode::Direct => 1,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn proxy_mode() -> ProxyMode {
+    match PROXY_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => ProxyMode::Direct,
+        _ => ProxyMode::System,
+    }
+}
+
+/// 给 reqwest 构造器套上当前出口策略（Direct 时忽略系统/环境代理）。
+/// 所有内核侧 client 都必须经过这里构建，否则开关对它无效。
+pub fn with_proxy(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    match proxy_mode() {
+        ProxyMode::Direct => builder.no_proxy(),
+        ProxyMode::System => builder,
+    }
+}
+
 /// 软失败（值得重试）：403（WAF/防盗链风控，如非凡 ffzy CDN）、425/429（频控）、5xx（边缘节点抖动）。
 /// 404/401 等确定性失败不重试，避免无谓拖延。
 fn is_soft_failure(status: reqwest::StatusCode) -> bool {
@@ -489,7 +536,7 @@ pub async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, S
         let effective: &reqwest::Client = if attempt == 0 {
             client
         } else {
-            retry_client = reqwest::Client::builder()
+            retry_client = with_proxy(reqwest::Client::builder())
                 .user_agent(BROWSER_UA)
                 .build()
                 .map_err(|e| format!("构建重试 client 失败: {e}"))?;

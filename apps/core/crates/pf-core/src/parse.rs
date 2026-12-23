@@ -34,17 +34,24 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
                          (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
+fn client_build() -> reqwest::Client {
+    pf_parser::with_proxy(reqwest::Client::builder())
+        .user_agent(BROWSER_UA)
+        .http1_only()
+        .connect_timeout(Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::limited(8))
+        .build()
+        .unwrap_or_default()
+}
+
+/// 解析服务请求受「网络出口」开关控制：两种策略各缓存一份
 fn client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent(BROWSER_UA)
-            .http1_only()
-            .connect_timeout(Duration::from_secs(6))
-            .redirect(reqwest::redirect::Policy::limited(8))
-            .build()
-            .unwrap_or_default()
-    })
+    static SYSTEM: OnceLock<reqwest::Client> = OnceLock::new();
+    static DIRECT: OnceLock<reqwest::Client> = OnceLock::new();
+    match pf_parser::proxy_mode() {
+        pf_parser::ProxyMode::Direct => DIRECT.get_or_init(client_build),
+        pf_parser::ProxyMode::System => SYSTEM.get_or_init(client_build),
+    }
 }
 
 fn rand_id() -> String {

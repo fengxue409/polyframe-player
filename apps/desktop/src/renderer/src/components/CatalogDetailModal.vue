@@ -8,7 +8,7 @@ import { computed, ref, watch } from 'vue'
 import type { CatalogEpisode, CatalogEpisodeGroup } from '@polyframe/shared'
 import { IconCopy, IconLink, IconPlayArrow, IconStar } from '@arco-design/web-vue/es/icon'
 import CardContextMenu, { type CardMenuAction } from './CardContextMenu.vue'
-import { useCatalogStore } from '../stores/catalog'
+import { useCatalogStore, formatSourceResolution } from '../stores/catalog'
 import { usePlayerStore } from '../stores/player'
 
 const store = useCatalogStore()
@@ -18,7 +18,25 @@ const emit = defineEmits<{ toast: [msg: string] }>()
 const detailGroups = computed(() => store.detail?.groups.filter((g) => g.episodes.length) ?? [])
 /** 换源 chips：聚合卡片里的各站条目 */
 const detailEntries = computed(() => store.detailCard?.entries ?? [])
+/** 自动检测为不可用的片源不展示（当前正在查看的片源始终保留） */
+const playableEntries = computed(() => {
+  const cur = store.detail ? `${store.detail.api}|${store.detail.vodId}` : ''
+  return detailEntries.value.filter((e) => {
+    if (`${e.api}|${e.vodId}` === cur) return true
+    const p = store.sourceProbes[`${e.api}|${e.vodId}`]
+    return !p || p.ok
+  })
+})
+const removedSourceCount = computed(() => detailEntries.value.length - playableEntries.value.length)
 const playingEpisodeUrl = computed(() => player.url)
+
+/** 片源 chip 上的清晰度标签：检测中 / 1080P / 1920×960 / 原画 */
+function entryResolution(e: { api: string; vodId: string }): string {
+  const p = store.sourceProbes[`${e.api}|${e.vodId}`]
+  if (!p) return store.detailProbing ? '检测中…' : ''
+  if (!p.ok) return '不可用'
+  return formatSourceResolution(p)
+}
 
 /** 简介清洗：采集站 vod_content 常带 HTML（<p>、&nbsp; 等），剥标签 + 还原实体 + 压缩空白 */
 const detailContent = computed(() => {
@@ -263,21 +281,24 @@ async function selectCtxAction(key: string): Promise<void> {
             </div>
 
             <!-- 换源：同片多站聚合后可直接比较并切换；软加载只刷新下方剧集区 -->
-            <div v-if="detailEntries.length > 1" class="src-switch">
-              <span class="src-switch-label">片源 {{ detailEntries.length }}</span>
+            <div v-if="playableEntries.length > 1 || removedSourceCount > 0" class="src-switch">
+              <span class="src-switch-label">
+                片源 {{ playableEntries.length }}{{ removedSourceCount ? `（已剔除 ${removedSourceCount} 个不可用）` : '' }}
+              </span>
               <div class="src-chips">
                 <button
-                  v-for="e in detailEntries"
+                  v-for="e in playableEntries"
                   :key="`${e.api}|${e.vodId}`"
                   class="chip"
                   :class="{ active: e.api === store.detail.api && e.vodId === store.detail.vodId }"
                   :disabled="store.detailSwitching"
-                  :title="`${e.siteName}${e.remarks ? ' · ' + e.remarks : ''}`"
+                  :title="`${e.siteName}${e.remarks ? ' · ' + e.remarks : ''}${entryResolution(e) ? ' · ' + entryResolution(e) : ''}`"
                   @click="switchSource(e)"
                   @keydown="onCtxKey($event, { kind: 'source', entry: e })"
                   @contextmenu.prevent="onSourceContext($event, e)"
                 >
                   {{ e.siteName }}<span v-if="e.remarks" class="chip-remark"> · {{ e.remarks }}</span>
+                  <span v-if="entryResolution(e)" class="chip-remark chip-res"> · {{ entryResolution(e) }}</span>
                 </button>
               </div>
             </div>
@@ -577,6 +598,11 @@ async function selectCtxAction(key: string): Promise<void> {
 .chip-remark {
   opacity: 0.7;
   font-size: var(--fs-2xs);
+}
+.chip-res {
+  opacity: 0.9;
+  color: var(--accent, #409eff);
+  font-variant-numeric: tabular-nums;
 }
 
 .detail-actions {

@@ -154,6 +154,13 @@ function destroyHls(): void {
   }
 }
 
+/**
+ * 单集最多自动跳过的失败分片数。
+ * 几片拿不到只是源站抽风，跳过去继续看；超过这个量说明整条线路都不行，
+ * 再跳下去就是一路花屏/漏剧情，不如停下来让用户换源。
+ */
+const FRAG_SKIP_LIMIT = 6
+
 /** 把 hls.js 的 `[networkError]: manifestLoadError` 翻成用户能照着做的话 */
 function describeHlsError(type: string, details: string): string {
   if (details === 'manifestLoadError')
@@ -1359,7 +1366,19 @@ export const usePlayerStore = defineStore('player', {
         return
       }
       if (Hls.isSupported()) {
-        const hls = new Hls({ enableWorker: true })
+        const hls = new Hls({
+          enableWorker: true,
+          // 分片级重试：默认 6 次 × 1s 起、单次最长 64s，弱网下单片能卡一分钟；
+          // 改成 4 次 × 600ms（累计 ≈4.5s）—— 瞬时抖动照旧救得回来，
+          // 真拿不到的分片则尽快走到「跳过」，不让画面干等。
+          fragLoadingMaxRetry: 4,
+          fragLoadingRetryDelay: 600,
+          fragLoadingMaxRetryTimeout: 8_000,
+          manifestLoadingMaxRetry: 4,
+          manifestLoadingRetryDelay: 600,
+          levelLoadingMaxRetry: 5,
+          levelLoadingRetryDelay: 600
+        })
         hlsInstance = hls
         hls.loadSource(src)
         hls.attachMedia(video)
@@ -1377,15 +1396,38 @@ export const usePlayerStore = defineStore('player', {
         // 多半是源站或本地代理抖了一下，重试就能回来）
         let netRetry = 0
         let mediaRetry = 0
+        // 本集已跳过的失败分片数：单片/几片拿不到不该毁掉整集，跳过去继续看；
+        // 超过上限说明这条线路整体不行，回到错误界面让用户换源。
+        let fragSkips = 0
         hls.on(Hls.Events.ERROR, (_evt, data) => {
           if (!data.fatal || attempt !== mediaAttempt) return
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetry < 2) {
-            netRetry++
-            this.pushLog('warn', `播放清单/分片拉取失败（${data.details}），${netRetry}s 后重试 ${netRetry}/2`)
-            window.setTimeout(() => {
-              if (hlsInstance === hls) hls.startLoad()
-            }, netRetry * 1000)
-            return
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            const frag = data.frag
+            const fragFailed = data.details === 'fragLoadError' || data.details === 'fragLoadTimeOut'
+            if (frag && fragFailed) {
+              if (fragSkips < FRAG_SKIP_LIMIT) {
+                fragSkips++
+                this.pushLog(
+                  'warn',
+                  `分片 ${frag.start.toFixed(1)}s–${frag.end.toFixed(1)}s 多次重试仍失败，自动跳过（${fragSkips}/${FRAG_SKIP_LIMIT}）`
+                )
+                // 从这一片之后继续拉流；播放头撞到缺口时由播放页自动跨过去
+                const resumeAt = Math.max(0, frag.end) + 0.05
+                window.setTimeout(() => {
+                  if (hlsInstance === hls) hls.startLoad(resumeAt)
+                }, 0)
+                return
+              }
+              this.pushLog('warn', `失败分片过多（已跳过 ${FRAG_SKIP_LIMIT} 片），停止自动跳过`)
+            }
+            if (netRetry < 3) {
+              netRetry++
+              this.pushLog('warn', `播放清单/分片拉取失败（${data.details}），${netRetry}s 后重试 ${netRetry}/3`)
+              window.setTimeout(() => {
+                if (hlsInstance === hls) hls.startLoad()
+              }, netRetry * 1000)
+              return
+            }
           }
           if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetry < 2) {
             mediaRetry++

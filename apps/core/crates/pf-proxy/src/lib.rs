@@ -995,32 +995,51 @@ fn guard_outbound_target(url: &str) -> Result<(), &'static str> {
 }
 
 /// 图片拉取客户端：浏览器 UA（部分图床拒非浏览器 UA）+ 短总超时
-fn pic_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
-            .http1_only()
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_default()
-    })
+fn pic_client_build() -> reqwest::Client {
+    pf_parser::with_proxy(reqwest::Client::builder())
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+        .http1_only()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_default()
 }
 
 /// 透传专用客户端：无总超时（大文件流式），仅连接/空闲读超时防停摆
+fn raw_client_build() -> reqwest::Client {
+    pf_parser::with_proxy(reqwest::Client::builder())
+        // 浏览器 UA：部分片源 CDN WAF 拦非浏览器 UA（同 pf_parser::BROWSER_UA 口径）
+        .user_agent(pf_parser::BROWSER_UA)
+        .http1_only()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_default()
+}
+
+/// 按当前网络出口策略取缓存 client：两种策略各缓存一份，切换设置后下一次请求即生效
+/// （OnceLock 无法重建，所以不能只留一份）。
+fn cached_client(
+    build: fn() -> reqwest::Client,
+    system: &'static OnceLock<reqwest::Client>,
+    direct: &'static OnceLock<reqwest::Client>,
+) -> &'static reqwest::Client {
+    match pf_parser::proxy_mode() {
+        pf_parser::ProxyMode::Direct => direct.get_or_init(build),
+        pf_parser::ProxyMode::System => system.get_or_init(build),
+    }
+}
+
+fn pic_client() -> &'static reqwest::Client {
+    static SYSTEM: OnceLock<reqwest::Client> = OnceLock::new();
+    static DIRECT: OnceLock<reqwest::Client> = OnceLock::new();
+    cached_client(pic_client_build, &SYSTEM, &DIRECT)
+}
+
 fn raw_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            // 浏览器 UA：部分片源 CDN WAF 拦非浏览器 UA（同 pf-parser::BROWSER_UA 口径）
-            .user_agent(pf_parser::BROWSER_UA)
-            .http1_only()
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_default()
-    })
+    static SYSTEM: OnceLock<reqwest::Client> = OnceLock::new();
+    static DIRECT: OnceLock<reqwest::Client> = OnceLock::new();
+    cached_client(raw_client_build, &SYSTEM, &DIRECT)
 }
 
 // ---------- P9b：网盘鉴权透传（稳定 shim URL） ----------
@@ -1038,19 +1057,22 @@ fn split_owner(owner: &str) -> Option<(Option<String>, Option<String>)> {
 
 /// 网盘客户端：**禁用压缩**（gzip 会让 Content-Length 与实际字节数不符，
 /// 破坏 `<video>` / mpv 的 Range 语义），无总超时（大文件流式），仅空闲读超时兜底
+fn nd_client_build() -> reqwest::Client {
+    pf_parser::with_proxy(reqwest::Client::builder())
+        .no_gzip()
+        .no_deflate()
+        .no_brotli()
+        .http1_only()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .unwrap_or_default()
+}
+
 fn nd_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .no_gzip()
-            .no_deflate()
-            .no_brotli()
-            .http1_only()
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(60))
-            .build()
-            .unwrap_or_default()
-    })
+    static SYSTEM: OnceLock<reqwest::Client> = OnceLock::new();
+    static DIRECT: OnceLock<reqwest::Client> = OnceLock::new();
+    cached_client(nd_client_build, &SYSTEM, &DIRECT)
 }
 
 fn nd_content_type(url: &str) -> &'static str {

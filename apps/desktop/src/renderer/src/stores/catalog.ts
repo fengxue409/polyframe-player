@@ -24,6 +24,7 @@ import {
   type PreparedTaskPlayback,
   type SavedSeriesOrigin,
   type SeriesPrefetchStatus,
+  type SourceProbeResult,
   type Task,
   type TmdbInfo,
   type WatchProgress
@@ -32,6 +33,135 @@ import { usePlayerStore } from './player'
 
 /** 单次 RPC 导入/测速的批大小（服务端并发 12，单批一轮探测 ≤ 4s，避免 RPC 超时） */
 const PROBE_BATCH = 12
+
+/** 播放源检测结果有效期（同一片源 12 小时内不重复探测；与本地持久化缓存共用） */
+const SOURCE_PROBE_TTL = 12 * 60 * 60 * 1000
+
+/** 播放源检测缓存项（catalog.source.probe 结果 + 本机探测时间） */
+export interface SourceProbeInfo extends SourceProbeResult {
+  at: number
+}
+
+function sourceProbeKey(s: { api: string; vodId: string }): string {
+  return `${s.api}|${s.vodId}`
+}
+
+/* ==========================================================================
+   播放页片源列表 / 探测结果本地缓存（localStorage）
+   --------------------------------------------------------------------------
+   播放页每次起播都会重查一遍站内搜索并逐个探测片源（站点多时要几十秒）。
+   把「片名|年份 → 聚合片源列表」与「api|vodId → 可播性/最高分辨率」落盘：
+     · 列表在 TTL 内直接复用，不再发起 catalog.search；
+     · 探测结果同步复用，不再出现长时间「检测片源…」；
+     · 过期列表先渲染再后台静默刷新；用户手动「刷新」走 force 绕过缓存。
+   ========================================================================== */
+const PLAY_SOURCES_CACHE_KEY = 'pf.play.sources.v1'
+const PLAY_SOURCES_CACHE_TTL = 24 * 60 * 60 * 1000
+const PLAY_SOURCES_CACHE_MAX = 80
+
+const SOURCE_PROBES_CACHE_KEY = 'pf.play.probes.v1'
+const SOURCE_PROBES_CACHE_MAX = 600
+
+interface PlaySourcesCacheEntry {
+  at: number
+  sources: PlaySourceRef[]
+}
+
+function readPlaySourcesCache(
+  key: string
+): { sources: PlaySourceRef[]; at: number; expired: boolean } | null {
+  try {
+    const raw = localStorage.getItem(PLAY_SOURCES_CACHE_KEY)
+    if (!raw) return null
+    const data = JSON.parse(raw) as Record<string, PlaySourcesCacheEntry>
+    const entry = data?.[key]
+    if (!entry || !Array.isArray(entry.sources) || !entry.sources.length) return null
+    const at = Number(entry.at) || 0
+    // 旧缓存里可能还是「（无插播广告）」标注，读取时统一精简为「（无广）」
+    const sources = entry.sources.map((s) =>
+      s?.siteName?.includes('无插播广告')
+        ? { ...s, siteName: s.siteName.replace(/（无插播广告）/g, '（无广）') }
+        : s
+    )
+    return { sources, at, expired: Date.now() - at > PLAY_SOURCES_CACHE_TTL }
+  } catch {
+    return null
+  }
+}
+
+function writePlaySourcesCache(key: string, sources: PlaySourceRef[]): void {
+  if (!key || !sources.length) return
+  try {
+    const raw = localStorage.getItem(PLAY_SOURCES_CACHE_KEY)
+    const data = (raw ? JSON.parse(raw) : {}) as Record<string, PlaySourcesCacheEntry>
+    const now = Date.now()
+    const next: Record<string, PlaySourcesCacheEntry> = {}
+    const others = Object.entries(data ?? {})
+      .filter(
+        ([k, v]) =>
+          k !== key &&
+          !!v &&
+          Array.isArray(v.sources) &&
+          now - (Number(v.at) || 0) <= PLAY_SOURCES_CACHE_TTL
+      )
+      .sort((a, b) => (Number(b[1].at) || 0) - (Number(a[1].at) || 0))
+      .slice(0, PLAY_SOURCES_CACHE_MAX - 1)
+    for (const [k, v] of others) next[k] = v
+    next[key] = { at: now, sources }
+    localStorage.setItem(PLAY_SOURCES_CACHE_KEY, JSON.stringify(next))
+  } catch {
+    // 配额满/隐私模式：缓存是纯优化，写失败不影响功能
+  }
+}
+
+function readSourceProbesCache(): Record<string, SourceProbeInfo> {
+  try {
+    const raw = localStorage.getItem(SOURCE_PROBES_CACHE_KEY)
+    if (!raw) return {}
+    const data = JSON.parse(raw) as Record<string, SourceProbeInfo>
+    if (!data || typeof data !== 'object') return {}
+    const now = Date.now()
+    const out: Record<string, SourceProbeInfo> = {}
+    for (const [key, value] of Object.entries(data)) {
+      if (!value || typeof value !== 'object' || typeof value.at !== 'number') continue
+      if (now - value.at > SOURCE_PROBE_TTL) continue
+      out[key] = value
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function writeSourceProbesCache(probes: Record<string, SourceProbeInfo>): void {
+  try {
+    const now = Date.now()
+    const entries = Object.entries(probes)
+      .filter(([, value]) => value && now - value.at <= SOURCE_PROBE_TTL)
+      .sort((a, b) => b[1].at - a[1].at)
+      .slice(0, SOURCE_PROBES_CACHE_MAX)
+    localStorage.setItem(SOURCE_PROBES_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)))
+  } catch {
+    // 同上：纯优化缓存
+  }
+}
+
+/** 分辨率展示：统一用高度 + P（如 1080P、960P、608P；无高度时退回原画） */
+export function formatSourceResolution(p: {
+  maxHeight?: number | null
+  width?: number | null
+  height?: number | null
+  resolution?: string | null
+}): string {
+  const h = p.height ?? p.maxHeight ?? 0
+  if (h > 0) return `${h}P`
+  if (p.resolution) {
+    const m = /x(\d+)/i.exec(p.resolution)
+    if (m) return `${m[1]}P`
+    return p.resolution
+  }
+  return '原画'
+}
 
 /**
  * 翻页追加去重（P43）。内核每页现算聚合表，跨页没有记忆：站内更新流抖动、
@@ -193,6 +323,62 @@ function historyKeyForSource(src: PlaySourceRef): string {
   return api && vodId ? `vod|${api}|${vodId}` : ''
 }
 
+// ---- 系列（季）：把片名拆成「基础片名 + 季号」，供侧栏自动聚合同系列其它季 ----
+
+/** 片名尾部的画质/音轨标记（与内核 cms::variant_tag 同口径）：拆季前先剥掉 */
+const VARIANT_TAIL_RE =
+  /[（(【\[]\s*(?:国语版?|粤语版?|普通话版?|国粤双语|中字|双语|繁中|简中|高清|超清|蓝光|hdr|hd|fhd|uhd|4k|8k|2160p|1080p|720p|480p|bluray|web-?dl|hdtv)\s*[）)】\]]$/i
+
+/** 同上，但不带括号、只用空格分隔的写法（如「某剧 第二季 4K」） */
+const VARIANT_WORD_RE =
+  /(?:^|[\s·:—_-])(?:国语版?|粤语版?|普通话版?|国粤双语|中字|双语|繁中|简中|高清|超清|蓝光|hdr|hd|fhd|uhd|4k|8k|2160p|1080p|720p|480p|bluray|web-?dl|hdtv)$/i
+
+function stripVariantTail(text: string): string {
+  for (;;) {
+    if (VARIANT_TAIL_RE.test(text)) text = text.replace(VARIANT_TAIL_RE, '').trim()
+    else if (VARIANT_WORD_RE.test(text)) text = text.replace(VARIANT_WORD_RE, '').trim()
+    else return text
+  }
+}
+
+/** 季标记：第二季 / 第2季 / 第2部 / Season 2 / S02 */
+const SEASON_TAIL_RE = /(.*?)(?:第\s*([一二三四五六七八九十百零两0-9]{1,3})\s*[季部]|season\s*([0-9]{1,2})|s\s*([0-9]{1,2}))$/i
+
+const CN_DIGIT = '零一二三四五六七八九'
+
+/** 季号（阿拉伯数字或中文数字）；识别不出来返回 0 */
+function seasonNumber(raw: string): number {
+  const text = raw.trim().replace(/两/g, '二')
+  if (/^\d+$/.test(text)) return Number(text)
+  if (text.includes('十')) {
+    const [tens, ones] = text.split('十')
+    const t = tens ? CN_DIGIT.indexOf(tens) : 1
+    const o = ones ? CN_DIGIT.indexOf(ones) : 0
+    return t >= 0 && o >= 0 ? t * 10 + o : 0
+  }
+  const n = CN_DIGIT.indexOf(text)
+  return n > 0 ? n : 0
+}
+
+/** 片名归一：与内核 normalize_name 的去重口径一致（全半角/大小写/标点空白都不算差异） */
+export function titleKey(name: string): string {
+  return name.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+}
+
+/**
+ * 拆出「基础片名 + 季号」；没有季标记返回 null。
+ * 例：`凡人修仙传 第二季（国语版）` → base=凡人修仙传 season=2 label=第2季
+ */
+export function parseSeason(name: string): { base: string; season: number; label: string } | null {
+  const text = stripVariantTail(name.normalize('NFKC').trim())
+  const m = text.match(SEASON_TAIL_RE)
+  if (!m) return null
+  const season = seasonNumber((m[2] ?? m[3] ?? m[4] ?? '').trim())
+  if (!season || season > 99) return null
+  const base = m[1].trim()
+  return base ? { base, season, label: `第${season}季` } : null
+}
+
 function preferredGroupFirst(groups: CatalogEpisodeGroup[], preferred: number): number[] {
   const indexes = groups.map((_, index) => index)
   return groups[preferred] ? [preferred, ...indexes.filter((index) => index !== preferred)] : indexes
@@ -292,6 +478,17 @@ export interface PlaySourceRef {
   sourceId?: string
 }
 
+/** 同系列的一季（侧栏「系列」胶囊；sources = 该季在各站的条目，当前所在站排第一） */
+export interface PlaySeasonRef {
+  season: number
+  /** 显示名：第1季 / 第2季 */
+  label: string
+  /** 站点原始片名（tooltip） */
+  name: string
+  year?: string
+  sources: PlaySourceRef[]
+}
+
 /** P11 地区筛选项（value 为多候选关键词，用 | 连接，与服务端 area_matches 一致） */
 export const AREAS: ReadonlyArray<{ label: string; value: string }> = [
   { label: '大陆', value: '大陆|内地' },
@@ -335,6 +532,9 @@ export const useCatalogStore = defineStore('catalog', {
     detailError: '',
     /** 聚合卡片快照（详情弹层里做「换源」用；离开弹层清空） */
     detailCard: null as CatalogCard | null,
+    /** 详情弹层片源列表的自动检测进行中（可播性 + 最高分辨率） */
+    detailProbing: false,
+    detailProbeSeq: 0,
     /** 正在播放的集（防重复点击） */
     playingKey: '',
     /**
@@ -397,6 +597,21 @@ export const useCatalogStore = defineStore('catalog', {
     playSourcesFor: '',
     playSourcesLoading: false,
     playSourcesSeq: 0,
+    /**
+     * 播放源自动检测：`api|vodId` → 可播性 + 最高支持分辨率。
+     * 播放时自动探测，不可用的源从 `playCtx.sources` 剔除；同时供下拉显示分辨率。
+     */
+    sourceProbes: readSourceProbesCache() as Record<string, SourceProbeInfo>,
+    sourceProbing: false,
+    sourceProbeSeq: 0,
+    /** 当前片被自动剔除的不可用片源数（侧栏提示用） */
+    playSourcesRemoved: 0,
+    /** 侧栏「系列」：同系列各季（按片名自动搜索聚合） */
+    playSeasons: [] as PlaySeasonRef[],
+    playSeasonsLoading: false,
+    playSeasonsSeq: 0,
+    /** 已聚合的系列键（titleKey(基础片名)；空 = 尚未加载） */
+    playSeasonsFor: '',
     /** P46 当前剧集的预缓存窗口状态（起播后由内核回传，侧栏展示 + 5s 刷新） */
     prefetch: null as SeriesPrefetchStatus | null,
     // ---- P9 观看进度 / 继续观看 ----
@@ -431,6 +646,15 @@ export const useCatalogStore = defineStore('catalog', {
     currentEpisode: (s) => (s.queueIndex >= 0 ? (s.queue[s.queueIndex] ?? null) : null),
     /** P20 侧栏线路分组（空数组 = 单线路/无剧集信息） */
     playGroups: (s) => s.playCtx?.groups ?? [],
+    /**
+     * 侧栏「系列」胶囊：只给与当前片同系列的季。
+     * 换片瞬间上一次的聚合结果还留在 state 里，键对不上就不展示（避免出现别的剧的季）。
+     */
+    seasonList: (s) => {
+      const title = s.playCtx?.title ?? ''
+      const base = parseSeason(title)?.base ?? title
+      return s.playSeasonsFor && s.playSeasonsFor === titleKey(base) ? s.playSeasons : []
+    },
     /** 继续观看：已看过一段（>15s）且未接近片尾（<30s）才提示续播定位 */
     continueItems: (s) =>
       s.continueWatching.filter((w) => w.durationSec > 0 && w.positionSec > 15)
@@ -505,6 +729,9 @@ export const useCatalogStore = defineStore('catalog', {
       if (!ep) return
       // 新上下文：片源列表要重新补齐（同一部片换了起播站点时 key 不变，必须清掉去重标记）
       this.playSourcesFor = ''
+      this.sourceProbeSeq += 1
+      this.sourceProbing = false
+      this.playSourcesRemoved = 0
       this.queue = episodes.map((e) => ({ name: e.name, url: e.url }))
       this.queueIndex = index
       this.queueTitle = title
@@ -664,6 +891,11 @@ export const useCatalogStore = defineStore('catalog', {
       this.nowPlaying = null
       this.playCtx = null
       this.playSourcesFor = ''
+      this.playSeasons = []
+      this.playSeasonsFor = ''
+      this.sourceProbeSeq += 1
+      this.sourceProbing = false
+      this.playSourcesRemoved = 0
       this.pendingSeek = 0
       this.prefetch = null
     },
@@ -681,6 +913,11 @@ export const useCatalogStore = defineStore('catalog', {
       this.queueFavoriteId = ''
       this.nowPlaying = null
       this.playSourcesFor = ''
+      this.playSeasons = []
+      this.playSeasonsFor = ''
+      this.sourceProbeSeq += 1
+      this.sourceProbing = false
+      this.playSourcesRemoved = 0
       this.playCtx = {
         title: t,
         groups: [],
@@ -1066,7 +1303,56 @@ export const useCatalogStore = defineStore('catalog', {
       this.detailCard = JSON.parse(JSON.stringify(card)) as CatalogCard
       const e = this.detailCard?.entries?.[0]
       if (!e) return
+      // 详情弹层「片源」列表自动检测：可播性 + 最高支持分辨率（不可用的 chips 不展示）
+      void this.probeDetailSources()
       await this.loadDetail(e.api, e.vodId, e.sourceId)
+    },
+
+    /**
+     * 详情弹层片源列表自动检测：逐条探测可播性与最高支持分辨率。
+     * 结果写入共享的 `sourceProbes`（与播放页同一份缓存，10 分钟有效）。
+     */
+    async probeDetailSources(force = false): Promise<void> {
+      const entries = this.detailCard?.entries ?? []
+      if (!entries.length) return
+      const now = Date.now()
+      if (force) {
+        for (const e of entries) delete this.sourceProbes[sourceProbeKey(e)]
+        writeSourceProbesCache(this.sourceProbes)
+      }
+      const pending = entries.filter((e) => {
+        const p = this.sourceProbes[sourceProbeKey(e)]
+        return !p || now - p.at > SOURCE_PROBE_TTL
+      })
+      if (!pending.length) return
+      const seq = ++this.detailProbeSeq
+      this.detailProbing = true
+      try {
+        const r = (await withTimeout(
+          this.rpc(RpcMethod.CatalogSourceProbe, {
+            sources: pending.map((e) => ({
+              api: e.api,
+              vodId: e.vodId,
+              sourceId: e.sourceId,
+              siteName: e.siteName
+            })),
+            episodeName: ''
+          }),
+          180_000,
+          '检测片源'
+        )) as { results: SourceProbeResult[] }
+        if (seq !== this.detailProbeSeq) return
+        const next = { ...this.sourceProbes }
+        for (const res of r.results ?? []) {
+          next[sourceProbeKey(res)] = { ...res, at: Date.now() }
+        }
+        this.sourceProbes = next
+        writeSourceProbesCache(next)
+      } catch {
+        // 检测失败保留原列表，下次打开/刷新再试
+      } finally {
+        if (seq === this.detailProbeSeq) this.detailProbing = false
+      }
     },
 
     /** 换源：同一部片切到另一站的详情（软加载，剧集/清晰度随之变化） */
@@ -1080,6 +1366,8 @@ export const useCatalogStore = defineStore('catalog', {
       this.detailError = ''
       this.detailCard = null
       this.detailSwitching = false
+      this.detailProbeSeq += 1
+      this.detailProbing = false
     },
 
     // ---------- 播放 ----------
@@ -1537,6 +1825,30 @@ export const useCatalogStore = defineStore('catalog', {
      *
      * 只改 `sources` / `sourceIndex`，**不碰队列与当前线路** —— 正在播的画面不受影响。
      */
+    /** 把片源列表并进当前上下文：当前源排第一、保留已有源、按 api|vodId 去重 */
+    mergePlaySources(extras: PlaySourceRef[]): void {
+      const ctx = this.playCtx
+      if (!ctx) return
+      const merged: PlaySourceRef[] = []
+      const seen = new Set<string>()
+      const currentSource = ctx.sources[ctx.sourceIndex ?? 0]
+      const push = (source: PlaySourceRef | undefined): void => {
+        if (!source?.api || !source.vodId) return
+        const id = sourceProbeKey(source)
+        if (seen.has(id)) return
+        seen.add(id)
+        merged.push(source)
+      }
+      push(currentSource)
+      ctx.sources.forEach(push)
+      extras.forEach(push)
+      ctx.sources = merged
+      const hit = currentSource
+        ? merged.findIndex((s) => sameApi(s.api, currentSource.api) && s.vodId === currentSource.vodId)
+        : -1
+      ctx.sourceIndex = hit >= 0 ? hit : 0
+    },
+
     async syncPlaySources(force = false): Promise<void> {
       const ctx = this.playCtx
       if (!ctx || usePlayerStore().mode !== 'desktop') return
@@ -1547,6 +1859,22 @@ export const useCatalogStore = defineStore('catalog', {
       const key = `${normalizedLabel(title)}|${year}`
       if (!force && this.playSourcesFor === key) return
       if (this.playSourcesLoading) return
+
+      // 缓存命中：直接复用上次聚合好的片源列表，不再请求站内搜索
+      if (!force) {
+        const cached = readPlaySourcesCache(key)
+        if (cached) {
+          this.playSourcesRemoved = 0
+          this.mergePlaySources(cached.sources)
+          this.applySourceProbes()
+          this.playSourcesFor = key
+          // 探测结果也走缓存；只有缺失/过期的才回源
+          void this.probePlaySources()
+          if (!cached.expired) return
+          // 过期缓存先渲染，再后台静默刷新（继续走下面的搜索）
+        }
+      }
+
       const seq = ++this.playSourcesSeq
       this.playSourcesLoading = true
       try {
@@ -1564,31 +1892,237 @@ export const useCatalogStore = defineStore('catalog', {
             normalizedLabel(card.name) === normalizedLabel(title) &&
             (!year || !card.year || card.year.slice(0, 4) === year)
         )
+        const directory = cards.flatMap(cardSources)
+        // 记住这部片的全部片源，下次进播放页/重启直接复用
+        if (directory.length) writePlaySourcesCache(key, directory)
         const merged: PlaySourceRef[] = []
         const seen = new Set<string>()
+        // 当前片源排第一（它可能是手动补充的、站里搜不到的地址，必须保住）
+        const currentSource = current.sources[current.sourceIndex ?? 0]
+        const isCurrent = (source: PlaySourceRef): boolean =>
+          !!currentSource && sameApi(source.api, currentSource.api) && source.vodId === currentSource.vodId
         const push = (source: PlaySourceRef | undefined): void => {
           if (!source?.api || !source.vodId) return
-          const id = `${source.api}|${source.vodId}`
+          const id = sourceProbeKey(source)
           if (seen.has(id)) return
+          // 已检测为不可用的源不再并回来（强制刷新时放行，交给重新探测）
+          if (!force && !isCurrent(source)) {
+            const p = this.sourceProbes[id]
+            if (p && !p.ok && Date.now() - p.at < SOURCE_PROBE_TTL) return
+          }
           seen.add(id)
           merged.push(source)
         }
-        // 当前片源排第一（它可能是手动补充的、站里搜不到的地址，必须保住）
-        const currentSource = current.sources[current.sourceIndex ?? 0]
         push(currentSource)
         current.sources.forEach(push)
-        cards.flatMap(cardSources).forEach(push)
+        directory.forEach(push)
         current.sources = merged
         const hit = currentSource
           ? merged.findIndex((s) => sameApi(s.api, currentSource.api) && s.vodId === currentSource.vodId)
           : -1
         current.sourceIndex = hit >= 0 ? hit : 0
         this.playSourcesFor = key
+        if (!force) void this.probePlaySources()
       } catch {
         // 源站全挂时保留现有列表（下拉照常可用），下次换集/刷新再试
       } finally {
         if (seq === this.playSourcesSeq) this.playSourcesLoading = false
       }
+    },
+
+    /**
+     * 播放源自动检测：播放时对当前片源逐个探测可播性与最高支持分辨率。
+     *
+     *  - 结果写入 `sourceProbes` 并落盘（12 小时内同一源不重复回源）；
+     *  - 检测为不可用的源由 `applySourceProbes` 从 `playCtx.sources` 自动剔除；
+     *  - 正在播放的当前源即使探测失败也保留（可能只是探测超时）。
+     */
+    async probePlaySources(force = false): Promise<void> {
+      const ctx = this.playCtx
+      if (!ctx || usePlayerStore().mode !== 'desktop') return
+      if (!ctx.sources?.length) return
+      const now = Date.now()
+      if (force) {
+        for (const s of ctx.sources) delete this.sourceProbes[sourceProbeKey(s)]
+        writeSourceProbesCache(this.sourceProbes)
+        this.playSourcesRemoved = 0
+      }
+      const pending = ctx.sources.filter((s) => {
+        const p = this.sourceProbes[sourceProbeKey(s)]
+        return !p || now - p.at > SOURCE_PROBE_TTL
+      })
+      if (!pending.length) {
+        // 全部命中缓存：仍需按缓存结果剔除不可用源 / 修正 sourceIndex
+        this.applySourceProbes()
+        return
+      }
+      const seq = ++this.sourceProbeSeq
+      const title = ctx.title
+      this.sourceProbing = true
+      try {
+        const r = (await withTimeout(
+          this.rpc(RpcMethod.CatalogSourceProbe, {
+            sources: pending.map((s) => ({
+              api: s.api,
+              vodId: s.vodId,
+              sourceId: s.sourceId,
+              siteName: s.siteName
+            })),
+            episodeName: ctx.subtitle ?? ''
+          }),
+          180_000,
+          '检测片源'
+        )) as { results: SourceProbeResult[] }
+        if (seq !== this.sourceProbeSeq) return
+        const current = this.playCtx
+        if (!current || normalizedLabel(current.title) !== normalizedLabel(title)) return
+        const next = { ...this.sourceProbes }
+        for (const res of r.results ?? []) {
+          next[sourceProbeKey(res)] = { ...res, at: Date.now() }
+        }
+        this.sourceProbes = next
+        writeSourceProbesCache(next)
+        this.applySourceProbes()
+      } catch {
+        // 检测失败保留现有列表，下次播放/刷新再试
+      } finally {
+        if (seq === this.sourceProbeSeq) this.sourceProbing = false
+      }
+    },
+
+    /** 按检测结果剔除不可用片源（保留当前正在播放的源），并修正 sourceIndex */
+    applySourceProbes(): void {
+      const ctx = this.playCtx
+      if (!ctx) return
+      const curSrc = ctx.sources[ctx.sourceIndex ?? 0]
+      // 正在播放的源就是可用证据：探测超时/失败不改判为不可用，避免下拉显示「不可用」
+      if (curSrc) {
+        const key = sourceProbeKey(curSrc)
+        const p = this.sourceProbes[key]
+        if (p && !p.ok) {
+          const next = { ...this.sourceProbes, [key]: { ...p, ok: true } }
+          this.sourceProbes = next
+          writeSourceProbesCache(next)
+        }
+      }
+      const now = Date.now()
+      const kept = ctx.sources.filter((s) => {
+        if (curSrc && sameApi(s.api, curSrc.api) && s.vodId === curSrc.vodId) return true
+        const p = this.sourceProbes[sourceProbeKey(s)]
+        return !p || p.ok || now - p.at > SOURCE_PROBE_TTL
+      })
+      const removed = ctx.sources.length - kept.length
+      if (removed <= 0) return
+      ctx.sources = kept
+      const hit = curSrc
+        ? kept.findIndex((s) => sameApi(s.api, curSrc.api) && s.vodId === curSrc.vodId)
+        : -1
+      ctx.sourceIndex = hit >= 0 ? hit : 0
+      this.playSourcesRemoved += removed
+    },
+
+    /**
+     * 播放页「系列」自动补全：把片名拆成「基础片名 + 季号」后搜索基础片名，
+     * 把同系列各季的条目聚成胶囊列表，供侧栏一键跳季。
+     *
+     * 只在「片名带季标记」或「类型看起来是剧集」时联网：电影没有季，不必为它多搜一次；
+     * 结果按 `titleKey(基础片名)` 去重，同一部片反复换集不会重复请求站。
+     */
+    async syncPlaySeasons(force = false): Promise<void> {
+      const ctx = this.playCtx
+      if (!ctx || usePlayerStore().mode !== 'desktop') return
+      const title = ctx.title.trim()
+      // 直链/文件名不当作片名去搜（会搜出一堆无关结果）
+      if (!title || /^https?:\/\//i.test(title) || /\.(m3u8|mp4|flv|mkv|ts|avi)(\?|$)/i.test(title)) {
+        this.playSeasons = []
+        this.playSeasonsFor = ''
+        return
+      }
+      const tag = parseSeason(title)
+      const looksSeries = /剧|动漫|动画|番|综艺|纪录|真人秀|脱口秀/.test(ctx.typeName ?? '')
+      if (!tag && !looksSeries) {
+        this.playSeasons = []
+        this.playSeasonsFor = ''
+        return
+      }
+      const base = tag?.base ?? title
+      const key = titleKey(base)
+      if (!force && this.playSeasonsFor === key) return
+      const seq = ++this.playSeasonsSeq
+      this.playSeasonsLoading = true
+      try {
+        const r = (await withTimeout(
+          this.rpc(RpcMethod.CatalogSearch, { q: base }),
+          20_000,
+          '加载系列列表'
+        )) as { cards: CatalogCard[] }
+        if (seq !== this.playSeasonsSeq) return
+        const current = this.playCtx
+        // 回源期间用户可能已经换了片：只认同一部片
+        if (!current) return
+        if (titleKey(parseSeason(current.title)?.base ?? current.title.trim()) !== key) return
+        const curSource = current.sources[current.sourceIndex ?? 0]
+        const bySeason = new Map<number, PlaySeasonRef>()
+        for (const card of r.cards ?? []) {
+          const cardTag = parseSeason(card.name)
+          // 基础片名必须对得上；没有季标记的条目按第 1 季算（「某剧」通常就是第一季）
+          if (titleKey(cardTag?.base ?? card.name) !== key) continue
+          const season = cardTag?.season ?? 1
+          const ref = bySeason.get(season) ?? {
+            season,
+            label: `第${season}季`,
+            name: card.name,
+            year: card.year,
+            sources: []
+          }
+          for (const source of cardSources(card)) {
+            if (ref.sources.some((s) => sameApi(s.api, source.api) && s.vodId === source.vodId)) continue
+            ref.sources.push(source)
+          }
+          if (ref.sources.length) bySeason.set(season, ref)
+        }
+        // 当前这一季必须在列表里：站里搜不到（或索引对不上）也要能高亮当前项
+        const curSeason = tag?.season ?? 1
+        if (!bySeason.has(curSeason) && curSource) {
+          bySeason.set(curSeason, {
+            season: curSeason,
+            label: `第${curSeason}季`,
+            name: current.title,
+            year: current.year,
+            sources: [curSource]
+          })
+        }
+        const seasons = [...bySeason.values()].sort((a, b) => a.season - b.season)
+        // 点某一季优先用当前所在的站：换站等于重新找线路，没必要
+        const rank = (s: PlaySourceRef): number =>
+          curSource && sameApi(s.api, curSource.api) ? (s.vodId === curSource.vodId ? 0 : 1) : 2
+        for (const season of seasons) season.sources.sort((a, b) => rank(a) - rank(b))
+        this.playSeasons = seasons
+        this.playSeasonsFor = key
+      } catch {
+        // 源站全挂：保留现有列表（胶囊照常可用），下次换片再试
+      } finally {
+        if (seq === this.playSeasonsSeq) this.playSeasonsLoading = false
+      }
+    },
+
+    /**
+     * 侧栏「系列」点某一季：
+     *  - 这一季看过（内核按 api|vodId 记历史）→ 接着那一集、那一秒继续；
+     *  - 没看过 → 从这一季第 1 集起播（多站条目依次试，与点卡片同一条起播预算）。
+     */
+    async switchPlaySeason(season: PlaySeasonRef): Promise<boolean> {
+      const ctx = this.playCtx
+      if (!ctx || !season.sources.length) return false
+      const cur = parseSeason(ctx.title)
+      if (cur && cur.season === season.season) return false
+      const resume = await this.lookupHistoryResume(season.sources)
+      if (resume) {
+        await this.resumeHistory(resume.item, resume.groups, resume.position)
+        return true
+      }
+      await this.playCatalogSources(season.name, `series:${season.season}:${season.name}`, season.sources)
+      return true
     },
 
     /** 选集起播：task.create（在线模式直达）→ playTask 跨页起播 */

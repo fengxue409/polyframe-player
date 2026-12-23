@@ -48,16 +48,23 @@ const FAVORITE_DETAIL_CAP: usize = 3;
 use crate::presets;
 
 /// 目录请求客户端：http1 + 连接超时（请求级超时单独挂）
+fn client_build() -> reqwest::Client {
+    pf_parser::with_proxy(reqwest::Client::builder())
+        .user_agent("PolyFrame/0.1")
+        .http1_only()
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap_or_default()
+}
+
+/// 采集站请求同样受「网络出口」开关控制：两种策略各缓存一份，切设置后下一次请求生效
 fn client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .user_agent("PolyFrame/0.1")
-            .http1_only()
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap_or_default()
-    })
+    static SYSTEM: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    static DIRECT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    match pf_parser::proxy_mode() {
+        pf_parser::ProxyMode::Direct => DIRECT.get_or_init(client_build),
+        pf_parser::ProxyMode::System => SYSTEM.get_or_init(client_build),
+    }
 }
 
 fn rand_id() -> String {
@@ -85,13 +92,19 @@ pub fn ensure_builtin_sources(store: &pf_engine::CacheStore) {
         return;
     };
     let fresh = existing.is_empty() && version == 0;
+    // V5：将历史显示名里的「（无插播广告）」标注统一精简为「（无广）」
+    if version < 5 {
+        if let Err(error) = store.simplify_ad_label(presets::OLD_AD_LABEL, presets::NEW_AD_LABEL) {
+            eprintln!("[catalog] 更新无广标注失败: {error}");
+        }
+    }
     let have: HashSet<_> = existing.iter()
         .map(|site| normalize_api(&site.api).to_ascii_lowercase())
         .collect();
     let additions: Vec<_> = if fresh {
         presets::all().collect()
     } else {
-        presets::V3_ADDITIONS.to_vec()
+        presets::additions_since(version)
     };
     for (name, api) in additions {
         if have.contains(&api.to_ascii_lowercase()) {
@@ -241,6 +254,92 @@ async fn probe_source(api: &str) -> Probe {
         },
         Err(e) => Probe { ok: false, latency_ms: None, samples: None, error: Some(e) },
     }
+}
+
+/// 探测一个片源（api+vodId）是否真的可播，并尽力解析最高支持的分辨率。
+///
+/// 先读缓存详情；探测失败再强制刷新详情重试一次（旧缓存里的播放地址可能已失效）。
+/// 返回结构直接进 JSON（camelCase）。
+async fn probe_source_playback(
+    store: &CacheStore,
+    policy: &SrcCachePolicy,
+    http: &reqwest::Client,
+    api: &str,
+    vod_id: &str,
+    episode_name: &str,
+) -> Value {
+    let t0 = Instant::now();
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let refresh = attempt == 1;
+        let item = match tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            detail_one(store, policy, api, vod_id, refresh),
+        )
+        .await
+        {
+            Ok(Ok((item, _))) => item,
+            Ok(Err(e)) => {
+                last_err = format!("详情拉取失败：{e}");
+                continue;
+            }
+            Err(_) => {
+                last_err = "详情拉取超时".into();
+                continue;
+            }
+        };
+        let groups = cms::parse_play_groups(&item.vod_play_from, &item.vod_play_url);
+        let mut picked: Option<(String, String)> = None;
+        if !episode_name.is_empty() {
+            for g in &groups {
+                if let Some((name, url)) = g.episodes.iter().find(|(n, _)| n == episode_name) {
+                    picked = Some((name.clone(), url.clone()));
+                    break;
+                }
+            }
+        }
+        if picked.is_none() {
+            if let Some(g) = groups.iter().find(|g| !g.episodes.is_empty()) {
+                let (name, url) = &g.episodes[0];
+                picked = Some((name.clone(), url.clone()));
+            }
+        }
+        let Some((ep_name, ep_url)) = picked else {
+            last_err = "该片源没有可播放剧集".into();
+            continue;
+        };
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            pf_parser::resolution::probe_media(http, &ep_url),
+        )
+        .await
+        {
+            Ok(Ok(p)) => {
+                return json!({
+                    "api": api,
+                    "vodId": vod_id,
+                    "ok": true,
+                    "maxHeight": p.max_height,
+                    "width": p.width,
+                    "height": p.height,
+                    "resolution": p.resolution,
+                    "kind": p.kind,
+                    "episodeName": ep_name,
+                    "resolvedUrl": p.resolved_url,
+                    "latencyMs": t0.elapsed().as_millis() as u64,
+                });
+            }
+            Ok(Err(e)) => last_err = e,
+            Err(_) => last_err = "媒体探测超时".into(),
+        }
+    }
+    json!({
+        "api": api,
+        "vodId": vod_id,
+        "ok": false,
+        "error": last_err,
+        "latencyMs": t0.elapsed().as_millis() as u64,
+    })
 }
 
 /// 单站搜索：ac=detail 一步拿全（含 play_url），空/失败回退 ac=videolist。
@@ -859,6 +958,61 @@ pub async fn handle(
                 return Some(error_response(id, -32602, "invalid params: id / api required"));
             };
             Ok(json!({ "probe": probe }))
+        }
+
+        // 播放源自动检测：逐源判定是否可播 + 最高支持分辨率（不可用的由前端剔除）
+        "source.probe" => {
+            let items = params
+                .get("sources")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if items.is_empty() {
+                Err((-32602, "invalid params: sources required".into()))
+            } else {
+                let episode_name = str_param(params, "episodeName").unwrap_or_default().to_string();
+                let http = engine.http();
+                let mut tasks = Vec::new();
+                for src in items {
+                    let api = normalize_api(
+                        src.get("api").and_then(Value::as_str).unwrap_or_default(),
+                    );
+                    let vod_id = src
+                        .get("vodId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if api.is_empty() || vod_id.is_empty() {
+                        continue;
+                    }
+                    tasks.push((api, vod_id, episode_name.clone()));
+                }
+                let policy_ref = &policy;
+                let results = futures_util::stream::iter(tasks.into_iter().map(
+                    |(api, vod_id, ep)| async move {
+                        // 单源总超时 20s：避免某几个坏源把整批检测拖过前端超时
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(20),
+                            probe_source_playback(store, policy_ref, http, &api, &vod_id, &ep),
+                        )
+                        .await
+                        {
+                            Ok(r) => r,
+                            Err(_) => json!({
+                                "api": api,
+                                "vodId": vod_id,
+                                "ok": false,
+                                "error": "检测超时",
+                                "latencyMs": 20000,
+                            }),
+                        }
+                    },
+                ))
+                .buffer_unordered(8)
+                .collect::<Vec<_>>()
+                .await;
+                Ok(json!({ "results": results }))
+            }
         }
 
         // 内置预设库：返回全量预设 + 是否已存在于本机（供「同步预设库」判断缺口）

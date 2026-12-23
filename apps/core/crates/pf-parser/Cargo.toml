@@ -10,6 +10,9 @@ serde_json = { workspace = true }
 reqwest = { workspace = true }
 url = { workspace = true }
 sha2 = { workspace = true }
+# HLS AES-128 探测解密（crypto 模块；与 pf-engine 同口径）
+aes = { workspace = true }
+cbc = { workspace = true }
 # fetch_text 软失败重试的退避 sleep
 tokio = { workspace = true, features = ["time"] }
 

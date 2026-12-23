@@ -30,6 +30,7 @@ const timeEl = $<HTMLSpanElement>('time')
 const returnEl = $<HTMLButtonElement>('return')
 const miniBtnEl = $<HTMLButtonElement>('mini-btn')
 const fullscreenEl = $<HTMLButtonElement>('fullscreen')
+const maximizeEl = $<HTMLButtonElement>('maximize')
 const nextEl = $<HTMLButtonElement>('next')
 const volBtnEl = $<HTMLButtonElement>('vol-btn')
 const volCardEl = $<HTMLDivElement>('vol-card')
@@ -129,6 +130,13 @@ function paint(): void {
   clarityEl.disabled = qualityItems.length === 0
   episodesEl.textContent = episodes.length ? `选集 ${episodeIndex + 1}/${episodes.length}` : '选集'
   episodesEl.disabled = episodes.length === 0
+  // 与大屏 fs-transport 一致：没有上一集/下一集时置灰，避免点了没反应
+  const canPrev = episodeIndex > 0
+  const canNext = episodeIndex >= 0 && episodeIndex < episodes.length - 1
+  prevEl.disabled = !canPrev
+  nextEl.disabled = !canNext
+  prevEl.title = canPrev ? `上一集 · ${episodes[episodeIndex - 1]}` : '已是第一集'
+  nextEl.title = canNext ? `下一集 · ${episodes[episodeIndex + 1]}` : '已是最后一集'
   trackEl.setAttribute('aria-valuemin', '0')
   trackEl.setAttribute('aria-valuemax', String(Math.round(duration)))
   trackEl.setAttribute('aria-valuenow', String(Math.round(shown)))
@@ -254,6 +262,8 @@ function syncFullscreenIcon(): void {
   fullscreenEl.classList.toggle('active', fullscreen)
   fullscreenEl.title = fullscreen ? '退出全屏（Esc）' : '全屏'
   fullscreenEl.setAttribute('aria-label', fullscreen ? '退出全屏' : '全屏')
+  // 全屏已经接管整屏，「放大」这一档无从谈起
+  maximizeEl.hidden = fullscreen
 }
 
 async function setMiniFullscreen(next: boolean): Promise<void> {
@@ -268,6 +278,31 @@ async function setMiniFullscreen(next: boolean): Promise<void> {
   queueRect()
   window.setTimeout(reportRect, 120)
   window.setTimeout(reportRect, 360)
+}
+
+// ---- 放大（窗口最大化，不是全屏）----
+/** 小窗是否处于最大化：只影响按钮图标与提示，画面尺寸由窗口自己决定 */
+let maximized = false
+
+function syncMaximizeIcon(): void {
+  maximizeEl.classList.toggle('maximized', maximized)
+  maximizeEl.title = maximized ? '还原窗口' : '放大（窗口最大化，保留任务栏）'
+  maximizeEl.setAttribute('aria-label', maximized ? '还原窗口' : '放大窗口')
+}
+
+/**
+ * 放大 = 窗口最大化，与全屏的差别是标题栏和 Windows 任务栏都保留。
+ * 尺寸变化由 stageEl 的 ResizeObserver 接手（mpv 子窗口会跟着重新上报矩形）。
+ */
+async function toggleMiniMaximize(): Promise<void> {
+  if (fullscreen) return
+  try {
+    await getCurrentWindow().toggleMaximize()
+    maximized = await getCurrentWindow().isMaximized()
+  } catch {
+    /* 窗口 API 不可用时保持原状 */
+  }
+  syncMaximizeIcon()
 }
 
 /** 换集/重发 init 时清掉旧管线（hls 实例 + video 元素） */
@@ -625,6 +660,7 @@ toggleEl.addEventListener('click', togglePlay)
 returnEl.addEventListener('click', goBack)
 miniBtnEl.addEventListener('click', goBack)
 fullscreenEl.addEventListener('click', () => void setMiniFullscreen(!fullscreen))
+maximizeEl.addEventListener('click', () => void toggleMiniMaximize())
 volBtnEl.addEventListener('click', () => openMenu('volume'))
 menuCloseEl.addEventListener('click', closeMenu)
 volMuteEl.addEventListener('click', () => {
@@ -772,13 +808,22 @@ window.addEventListener('keydown', (ev) => {
 new ResizeObserver(() => queueRect()).observe(stageEl)
 window.addEventListener('resize', () => {
   queueRect()
-  // 系统层面退出全屏（如 F11）时把图标状态同步回来
+  // 系统层面改了窗口状态（F11 全屏 / Win+↑ 最大化）时把图标状态同步回来
   void getCurrentWindow()
     .isFullscreen()
     .then((v) => {
       if (typeof v === 'boolean' && v !== fullscreen) {
         fullscreen = v
         syncFullscreenIcon()
+      }
+    })
+    .catch(() => {})
+  void getCurrentWindow()
+    .isMaximized()
+    .then((v) => {
+      if (typeof v === 'boolean' && v !== maximized) {
+        maximized = v
+        syncMaximizeIcon()
       }
     })
     .catch(() => {})

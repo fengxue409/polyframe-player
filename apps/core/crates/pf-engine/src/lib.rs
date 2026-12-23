@@ -13,7 +13,7 @@
 
 mod catalog_store;
 mod cleanup;
-mod crypto;
+use pf_parser::crypto;
 mod danmaku_store;
 mod health;
 mod magnet_store;
@@ -41,7 +41,7 @@ pub use srccache::{
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -256,6 +256,16 @@ pub struct CachePolicy {
     pub unfinished_days: f64,
     /// 容量上限（GB）
     pub capacity_gb: f64,
+}
+
+/// P59 下载并发配置（设置页可配；settings 表持久化，缺省回落常量）
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadConfig {
+    /// 单个任务的最大下载连接数（1..=16）
+    pub connections: u32,
+    /// 播放任务还在出网时，预取任务保留的并发分片数（1..=4）
+    pub prefetch_slots: u32,
 }
 
 /// 引擎事件：经 pf-core 转发为 JSON-RPC 通知
@@ -1158,8 +1168,10 @@ pub struct TaskManager {
     last_touch: Mutex<HashMap<String, Instant>>,
     events: broadcast::Sender<EngineEvent>,
     seq: AtomicU64,
-    client: reqwest::Client,
-    max_concurrency: usize,
+    /// P59 下载并发上限（设置项 download.connections，起 job 时读取）
+    connections: AtomicUsize,
+    /// P59 播放让路时预取 job 保留的并发分片数（设置项 download.prefetch_slots，逐轮读取）
+    prefetch_slots: AtomicUsize,
     /// P9b 网盘播放直链缓存（core 解析 / proxy 取用共享同一份，403 时强制失效）
     links: pf_netdisk::LinkCache,
     /// P46 预缓存窗口的在途集（同一时刻只推进一集：抢播放带宽比「多存几集」代价高）
@@ -1169,11 +1181,79 @@ pub struct TaskManager {
     proxy_slot: Mutex<Option<ProxyInfo>>,
 }
 
+// ---------- 网络出口（设置项 network.proxy） ----------
+
+/// 设置键：`system`（跟随系统代理，默认）| `direct`（忽略系统/环境代理直连）
+pub const NET_PROXY_KEY: &str = "network.proxy";
+
+fn parse_proxy_mode(raw: Option<&str>) -> pf_parser::ProxyMode {
+    match raw {
+        Some("direct") => pf_parser::ProxyMode::Direct,
+        _ => pf_parser::ProxyMode::System,
+    }
+}
+
+fn proxy_mode_str(mode: pf_parser::ProxyMode) -> &'static str {
+    match mode {
+        pf_parser::ProxyMode::Direct => "direct",
+        pf_parser::ProxyMode::System => "system",
+    }
+}
+
+/// 内核回源 client（解析 / 分片 / 页面抓取共用，pf-proxy 也经 `http()` 复用）。
+///
+/// 两种出口策略各缓存一份静态 client：OnceLock 不能重建，切换设置后
+/// 下一次请求自然拿到另一份，无需重启进程。
+fn http_client() -> &'static reqwest::Client {
+    fn build() -> reqwest::Client {
+        pf_parser::with_proxy(reqwest::Client::builder())
+            // 浏览器 UA：部分片源 CDN（如非凡 ffzy）WAF 会拦非浏览器 UA，
+            // 与 pf-parser::fetch_text 重试伪装口径一致。
+            .user_agent(pf_parser::BROWSER_UA)
+            // 强制 HTTP/1.1：部分 CDN 的 h2 连接在多路复用大响应时会停摆（playlist 正常、
+            // 分片挂死）。aria2/N_m3u8DL-RE 亦默认 1.1。
+            .http1_only()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_default()
+    }
+    static SYSTEM: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    static DIRECT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    match pf_parser::proxy_mode() {
+        pf_parser::ProxyMode::Direct => DIRECT.get_or_init(build),
+        pf_parser::ProxyMode::System => SYSTEM.get_or_init(build),
+    }
+}
+
+/// 源站/页面抓取失败时追加的出口提示：只有「跟随系统代理」时才值得一提。
+///
+/// 实测系统代理（海外出口）会被部分采集站直接回 444，用户看到的却是「页面里没有流」，
+/// 这里给一句能立刻动手的处置建议。
+fn net_proxy_hint() -> &'static str {
+    match pf_parser::proxy_mode() {
+        pf_parser::ProxyMode::System => {
+            "（当前网络出口跟随系统代理；若源站拦截代理出口 IP，可在设置页把网络出口切为「直连」）"
+        }
+        pf_parser::ProxyMode::Direct => "",
+    }
+}
+
 /// 分片下载重试（DESIGN §4.2：同源最多 2 次，其余换源，分片级）
 const RETRY_PER_SEGMENT: usize = 6;
 const SAME_SOURCE_TRIES: usize = 2;
 /// 重试基础退避（指数：300ms * 2^n）
 const RETRY_BACKOFF_MS: u64 = 300;
+/// proxy 按需回源的尝试次数：hls.js 自己还会重试，这里不做 6 次长链，
+/// 否则单片能卡十几秒，播放端迟迟走不到「跳过坏片」的兜底
+const PROXY_SEGMENT_TRIES: i64 = 6;
+/// proxy 同源连续失败上限（1 次就换源，多轮由 hls.js 外层重试兜住）
+const PROXY_SAME_SOURCE_TRIES: usize = 1;
+/// proxy 回源退避基数（指数：200ms * 2^n）
+const PROXY_RETRY_BACKOFF_MS: u64 = 200;
+/// 一轮内所有源都被排除后再解冻重试的轮数（源站/本地代理整体抖动时，
+/// 不换源、不换集就能自愈；仍失败才判定这一片真拿不到）
+const SOURCE_ROUNDS: usize = 2;
 /// 进度/健康度心跳间隔
 const PROGRESS_TICK_MS: u64 = 600;
 /// 镜像对齐容差：时长差 ≤ max(10%, 1s)
@@ -1190,9 +1270,14 @@ const PLAYING_WINDOW_MS: i64 = 10 * 60 * 1000;
 const PREFETCH_MAX_ATTEMPTS: i64 = 3;
 /// P46 退避（秒）：60s / 5min / 15min
 const PREFETCH_BACKOFF_SECS: [i64; 3] = [60, 300, 900];
-/// 播放优先：播放任务还在出网时，预取 job 最多保留的并发分片数。
-/// 播放 4 路 + 预取 1 路，绝大部分带宽留给画面，预取仍以低速推进。
-const PREFETCH_PLAYBACK_SLOTS: usize = 1;
+/// P59 单任务下载并发：默认 4 路，上限 16（设置项 download.connections）
+const DOWNLOAD_CONNECTIONS_DEFAULT: usize = 4;
+const DOWNLOAD_CONNECTIONS_MAX: usize = 16;
+/// P59 播放优先：播放任务还在出网时，预取 job 最多保留的并发分片数（默认 1 路，可配到 4）
+const PREFETCH_SLOTS_DEFAULT: usize = 1;
+const PREFETCH_SLOTS_MAX: usize = 4;
+/// P59 自适应上限恢复节奏：连续成功这么多次才把并发 +1
+const ADAPTIVE_RECOVER_STREAK: usize = 8;
 /// last_played_at 落库限频
 const TOUCH_THROTTLE: Duration = Duration::from_secs(30);
 /// stream 模式窗口未开时 worker 等待间隔（等播放头推进）
@@ -1278,6 +1363,30 @@ fn largest_window_run(
     max_run(best, run).map(|(a, len)| (a, a + len))
 }
 
+/// P59 认领区间：优先「播放头之后的最早连续 run」，其次回落到窗口内最大 run。
+/// 否则 stream 档会从回看窗口最左端开始顺序下，把马上要播的 anchor 附近分片
+/// 推到 7 片之后才轮到。
+fn claim_range(
+    todo: &BTreeSet<u64>,
+    anchor: Option<u64>,
+    mode: CacheMode,
+    live: bool,
+) -> Option<(u64, u64)> {
+    if let Some(a) = anchor {
+        if let Some(&start) = todo
+            .iter()
+            .find(|&&s| s >= a && in_schedule_window(s, anchor, mode, live))
+        {
+            let mut end = start;
+            while todo.contains(&(end + 1)) && in_schedule_window(end + 1, anchor, mode, live) {
+                end += 1;
+            }
+            return Some((start, end + 1));
+        }
+    }
+    largest_window_run(todo, anchor, mode, live)
+}
+
 /// IDM 空闲窃取：把剩余量最大的在途块的剩余段对半分，返回接管后半段的
 /// 新认领块（原块 stop_at 前移至切分点）。剩余 < min_rem 不切分。
 fn try_steal_claim(claims: &[Arc<Claim>], min_rem: u64) -> Option<Arc<Claim>> {
@@ -1294,6 +1403,65 @@ fn try_steal_claim(claims: &[Arc<Claim>], min_rem: u64) -> Option<Arc<Claim>> {
     let stop = c.stop_at.swap(mid, Ordering::Relaxed);
     Some(Claim::new(mid, stop))
 }
+
+/// P59 自适应并发上限（AIMD）：源站限连接/风控导致分片失败时上限减半，
+/// 连续成功再逐步恢复。只控制「能否再开一条新区间」，已开的区间不硬杀。
+struct AdaptiveSlots {
+    cap: usize,
+    limit: AtomicUsize,
+    streak: AtomicUsize,
+}
+
+impl AdaptiveSlots {
+    fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            cap,
+            limit: AtomicUsize::new(cap),
+            streak: AtomicUsize::new(0),
+        }
+    }
+
+    fn limit(&self) -> usize {
+        self.limit.load(Ordering::Relaxed).max(1)
+    }
+
+    fn on_success(&self) {
+        if self.streak.fetch_add(1, Ordering::Relaxed) + 1 < ADAPTIVE_RECOVER_STREAK {
+            return;
+        }
+        self.streak.store(0, Ordering::Relaxed);
+        let cur = self.limit();
+        if cur < self.cap {
+            self.limit.store(cur + 1, Ordering::Relaxed);
+        }
+    }
+
+    fn on_failure(&self) {
+        self.streak.store(0, Ordering::Relaxed);
+        let cur = self.limit();
+        self.limit.store((cur / 2).max(1), Ordering::Relaxed);
+    }
+}
+
+/// 设置读取：单任务下载并发（缺失/非法/越界一律回落默认并夹到范围内）
+fn load_connections(store: &CacheStore) -> usize {
+    store
+        .setting_get("download.connections")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DOWNLOAD_CONNECTIONS_DEFAULT)
+        .clamp(1, DOWNLOAD_CONNECTIONS_MAX)
+}
+
+/// 设置读取：播放让路时预取的并发分片数
+fn load_prefetch_slots(store: &CacheStore) -> usize {
+    store
+        .setting_get("download.prefetch_slots")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(PREFETCH_SLOTS_DEFAULT)
+        .clamp(1, PREFETCH_SLOTS_MAX)
+}
+
 
 // ---------- P6 站点提取兜底（DESIGN §4.1） ----------
 
@@ -1789,6 +1957,57 @@ impl TaskManager {
         Ok(self.cache_policy())
     }
 
+    /// 当前网络出口策略（`system` / `direct`）
+    pub fn net_config(&self) -> serde_json::Value {
+        let raw = self.store.setting_get(NET_PROXY_KEY);
+        serde_json::json!({ "mode": proxy_mode_str(parse_proxy_mode(raw.as_deref())) })
+    }
+
+    /// 切换网络出口：写设置 + 立即改进程级开关。
+    ///
+    /// client 是惰性构建的（见 `http_client`），所以下一次请求就换路，
+    /// 不需要重启；已在途的连接仍按旧策略跑完。
+    pub fn set_net_config(&self, mode: &str) -> Result<serde_json::Value, String> {
+        let parsed = match mode {
+            "direct" => pf_parser::ProxyMode::Direct,
+            "system" => pf_parser::ProxyMode::System,
+            other => return Err(format!("未知的网络出口：{other}（system | direct）")),
+        };
+        self.store.setting_set(NET_PROXY_KEY, proxy_mode_str(parsed))?;
+        pf_parser::set_proxy_mode(parsed);
+        Ok(self.net_config())
+    }
+
+    /// P59 当前下载并发配置（settings 覆盖默认：4 路 / 让路 1 路）
+    pub fn download_config(&self) -> DownloadConfig {        DownloadConfig {
+            connections: self.connections.load(Ordering::Relaxed).clamp(1, DOWNLOAD_CONNECTIONS_MAX) as u32,
+            prefetch_slots: self.prefetch_slots.load(Ordering::Relaxed).clamp(1, PREFETCH_SLOTS_MAX) as u32,
+        }
+    }
+
+    /// P59 更新下载并发（只写传入字段）：并发数下一次起 job 生效，让路槽位下一轮取件生效
+    pub fn set_download_config(
+        &self,
+        connections: Option<u32>,
+        prefetch_slots: Option<u32>,
+    ) -> Result<DownloadConfig, String> {
+        if let Some(c) = connections {
+            if c == 0 || c as usize > DOWNLOAD_CONNECTIONS_MAX {
+                return Err(format!("connections 需在 1..={DOWNLOAD_CONNECTIONS_MAX}"));
+            }
+            self.store.setting_set("download.connections", &c.to_string())?;
+            self.connections.store(c as usize, Ordering::Relaxed);
+        }
+        if let Some(s) = prefetch_slots {
+            if s == 0 || s as usize > PREFETCH_SLOTS_MAX {
+                return Err(format!("prefetchSlots 需在 1..={PREFETCH_SLOTS_MAX}"));
+            }
+            self.store.setting_set("download.prefetch_slots", &s.to_string())?;
+            self.prefetch_slots.store(s as usize, Ordering::Relaxed);
+        }
+        Ok(self.download_config())
+    }
+
     /// 手动清理任务缓存（缓存管理页）：停在途 job → 删分片文件+索引，返回释放字节
     pub async fn purge_task(&self, task_id: &str) -> Result<u64, String> {
         let one = task_id.to_string();
@@ -1804,18 +2023,14 @@ impl TaskManager {
     }
 
     pub fn new(store: CacheStore) -> Self {
-        let client = reqwest::Client::builder()
-            // 浏览器 UA：部分片源 CDN（如非凡 ffzy）WAF 会拦非浏览器 UA，
-            // 与 pf-parser::fetch_text 重试伪装口径一致。
-            .user_agent(pf_parser::BROWSER_UA)
-            // 强制 HTTP/1.1：部分 CDN 的 h2 连接在多路复用大响应时会停摆（playlist 正常、
-            // 分片挂死）。aria2/N_m3u8DL-RE 亦默认 1.1。
-            .http1_only()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_default();
+        // 网络出口策略必须先落地：所有 client 都是惰性构建的（见 http_client），
+        // 建引擎时把设置读进进程级开关，第一次请求才是对的那条路。
+        pf_parser::set_proxy_mode(parse_proxy_mode(
+            store.setting_get(NET_PROXY_KEY).as_deref(),
+        ));
         let (events, _) = broadcast::channel(256);
+        let connections = AtomicUsize::new(load_connections(&store));
+        let prefetch_slots = AtomicUsize::new(load_prefetch_slots(&store));
         Self {
             store,
             tasks: TokioMutex::new(BTreeMap::new()),
@@ -1831,8 +2046,8 @@ impl TaskManager {
             last_touch: Mutex::new(HashMap::new()),
             events,
             seq: AtomicU64::new(0),
-            client,
-            max_concurrency: 4,
+            connections,
+            prefetch_slots,
             links: pf_netdisk::LinkCache::new(),
             prefetch_inflight: TokioMutex::new(HashSet::new()),
             prefetch_schedule: TokioMutex::new(()),
@@ -1863,8 +2078,8 @@ impl TaskManager {
     }
 
     /// 共享 HTTP 客户端（pf-proxy 复用，带连接池）
-    pub fn http(&self) -> &reqwest::Client {
-        &self.client
+    pub fn http(&self) -> &'static reqwest::Client {
+        http_client()
     }
 
     async fn emit(&self, task_id: &str, status: TaskStatus, speed_bps: Option<u64>) {
@@ -2227,7 +2442,10 @@ impl TaskManager {
     /// ② 无候选时若检出 yt-dlp.exe（pf-core 同目录或 PATH）则调用其提取直链。
     async fn extract_fallback(&self, url: &str) -> Result<MediaIR, String> {
         self.log("info", format!("非直链媒体 URL，尝试站点提取：{url}")).await;
-        match pf_parser::extract_from_page(&self.client, url).await {
+        // 页面抓取失败的错误要留着：吞掉它就会把「网络/源站拒绝」说成「页面里没有流」，
+        // 用户照着「装 yt-dlp」去试也不会有用（P21 同类问题的复现）。
+        let mut page_err: Option<String> = None;
+        match pf_parser::extract_from_page(self.http(), url).await {
             Ok(cands) if !cands.is_empty() => {
                 self.log(
                     "info",
@@ -2236,7 +2454,7 @@ impl TaskManager {
                 .await;
                 let mut last = String::from("无候选");
                 for c in cands.iter().take(5) {
-                    match pf_parser::load(&self.client, c).await {
+                    match pf_parser::load(self.http(), c).await {
                         Ok(ir) => {
                             self.log("info", format!("站点提取成功：{c}")).await;
                             return Ok(ir);
@@ -2247,23 +2465,35 @@ impl TaskManager {
                 return Err(format!("候选流解析均失败（最后一个：{last}）"));
             }
             Ok(_) => self.log("warn", "页面扫描未发现内嵌媒体流").await,
-            Err(e) => self.log("warn", format!("页面抓取失败：{e}")).await,
+            Err(e) => {
+                self.log("warn", format!("页面抓取失败：{e}")).await;
+                page_err = Some(e);
+            }
         }
         let Some(yt) = find_ytdlp() else {
-            return Err(
-                "页面未发现 m3u8/mpd/mp4 流。将 yt-dlp.exe 放入应用目录或 PATH 可解锁站点提取"
-                    .into(),
-            );
+            return Err(match page_err {
+                Some(e) => format!("页面抓取失败：{e}{}", net_proxy_hint()),
+                None => format!(
+                    "页面未发现 m3u8/mpd/mp4 流。将 yt-dlp.exe 放入应用目录或 PATH 可解锁站点提取{}",
+                    net_proxy_hint()
+                ),
+            });
         };
         self.log("info", format!("调用 yt-dlp 提取直链：{}", yt.display())).await;
-        let links = ytdlp_extract(&yt, url).await?;
-        if links.is_empty() {
-            return Err("yt-dlp 未返回可用直链".into());
+        match ytdlp_extract(&yt, url).await {
+            Ok(links) if !links.is_empty() => {
+                self.log("info", format!("yt-dlp 提取到 {} 条直链，尝试解析", links.len())).await;
+                pf_parser::load(self.http(), &links[0])
+                    .await
+                    .map_err(|e| format!("yt-dlp 直链解析失败: {e}"))
+            }
+            Ok(_) => Err("yt-dlp 未返回可用直链".into()),
+            // yt-dlp 自己也要联网：它失败时把前面页面抓取的错误一并带出来
+            Err(e) => Err(match page_err {
+                Some(pe) => format!("{e}（页面抓取同样失败：{pe}）"),
+                None => e,
+            }),
         }
-        self.log("info", format!("yt-dlp 提取到 {} 条直链，尝试解析", links.len())).await;
-        pf_parser::load(&self.client, &links[0])
-            .await
-            .map_err(|e| format!("yt-dlp 直链解析失败: {e}"))
     }
 
     /// 解析 playlist → 登记分片 → 启动下载循环（create 与 resume 共用）
@@ -2305,14 +2535,14 @@ impl TaskManager {
         // 主源失败直接报错；镜像并发解析，失败/不对齐剔除。
         // P6：HLS 主源解析失败时走站点提取兜底（页面扫描 → yt-dlp）。
         let (primary, primary_probe) = if mp4 {
-            let p = pf_parser::probe_mp4(&self.client, url).await?;
+            let p = pf_parser::probe_mp4(self.http(), url).await?;
             let ir = pf_parser::build_mp4_ir(url, p.content_length, pf_parser::MP4_CHUNK);
             if ir.tracks.first().map(|t| t.segments.is_empty()).unwrap_or(true) {
                 return Err("MP4 文件为空（Content-Length=0）".into());
             }
             (ir, Some(p))
         } else {
-            match pf_parser::load(&self.client, url).await {
+            match pf_parser::load(self.http(), url).await {
                 Ok(ir) => (ir, None),
                 Err(e) => {
                     // 直链媒体（.m3u8/.mpd/.mp4）解析失败 = 源站直接拒绝或文件已不在，
@@ -2335,7 +2565,7 @@ impl TaskManager {
             // MP4 镜像预检：Content-Length 一致 + 首 16KB hash 一致（DESIGN §5 禁止跨源混拼）
             let mut futs = Vec::new();
             for m in mirrors {
-                let client = self.client.clone();
+                let client = self.http().clone();
                 let m = m.clone();
                 futs.push(tokio::spawn(async move { (m.clone(), pf_parser::probe_mp4(&client, &m).await) }));
             }
@@ -2368,7 +2598,7 @@ impl TaskManager {
         } else {
             let mut futs = Vec::new();
             for m in mirrors {
-                let client = self.client.clone();
+                let client = self.http().clone();
                 let m = m.clone();
                 futs.push(tokio::spawn(async move { (m.clone(), pf_parser::load(&client, &m).await) }));
             }
@@ -2482,7 +2712,8 @@ impl TaskManager {
     /// 播放头由 proxy /seg 请求实时更新，seek 即时重排，无需重启任务。
     /// P2.5：stream 只调度播放头窗口（前向 ≤14 片 + 回看 ≤7 片，无锚点按 0 起
     /// 跑起播缓冲），窗口外不预取；precache 全量低优预取（priority 分级天然让路）。
-    /// P6：MP4 任务走 IDM 动态分段（对半分认领 + 在途窃取），HLS 照旧逐片取件。
+    /// P6/P59：HLS 与 MP4 共用 IDM 动态分段（对半分认领 + 在途窃取），
+    /// 并发数取设置项 download.connections，失败时按自适应上限降级。
     async fn download_job(self: Arc<Self>, task_id: String, stop: Arc<DownloadJob>) {
         let job_start = Instant::now();
         // 分片表（seq → Segment）+ 待下载集合。
@@ -2521,13 +2752,6 @@ impl TaskManager {
             let media = self.media.lock().await;
             media.get(&task_id).map(|ss| ss.primary.live).unwrap_or(false)
         };
-        let is_mp4 = self
-            .tasks
-            .lock()
-            .await
-            .get(&task_id)
-            .map(|t| t.protocol == Protocol::Mp4)
-            .unwrap_or(false);
         let done = self.store.done_seqs(&task_id).unwrap_or_default();
         let todo: BTreeSet<u64> = segs_map
             .keys()
@@ -2543,7 +2767,7 @@ impl TaskManager {
         struct Sched {
             todo: Mutex<BTreeSet<u64>>,
             inflight: Mutex<HashSet<u64>>,
-            /// IDM 认领块（仅 MP4）：空闲 worker 窃取的候选
+            /// P59 IDM 认领块（HLS / MP4 共用）：空闲 worker 窃取的候选
             claims: Mutex<Vec<Arc<Claim>>>,
         }
         let sched = Arc::new(Sched {
@@ -2559,14 +2783,21 @@ impl TaskManager {
         let bytes_delta = Arc::new(AtomicU64::new(0));
         let prefetch = self.prefetch_inflight.lock().await.contains(&task_id)
             && self.prefetch_config().mode != series::PrefetchMode::Off;
+        // P59：worker 数 = 设置项（默认 4，上限 16）；自适应上限在 job 内按分片成败收放
+        let connections = self
+            .connections
+            .load(Ordering::Relaxed)
+            .clamp(1, DOWNLOAD_CONNECTIONS_MAX);
+        let adaptive = Arc::new(AdaptiveSlots::new(connections));
         let mut workers = Vec::new();
-        for _ in 0..self.max_concurrency {
+        for _ in 0..connections {
             let this = self.clone();
             let task_id = task_id.clone();
             let sched = sched.clone();
             let segs_map = segs_map.clone();
             let bytes_delta = bytes_delta.clone();
             let stop = stop.clone();
+            let adaptive = adaptive.clone();
             workers.push(tokio::spawn(async move {
                 let mode_for_job = |mode| match mode {
                     CacheMode::Stream if prefetch => CacheMode::Precache,
@@ -2582,8 +2813,8 @@ impl TaskManager {
                 loop {
                     if !stop.running() { break; }
                     // 播放优先：预取 job 给「正在播放」让路 —— 播放任务还在下载/回源时，
-                    // 本 job 只留 PREFETCH_PLAYBACK_SLOTS 路并发，其余连接让给画面；
-                    // 播放任务下完（读本地缓存）或停播后自动恢复全速。
+                    // 本 job 最多保留 download.prefetch_slots 路并发（默认 1），其余连接
+                    // 让给画面；播放任务下完（读本地缓存）或停播后自动恢复全速。
                     // 播放任务自己的 job 不受影响（它下载的就是用户正在看的画面）。
                     let throttled = prefetch
                         && match this.playback_network_state().await {
@@ -2593,105 +2824,67 @@ impl TaskManager {
                             None => false,
                         };
                     enum Pick {
-                        Seg(u64),
-                        /// IDM 认领块（MP4）：逐片下载 [next, stop_at)
+                        /// IDM 认领块（HLS / MP4 共用）：逐片下载 [next, stop_at)
                         Claim(Arc<Claim>),
-                        /// 窗口未开 / 等在途分片：稍后重试
+                        /// 窗口未开 / 在途已满：稍后重试
                         Wait,
                         /// 全部完成
                         Done,
                     }
-                    // 取下一个最高优先级分片（播放头锚点实时读取，seek 即时生效）
+                    // 取下一个最高优先级区间（播放头锚点实时读取，seek 即时生效）
                     let pick = {
                         let anchor = this.playheads.lock().await.get(&task_id).copied();
                         let mode = mode_for_job(this.cache_mode_of(&task_id).await);
+                        // P59 有效并发 = 自适应上限（按分片成败收放），让路时再压到槽位
+                        let slots = this
+                            .prefetch_slots
+                            .load(Ordering::Relaxed)
+                            .clamp(1, PREFETCH_SLOTS_MAX);
+                        let limit = if throttled {
+                            adaptive.limit().min(slots)
+                        } else {
+                            adaptive.limit()
+                        };
                         let mut todo = sched.todo.lock().unwrap_or_else(|p| p.into_inner());
                         let mut inflight = sched.inflight.lock().unwrap_or_else(|p| p.into_inner());
-                        if is_mp4 {
-                            // P6 IDM 动态分段（DESIGN §4.2）：空闲 worker 把最大剩余
-                            // 连续块对半分认领前半段，逐片走既有换源/重试管线；
-                            // todo 无可认领时窃取最大在途块的剩余段（对半分接管）。
-                            // 让路时最多只保留 1 个认领块（= 1 路连接），其余 worker 等待。
-                            let drained = todo.is_empty() && inflight.is_empty();
-                            let at_cap = throttled && !drained && {
-                                let claims = sched.claims.lock().unwrap_or_else(|p| p.into_inner());
-                                claims.len() >= PREFETCH_PLAYBACK_SLOTS
-                            };
-                            if at_cap {
-                                Pick::Wait
-                            } else if let Some((a, b)) = largest_window_run(&todo, anchor, mode, live) {
-                                let mid = if b - a > 1 { a + (b - a + 1) / 2 } else { b };
-                                for s in a..mid {
-                                    todo.remove(&s);
-                                    inflight.insert(s);
-                                }
-                                let c = Claim::new(a, mid);
-                                sched
-                                    .claims
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .push(c.clone());
-                                Pick::Claim(c)
-                            } else if todo.is_empty() && inflight.is_empty() {
-                                Pick::Done
-                            } else if todo.is_empty() {
-                                match try_steal_claim(
-                                    &sched.claims.lock().unwrap_or_else(|p| p.into_inner()),
-                                    IDM_STEAL_MIN,
-                                ) {
-                                    Some(c) => Pick::Claim(c),
-                                    None => Pick::Wait,
-                                }
-                            } else {
-                                Pick::Wait
-                            }
-                        } else if throttled && inflight.len() >= PREFETCH_PLAYBACK_SLOTS {
-                            // 让路：预取同时只跑 1 片，其余 worker 等待（播放任务优先）
+                        // P59 IDM 动态分段：空闲 worker 把最大剩余连续 run 对半分认领
+                        // 前半段，逐片走既有换源/重试管线；todo 无可认领时窃取最大在途
+                        // 块的剩余段（对半分接管）。HLS 与 MP4 共用同一套区间认领。
+                        let drained = todo.is_empty() && inflight.is_empty();
+                        let at_cap = !drained && {
+                            let claims = sched.claims.lock().unwrap_or_else(|p| p.into_inner());
+                            claims.len() >= limit
+                        };
+                        if at_cap {
                             Pick::Wait
-                        } else {
-                            let next = todo
-                                .iter()
-                                .filter(|&&s| {
-                                    !inflight.contains(&s)
-                                        && in_schedule_window(s, anchor, mode, live)
-                                })
-                                .copied()
-                                .min_by_key(|&s| health::priority(s, anchor));
-                            match next {
-                                Some(s) => {
-                                    todo.remove(&s);
-                                    inflight.insert(s);
-                                    Pick::Seg(s)
-                                }
-                                None => {
-                                    if todo.is_empty() && inflight.is_empty() {
-                                        Pick::Done
-                                    } else {
-                                        Pick::Wait
-                                    }
-                                }
+                        } else if let Some((a, b)) = claim_range(&todo, anchor, mode, live) {
+                            let mid = if b - a > 1 { a + (b - a + 1) / 2 } else { b };
+                            for s in a..mid {
+                                todo.remove(&s);
+                                inflight.insert(s);
                             }
+                            let c = Claim::new(a, mid);
+                            sched
+                                .claims
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push(c.clone());
+                            Pick::Claim(c)
+                        } else if drained {
+                            Pick::Done
+                        } else if todo.is_empty() {
+                            match try_steal_claim(
+                                &sched.claims.lock().unwrap_or_else(|p| p.into_inner()),
+                                IDM_STEAL_MIN,
+                            ) {
+                                Some(c) => Pick::Claim(c),
+                                None => Pick::Wait,
+                            }
+                        } else {
+                            Pick::Wait
                         }
                     };
                     match pick {
-                        Pick::Seg(seq) => {
-                            if let Some(seg) = segs_map.get(&seq) {
-                                match fetch(seg).await {
-                                    Some(Ok(n)) => {
-                                        bytes_delta.fetch_add(n as u64, Ordering::Relaxed);
-                                    }
-                                    Some(Err(e)) => {
-                                        this.log("warn", format!("分片 {seq} 失败：{e}")).await;
-                                    }
-                                    None => break,
-                                }
-                            }
-                            sched
-                                .inflight
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .remove(&seq);
-                        }
                         Pick::Claim(c) => {
                             // 逐片处理认领块：窗口随播放头实时校验，出窗剩余片归还 todo
                             loop {
@@ -2719,8 +2912,10 @@ impl TaskManager {
                                     match fetch(seg).await {
                                         Some(Ok(n)) => {
                                             bytes_delta.fetch_add(n as u64, Ordering::Relaxed);
+                                            adaptive.on_success();
                                         }
                                         Some(Err(e)) => {
+                                            adaptive.on_failure();
                                             this.log("warn", format!("分片 {seq} 失败：{e}")).await;
                                         }
                                         None => break,
@@ -2916,13 +3111,13 @@ impl TaskManager {
 
         // fMP4：init 段（EXT-X-MAP）前置
         if task.protocol == Protocol::Hls && ext == "mp4" {
-            let ir = pf_parser::load(&self.client, &task.url).await.map_err(|e| {
+            let ir = pf_parser::load(self.http(), &task.url).await.map_err(|e| {
                 format!("拉取 playlist 失败（无法获取 fMP4 init 段）: {e}")
             })?;
             let map_uri = ir
                 .map_uri
                 .ok_or("playlist 无 EXT-X-MAP（非 fMP4，无法确定 init 段）")?;
-            let init = fetch_range(&self.client, &map_uri, ir.map_range)
+            let init = fetch_range(self.http(), &map_uri, ir.map_range)
                 .await.map_err(|error| format!("拉取 init 段失败: {error}"))?;
             out.write_all(&init)
                 .await
@@ -3537,6 +3732,7 @@ impl TaskManager {
         let mut last_idx = usize::MAX;
         let mut last_err = String::from("无可用源");
         let mut tries = 0i64;
+        let mut round = 1usize;
         // P4 P2SP：MP4 多镜像（字节一致已预检）纯 seq 轮转分摊带宽
         let spread = self
             .tasks
@@ -3556,7 +3752,19 @@ impl TaskManager {
                     spread,
                 )
             };
-            let Some(idx) = idx else { break };
+            let Some(idx) = idx else {
+                // 一轮里所有源都被排除：源站或本地代理可能只是整体抖一下，
+                // 解冻所有源、稍等再来一轮（不换源不换集也能自愈）；仍失败才放弃这一片
+                if round < SOURCE_ROUNDS && tries < RETRY_PER_SEGMENT as i64 {
+                    round += 1;
+                    exclude.clear();
+                    same_tried = 0;
+                    last_idx = usize::MAX;
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    continue;
+                }
+                break;
+            };
             if idx == last_idx {
                 same_tried += 1;
             } else {
@@ -3622,6 +3830,7 @@ impl TaskManager {
         let mut last_idx = usize::MAX;
         let mut last_err = String::from("无可用源");
         let mut tries = 0i64;
+        let mut round = 1usize;
         let spread = self
             .tasks
             .lock()
@@ -3640,7 +3849,18 @@ impl TaskManager {
                     spread,
                 )
             };
-            let Some(idx) = idx else { break };
+            let Some(idx) = idx else {
+                // 一轮里所有源都被排除：解冻再来一轮（源站整体抖动时不必换集）
+                if round < SOURCE_ROUNDS && tries < PROXY_SEGMENT_TRIES {
+                    round += 1;
+                    exclude.clear();
+                    same_tried = 0;
+                    last_idx = usize::MAX;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                break;
+            };
             if idx == last_idx {
                 same_tried += 1;
             } else {
@@ -3664,16 +3884,16 @@ impl TaskManager {
                     let lat = t0.elapsed().as_secs_f64();
                     self.health_record(task_id, idx, false, lat, 0).await;
                     last_err = format!("源{idx}: {e}");
-                    if same_tried + 1 >= SAME_SOURCE_TRIES {
+                    if same_tried + 1 >= PROXY_SAME_SOURCE_TRIES {
                         exclude.push(idx);
                     }
                 }
             }
             tries += 1;
-            if tries >= RETRY_PER_SEGMENT as i64 {
+            if tries >= PROXY_SEGMENT_TRIES {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(RETRY_BACKOFF_MS << tries.min(4))).await;
+            tokio::time::sleep(Duration::from_millis(PROXY_RETRY_BACKOFF_MS << tries.min(3))).await;
         }
         Err(last_err)
     }
@@ -4329,6 +4549,24 @@ mod tests {
         assert_eq!(largest_window_run(&todo_set(&[]), None, CacheMode::Precache, false), None);
     }
 
+    /// P59 认领区间优先播放头之后：stream 档不从回看窗口最左端开始顺序下
+    #[test]
+    fn claim_range_prefers_playhead() {
+        let todo = todo_set(&(0..256).collect::<Vec<_>>());
+        // 锚点 100 → 从 100 起，到窗口右端 114（不含）
+        assert_eq!(claim_range(&todo, Some(100), CacheMode::Stream, false), Some((100, 115)));
+        // 锚点片已下完 → 从下一片起
+        let mut todo = todo_set(&(0..256).collect::<Vec<_>>());
+        todo.remove(&100);
+        assert_eq!(claim_range(&todo, Some(100), CacheMode::Stream, false), Some((101, 115)));
+        // 锚点之后窗口内无剩片 → 回落到窗口内最大 run（回看补齐）
+        let todo = todo_set(&[93, 94, 95]);
+        assert_eq!(claim_range(&todo, Some(100), CacheMode::Stream, false), Some((93, 96)));
+        // 无锚点 → 与最大 run 同口径
+        let todo = todo_set(&[0, 1, 2, 10, 11]);
+        assert_eq!(claim_range(&todo, None, CacheMode::Precache, false), Some((0, 3)));
+    }
+
     /// IDM 认领块：CAS 游标逐片取件 + 空闲窃取对半分接管
     #[test]
     fn idm_claim_and_steal() {
@@ -4353,6 +4591,34 @@ mod tests {
         // 剩余不足不窃取
         let small = Claim::new(0, 3);
         assert!(try_steal_claim(std::slice::from_ref(&small), IDM_STEAL_MIN).is_none());
+    }
+
+    #[test]
+    fn adaptive_slots_halve_and_recover() {
+        let a = AdaptiveSlots::new(4);
+        assert_eq!(a.limit(), 4);
+        // 失败减半，下限 1
+        a.on_failure();
+        assert_eq!(a.limit(), 2);
+        a.on_failure();
+        assert_eq!(a.limit(), 1);
+        a.on_failure();
+        assert_eq!(a.limit(), 1);
+        // 连续成功满一个恢复周期才 +1，且不超过配置上限
+        for _ in 0..ADAPTIVE_RECOVER_STREAK - 1 {
+            a.on_success();
+        }
+        assert_eq!(a.limit(), 1);
+        a.on_success();
+        assert_eq!(a.limit(), 2);
+        for _ in 0..ADAPTIVE_RECOVER_STREAK * 8 {
+            a.on_success();
+        }
+        assert_eq!(a.limit(), 4);
+        // 中途失败清零连续成功计数
+        a.on_success();
+        a.on_failure();
+        assert_eq!(a.limit(), 2);
     }
 
     #[test]

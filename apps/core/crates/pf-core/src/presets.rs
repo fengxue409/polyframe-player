@@ -9,9 +9,17 @@
 //! 维护约定：只增删「实测可用」的行；`PRESET_VERSION` 随表变化递增。
 //! 已知剔除：飘零资源（p2100.net，curl 可用但 rustls 握手被拒）、卧龙/天涯/索尼
 //! （域名出售 / 禁搜索 / CF 拦截）、豆瓣与茅台（API 禁关键词搜索）。
+//! 2026-12-23 新增 V4：来自 GitHub 社区清单（MoonTV/LibreTV 聚合配置等）经实测
+//! 搜索可用、首/中/末集 m3u8 无拼接广告分片（按断点 + 异路径分片判定）的源，
+//! 显示名统一带「无广」标注。
 
 /// 预设库版本（表内容变化时 +1，便于前端提示「有新版预设」）
-pub const PRESET_VERSION: u32 = 3;
+pub const PRESET_VERSION: u32 = 5;
+
+/// 旧版标注文本（V4 写入的显示名）；V5 起统一精简为 [`NEW_AD_LABEL`]
+pub const OLD_AD_LABEL: &str = "（无插播广告）";
+/// 无插播广告源站的显示名标注
+pub const NEW_AD_LABEL: &str = "（无广）";
 
 /// (显示名, MacCMS V10 采集接口)
 ///
@@ -43,6 +51,38 @@ pub const V3_ADDITIONS: &[(&str, &str)] = &[
     ("如意资源", "https://cj.rytvapi.com/api.php/provide/vod/from/rym3u8"),
 ];
 
+/// 2026-12-23 GitHub 社区清单实测：可关键词搜索，且首/中/末集 m3u8 无插播广告分片。
+/// 显示名统一带「（无广）」标注（仅标注 m3u8 级拼接广告，不含水印/角标）。
+pub const V4_ADDITIONS: &[(&str, &str)] = &[
+    ("优质资源（无广）", "https://api.yzzy-api.com/inc/apijson.php"),
+    ("非凡1号（无广）", "http://ffzy1.tv/api.php/provide/vod"),
+    ("ITV09资源（无广）", "https://dd.jzcbed.xyz/api.php/provide/vod"),
+    ("电影天堂5号（无广）", "http://dyttzy5.tv/api.php/provide/vod"),
+    ("JJ资源（无广）", "http://caiji.jjzyapi.com/api.php/provide/vod"),
+    ("西瓜资源（无广）", "https://caiji.xgzyapi.com/api.php/provide/vod"),
+    ("新浪资源（无广）", "https://api.xinlangapi.com/xinlangapi.php/provide/vod"),
+    ("虎牙资源（无广）", "https://www.huyaapi.com/api.php/provide/vod"),
+    ("红牛3号（无广）", "https://www.hongniuzy3.com/api.php/provide/vod"),
+    ("极速2号（无广）", "http://www.jisuziyuan.com/api.php/provide/vod"),
+];
+
 pub fn all() -> impl Iterator<Item = (&'static str, &'static str)> {
-    ORIGINAL_PRESETS.iter().chain(V3_ADDITIONS).copied()
+    ORIGINAL_PRESETS
+        .iter()
+        .chain(V3_ADDITIONS)
+        .chain(V4_ADDITIONS)
+        .copied()
+}
+
+/// 老用户从 `version` 升级到最新版时应补的增量（按版本逐档累加）
+pub fn additions_since(version: u32) -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    if version < 3 {
+        out.extend(V3_ADDITIONS.iter().copied());
+    }
+    if version < 4 {
+        out.extend(V4_ADDITIONS.iter().copied());
+    }
+    // V5 仅调整 V4 源站的显示名标注（由 OLD_AD_LABEL → NEW_AD_LABEL），无新增项
+    out
 }

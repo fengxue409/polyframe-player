@@ -1,7 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Button as AButton, Progress as AProgress } from '@arco-design/web-vue'
-import type { CacheMode, DanmakuSettings, SrcCachePolicy, SrcCacheStats } from '@polyframe/shared'
+import type {
+  CacheMode,
+  DanmakuSettings,
+  NetConfig,
+  NetProxyMode,
+  SrcCachePolicy,
+  SrcCacheStats
+} from '@polyframe/shared'
 import { usePlayerStore } from '../stores/player'
 import { useCatalogStore } from '../stores/catalog'
 import { useDanmakuStore } from '../stores/danmaku'
@@ -378,6 +385,76 @@ const prefetchHint = computed(() => {
   return `播放任意一集后，自动缓存其后的 ${prefetchCount.value || 1} 集（超过剩余集数时按实际剩余缓存）。`
 })
 
+// ---- P59 下载并发（多连接分段预缓存：区间认领，类似 IDM） ----
+type DownloadCfg = { connections: number; prefetchSlots: number }
+const downloadCfg = ref<DownloadCfg | null>(null)
+const downloadLoaded = ref(false)
+
+async function loadDownload(): Promise<void> {
+  if (downloadLoaded.value || !store.online) return
+  try {
+    downloadCfg.value = (await store.rpc('config.get_download')) as DownloadCfg
+    downloadLoaded.value = true
+  } catch {
+    /* 内核未就绪时静默 */
+  }
+}
+
+async function onSaveDownload(): Promise<void> {
+  if (!downloadCfg.value) return
+  try {
+    downloadCfg.value = (await store.rpc('config.set_download', {
+      connections: Math.min(16, Math.max(1, Math.round(downloadCfg.value.connections || 4))),
+      prefetchSlots: Math.min(4, Math.max(1, Math.round(downloadCfg.value.prefetchSlots || 1)))
+    })) as DownloadCfg
+    store.pushLog('info', `下载并发已保存：${downloadCfg.value.connections} 路（下一次起下载生效）`)
+  } catch (e) {
+    store.pushLog('error', `保存下载并发失败：${(e as Error).message}`)
+  }
+}
+
+watch(
+  () => store.online,
+  (on) => {
+    if (on) void loadDownload()
+  },
+  { immediate: true }
+)
+
+// ---- 网络出口：跟随系统代理 / 直连（源站对海外出口 IP 常见 444 直拒） ----
+const netMode = ref<NetProxyMode>('system')
+const netLoaded = ref(false)
+
+async function loadNet(): Promise<void> {
+  if (netLoaded.value || !store.online) return
+  try {
+    netMode.value = ((await store.rpc('config.get_net')) as NetConfig).mode
+    netLoaded.value = true
+  } catch {
+    /* 内核未就绪时静默 */
+  }
+}
+
+async function onSaveNet(): Promise<void> {
+  try {
+    netMode.value = ((await store.rpc('config.set_net', { mode: netMode.value })) as NetConfig).mode
+    store.pushLog(
+      'info',
+      `网络出口已保存：${netMode.value === 'direct' ? '直连（忽略系统代理）' : '跟随系统代理'}（新请求立即生效）`
+    )
+  } catch (e) {
+    store.pushLog('error', `保存网络出口失败：${(e as Error).message}`)
+  }
+}
+
+watch(
+  () => store.online,
+  (on) => {
+    if (on) void loadNet()
+  },
+  { immediate: true }
+)
+
 // ---- P19 片源内容缓存（元数据 / 海报 / 直链） ----
 const srcStats = ref<SrcCacheStats | null>(null)
 const srcPolicy = ref<SrcCachePolicy | null>(null)
@@ -689,7 +766,7 @@ async function onProbeAll(): Promise<void> {
         <section id="sec-runtime" class="sec">
           <header class="sec-head">
             <h2>运行时与存储</h2>
-            <p>内核状态、默认播放档、缓存保留与剧集预取</p>
+            <p>内核状态、默认播放档、下载并发、缓存保留与剧集预取</p>
           </header>
           <div class="grid">
             <!-- 内核状态 -->
@@ -725,6 +802,28 @@ async function onProbeAll(): Promise<void> {
                 <h3>播放与缓存</h3>
               </div>
               <div class="rows">
+                <div class="row">
+                  <div class="row-main">
+                    <p class="row-label">网络出口</p>
+                    <p class="row-desc">
+                      采集站接口、播放页与分片拉取走哪条路。跟随系统代理时，系统代理（如 v2rayN）会把请求送到其出口 IP，
+                      部分源站对这类 IP 直接回 HTTP 444 并关连接，表现为「换了好几个源都播不了」；此时切成直连即可，新请求立即生效。
+                    </p>
+                  </div>
+                  <div class="row-control">
+                    <span class="sel-box">
+                      <select
+                        v-model="netMode"
+                        class="mode-select"
+                        :disabled="!store.online"
+                        @change="onSaveNet"
+                      >
+                        <option value="system">跟随系统代理</option>
+                        <option value="direct">直连（忽略系统代理）</option>
+                      </select>
+                    </span>
+                  </div>
+                </div>
                 <div class="row">
                   <div class="row-main">
                     <p class="row-label">新建任务默认模式</p>
@@ -779,6 +878,44 @@ async function onProbeAll(): Promise<void> {
                       @change="onSavePrefetch"
                     />
                     <span class="unit">集</span>
+                  </div>
+                </div>
+                <div v-if="downloadCfg" class="row">
+                  <div class="row-main">
+                    <p class="row-label">下载并发</p>
+                    <p class="row-desc">单任务同时下载的分段数（区间认领，类似 IDM 多连接）；源站限流时自动降速。改完下一次起下载生效。</p>
+                  </div>
+                  <div class="row-control">
+                    <input
+                      v-model.number="downloadCfg.connections"
+                      class="cap-input"
+                      type="number"
+                      min="1"
+                      max="16"
+                      step="1"
+                      :disabled="!store.online"
+                      @change="onSaveDownload"
+                    />
+                    <span class="unit">路</span>
+                  </div>
+                </div>
+                <div v-if="downloadCfg" class="row">
+                  <div class="row-main">
+                    <p class="row-label">播放时预取并发</p>
+                    <p class="row-desc">播放任务还在出网时，预取任务保留的连接数；调大预取更快，但可能影响画面缓冲。</p>
+                  </div>
+                  <div class="row-control">
+                    <input
+                      v-model.number="downloadCfg.prefetchSlots"
+                      class="cap-input"
+                      type="number"
+                      min="1"
+                      max="4"
+                      step="1"
+                      :disabled="!store.online"
+                      @change="onSaveDownload"
+                    />
+                    <span class="unit">路</span>
                   </div>
                 </div>
               </div>

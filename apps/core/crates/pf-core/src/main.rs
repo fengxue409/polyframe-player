@@ -560,6 +560,44 @@ async fn dispatch(line: &str, engine: &Arc<TaskManager>, proxy: &ProxyInfo) -> S
                 Err(e) => error_response(id, -32000, &e),
             }
         }
+        // ---------- 网络出口（系统代理 / 直连） ----------
+        // 源站对海外出口 IP 常见 444/403 直拒；开关落地后新请求立即换路，不需要重启
+        "config.get_net" => ok_response(id, engine.net_config()),
+        "config.set_net" => {
+            let mode = params
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            match engine.set_net_config(mode) {
+                Ok(c) => ok_response(id, c),
+                Err(e) => error_response(id, -32000, &e),
+            }
+        }
+        // ---------- P59 多连接分段预缓存 ----------
+        "config.get_download" => {
+            let c = engine.download_config();
+            ok_response(
+                id,
+                json!({ "connections": c.connections, "prefetchSlots": c.prefetch_slots }),
+            )
+        }
+        "config.set_download" => {
+            let connections = params
+                .get("connections")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            let slots = params
+                .get("prefetchSlots")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            match engine.set_download_config(connections, slots) {
+                Ok(c) => ok_response(
+                    id,
+                    json!({ "connections": c.connections, "prefetchSlots": c.prefetch_slots }),
+                ),
+                Err(e) => error_response(id, -32000, &e),
+            }
+        }
         // ---------- P3：缓存策略 / 手动清理 ----------
         "config.get_cache_policy" => {
             let p = engine.cache_policy();

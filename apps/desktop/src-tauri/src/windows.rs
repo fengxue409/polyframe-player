@@ -230,6 +230,67 @@ impl Overlay {
 static MINI_ALLOW_CLOSE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+// ---------- 小窗落点记忆（只记「上次在哪块屏」） ----------
+
+const MINI_PLACEMENT_FILE: &str = "mini-window.json";
+
+/// 小窗落点：只存显示器名（Windows 形如 `\\.\DISPLAY2`）。
+///
+/// 不存具体坐标 —— 用户要的是「下次还落在那块屏的右下角」，屏内位置继续按默认规则算，
+/// 这样换分辨率、任务栏改高度都还能落在对的地方。
+#[derive(Default, Deserialize, Serialize)]
+struct MiniPlacement {
+    monitor: Option<String>,
+}
+
+fn mini_placement_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    crate::data_root(app)
+        .ok()
+        .map(|root| root.join(MINI_PLACEMENT_FILE))
+}
+
+fn saved_mini_monitor(app: &AppHandle) -> Option<String> {
+    let bytes = std::fs::read(mini_placement_path(app)?).ok()?;
+    serde_json::from_slice::<MiniPlacement>(&bytes)
+        .ok()
+        .and_then(|p| p.monitor)
+}
+
+fn save_mini_monitor(app: &AppHandle, name: &str) {
+    let Some(path) = mini_placement_path(app) else {
+        return;
+    };
+    if let Ok(data) = serde_json::to_vec(&MiniPlacement {
+        monitor: Some(name.to_string()),
+    }) {
+        let _ = std::fs::write(path, data);
+    }
+}
+
+/// 按显示器名找回那块屏；显示器被拔掉/改名时返回 None，调用方退回默认规则
+fn monitor_by_name(win: &WebviewWindow, name: &str) -> Option<tauri::Monitor> {
+    win.available_monitors()
+        .ok()?
+        .into_iter()
+        .find(|m| m.name().map(String::as_str) == Some(name))
+}
+
+/// 读窗口当前所在屏并落盘（内容没变就不写，拖动过程不会反复刷盘）
+fn remember_mini_monitor(app: &AppHandle, win: &WebviewWindow) {
+    let Some(name) = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .and_then(|m| m.name().cloned())
+    else {
+        return;
+    };
+    if saved_mini_monitor(app).as_deref() == Some(name.as_str()) {
+        return;
+    }
+    save_mini_monitor(app, &name);
+}
+
 /// 打开独立小窗（幂等：已存在则前置显示）。
 pub fn open_mini(app: &AppHandle) -> Result<Value, String> {
     if let Some(existing) = app.get_webview_window("mini") {
@@ -240,8 +301,9 @@ pub fn open_mini(app: &AppHandle) -> Result<Value, String> {
     }
     let mut builder = WebviewWindowBuilder::new(app, "mini", WebviewUrl::App("mini.html".into()))
         .title("PolyFrame 小窗")
-        .inner_size(640.0, 360.0)
-        .min_inner_size(480.0, 270.0)
+        // 800×450：640×360 时控制条被挤得只剩几十像素轨道，进度条几乎拖不准
+        .inner_size(800.0, 450.0)
+        .min_inner_size(560.0, 315.0)
         .decorations(false)
         .always_on_top(true)
         .resizable(true)
@@ -270,28 +332,49 @@ pub fn open_mini(app: &AppHandle) -> Result<Value, String> {
     }
     let win = builder.build().map_err(|err| err.to_string())?;
 
-    // 位置：当前（或主）显示器右下角，避开任务栏
-    let monitor = win
-        .current_monitor()
-        .ok()
-        .flatten()
+    // 位置：上次所在显示器（没记录过则退回小窗自身屏 → 主窗口屏 → 主显示器）的右下角，
+    // 完整避开任务栏。
+    //
+    // 这里必须用窗口**真实外框尺寸**：窗口是按 `inner_size` 建的，若照抄创建配置里的
+    // 另一组数字（过去用的是 `min_inner_size` 的 480×300），算出来的右下角会短 160×60，
+    // 小窗右/下沿就会顶出主屏、压到右侧或下方的副屏上。
+    let saved_monitor = saved_mini_monitor(app);
+    let monitor = saved_monitor
+        .as_deref()
+        .and_then(|name| monitor_by_name(&win, name))
+        .or_else(|| win.current_monitor().ok().flatten())
+        .or_else(|| {
+            app.get_webview_window("main")
+                .and_then(|w| w.current_monitor().ok().flatten())
+        })
         .or_else(|| win.primary_monitor().ok().flatten());
     if let Some(monitor) = monitor {
         let pos = monitor.position();
         let size = monitor.size();
         let scale = monitor.scale_factor();
-        let w = (480.0 * scale) as i32;
-        let h = (300.0 * scale) as i32;
+        let outer = win.outer_size().unwrap_or_else(|_| {
+            PhysicalSize::new((800.0 * scale) as u32, (450.0 * scale) as u32)
+        });
+        let w = outer.width as i32;
+        let h = outer.height as i32;
         let margin = (24.0 * scale) as i32;
         let taskbar = (56.0 * scale) as i32;
-        let x = pos.x + size.width as i32 - w - margin;
-        let y = pos.y + size.height as i32 - h - margin - taskbar;
-        let _ = win.set_position(PhysicalPosition::new(x.max(pos.x), y.max(pos.y)));
+        // 右下角对齐后再整体夹进这块显示器，保证不跨到副屏
+        let x_max = (pos.x + size.width as i32 - w).max(pos.x);
+        let y_max = (pos.y + size.height as i32 - h).max(pos.y);
+        let x = (pos.x + size.width as i32 - w - margin).clamp(pos.x, x_max);
+        let y = (pos.y + size.height as i32 - h - margin - taskbar).clamp(pos.y, y_max);
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+        // 首次打开也记一笔：用户没拖动过，下次照旧落在同一块屏
+        if let Some(name) = monitor.name() {
+            save_mini_monitor(app, name);
+        }
     }
 
     // 关闭一律先回到主窗口：小窗被销毁会连带销毁挂在它下面的 mpv 子窗口，
     // 解码器就彻底失去渲染表面了。所以拦截关闭，交给主窗口先换挂再关。
     let handle = app.clone();
+    let moved_win = win.clone();
     win.on_window_event(move |event| match event {
         WindowEvent::CloseRequested { api, .. } => {
             if !MINI_ALLOW_CLOSE.swap(false, Ordering::SeqCst) {
@@ -302,6 +385,15 @@ pub fn open_mini(app: &AppHandle) -> Result<Value, String> {
         WindowEvent::Destroyed => {
             MINI_ALLOW_CLOSE.store(false, Ordering::SeqCst);
             let _ = handle.emit_to("main", "pf-mini-closed", ());
+        }
+        // 拖到另一块屏后记住它：下次开小窗直接落在那块屏
+        WindowEvent::Moved(_) => {
+            let handle = handle.clone();
+            let window = moved_win.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                remember_mini_monitor(&handle, &window);
+            });
         }
         _ => {}
     });

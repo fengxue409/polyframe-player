@@ -48,18 +48,23 @@ impl Default for Core {
 
 pub fn locate(app: &AppHandle) -> Option<PathBuf> {
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../core/target");
-    std::env::var_os("PF_CORE_BIN")
-        .map(PathBuf::from)
-        .into_iter()
-        .chain(
-            app.path()
-                .resource_dir()
-                .ok()
-                .map(|dir| dir.join("pf-core/pf-core.exe")),
-        )
-        .chain(cfg!(debug_assertions).then_some(workspace.join("release/pf-core.exe")))
-        .chain(cfg!(debug_assertions).then_some(workspace.join("debug/pf-core.exe")))
-        .find(|candidate| candidate.is_file())
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(path) = std::env::var_os("PF_CORE_BIN") {
+        candidates.push(PathBuf::from(path));
+    }
+    // 开发态优先用工作区刚编出来的内核；资源目录里的副本只在打包/首次复制时更新，
+    // 放在前面会导致改了 core 但 dev 仍在跑旧内核（表现为新 RPC 不存在）。
+    if cfg!(debug_assertions) {
+        candidates.push(workspace.join("release/pf-core.exe"));
+        candidates.push(workspace.join("debug/pf-core.exe"));
+    }
+    if let Ok(dir) = app.path().resource_dir() {
+        candidates.push(dir.join("pf-core/pf-core.exe"));
+    }
+    if !cfg!(debug_assertions) {
+        candidates.push(workspace.join("release/pf-core.exe"));
+    }
+    candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
 impl Core {
@@ -245,6 +250,8 @@ pub fn rpc_timeout(method: &str) -> Duration {
         | "catalog.source.probe_all"
         | "netdisk.share.add"
         | "netdisk.play" => 60,
+        // 逐源探测要拉详情 + 首次分片，片源多时可达数十秒
+        "catalog.source.probe" => 180,
         "netdisk.list" | "netdisk.account.add" => 45,
         "parse.resolve" | "danmaku.open" => 30,
         "task.create" | "task.prepare_playback" | "task.resume" | "task.set_cache_mode" => 75,
