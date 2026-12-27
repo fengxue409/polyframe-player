@@ -16,3 +16,5 @@ reqwest = { workspace = true }
 rusqlite = { workspace = true }
 aes = { workspace = true }
 cbc = { workspace = true }
+rand = { workspace = true }
+async-trait = { workspace = true }

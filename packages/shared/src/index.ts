@@ -144,6 +144,12 @@ export interface ProxyStat {
   originFetches: number
   /** 代理累计出流量（B） */
   bytesServed: number
+  /** P62 其中来自局域网 Peer 的命中次数 / 字节数 */
+  peerHits?: number
+  peerBytes?: number
+  /** P63 Peer 取片平均 / 最近延迟（毫秒，仅成功命中累计） */
+  peerAvgLatencyMs?: number
+  peerLastLatencyMs?: number
 }
 
 /** core.hello 返回的内核信息 */
@@ -594,6 +600,142 @@ export interface PlayHistoryItem {
   durationSec: number
   /** 最近播放时间（Unix ms） */
   playedAt: number
+}
+
+// ---------- P61 局域网互联 ----------
+
+export interface LanPermissions {
+  /** 允许同步观看记录 */
+  syncHistory: boolean
+  /** 允许使用本机缓存加速 / 触发辅助预缓存 */
+  useCache: boolean
+}
+
+export interface LanPeer {
+  id: string
+  name: string
+  platform: string
+  /** 对端角色：PC 侧记录手机为 client，手机侧记录电脑为 host */
+  role: 'host' | 'client' | string
+  online: boolean
+  lastSeenAt?: number | null
+  address?: string | null
+  addresses: string[]
+  permissions: LanPermissions
+  certFp?: string
+  createdAt?: number
+  /** P62 本机持有对端 token，可用对端缓存加速 / 同步（可作为加速源） */
+  canPull?: boolean
+  /** P62 对端持有本机 token，可使用本机缓存 / 同步（可使用本机缓存） */
+  canServe?: boolean
+  /** P62 对端已解除关联/拒绝访问时的失效提示（需解除关联后重新配对） */
+  authError?: string | null
+  /** P63 该来源实测取片延迟（毫秒，仅成功命中采样；平均为 EWMA） */
+  avgLatencyMs?: number | null
+  lastLatencyMs?: number | null
+}
+
+export interface LanPairCode {
+  code: string
+  expiresAt: number
+}
+
+export interface LanPairIncoming {
+  requestId: string
+  deviceId: string
+  deviceName: string
+  platform: string
+  address: string
+  expiresAt: number
+}
+
+export interface LanClientPending {
+  requestId: string
+  host: string
+  port: number
+  expiresAt: number
+}
+
+export interface LanConfig {
+  hostEnabled: boolean
+  hostPort: number
+  discoveryPort: number
+  assistEnabled: boolean
+  assistMode: 'stream' | 'precache' | string
+  autoSync: boolean
+  autoCacheAccel: boolean
+  deviceName: string
+}
+
+export interface LanCacheSession {
+  sessionId: string
+  deviceId?: string
+  title?: string | null
+  url: string
+  protocol?: string
+  taskId?: string | null
+  creating?: boolean
+  playhead?: number | null
+  done: number
+  total: number
+  /** P62 本会话已向对端提供的分片数与字节数 */
+  servedHits?: number
+  servedBytes?: number
+}
+
+export interface LanStatus {
+  deviceId: string
+  deviceName: string
+  platform: string
+  hostEnabled: boolean
+  hosting: boolean
+  listenError?: string | null
+  port: number
+  discoveryPort: number
+  addresses: string[]
+  fingerprint: string
+  certHex: string
+  peers: LanPeer[]
+  pairing: {
+    code?: LanPairCode | null
+    incoming: LanPairIncoming[]
+  }
+  sync: {
+    lastSyncAt?: number | null
+    pending: number
+    error?: string | null
+    clientPending?: LanClientPending | null
+    pairingError?: string | null
+    onlinePeer?: string | null
+    /** P63 多来源调度下当前生效的加速来源 id（无可用来源时为空） */
+    activePeerId?: string | null
+  }
+  cache: {
+    hits: number
+    misses: number
+    bytesSaved: number
+    /** P63 本机从对端取片的平均 / 最近延迟（毫秒，成功命中才采样） */
+    avgLatencyMs?: number
+    lastLatencyMs?: number
+    assistEnabled: boolean
+    assistMode: string
+    sessions: LanCacheSession[]
+    /** P62 本机作为服务端向对端供片累计 */
+    serve?: { hits: number; bytes: number }
+  }
+  config: LanConfig
+}
+
+export interface LanDiscoveredHost {
+  hostId: string
+  name: string
+  platform: string
+  tcpPort: number
+  fingerprint: string
+  certHex: string
+  version: string
+  /** 探测方回填的 `ip:port` */
+  address: string
 }
 
 /** P9 追更结果条目（catalog.favorite.refresh） */export interface FavoriteRefreshItem {
@@ -1076,7 +1218,20 @@ export const RpcMethod = {
   MagnetPause: 'magnet.pause',
   MagnetResume: 'magnet.resume',
   MagnetRemove: 'magnet.remove',
-  MagnetPlay: 'magnet.play'
+  MagnetPlay: 'magnet.play',
+  // ---------- P61 局域网互联（手机互联 / 观看记录同步 / 预缓存加速） ----------
+  LanStatus: 'lan.status',
+  LanConfigGet: 'lan.config.get',
+  LanConfigSet: 'lan.config.set',
+  LanPairStart: 'lan.pair.start',
+  LanPairCancel: 'lan.pair.cancel',
+  LanPairApprove: 'lan.pair.approve',
+  LanDiscover: 'lan.discover',
+  LanPairConnect: 'lan.pair.connect',
+  LanPeerList: 'lan.peer.list',
+  LanPeerUpdate: 'lan.peer.update',
+  LanPeerRemove: 'lan.peer.remove',
+  LanSyncNow: 'lan.sync.now'
 } as const
 
 export type RpcMethodName = (typeof RpcMethod)[keyof typeof RpcMethod]
@@ -1087,7 +1242,11 @@ export const RpcEvent = {
   CoreLog: 'core.log',
   SourcesUpdated: 'sources.updated',
   ProxyStats: 'proxy.stats',
-  MpvState: 'mpv.state'
+  MpvState: 'mpv.state',
+  // P61 局域网
+  LanStatusChanged: 'lan.status.changed',
+  LanPairIncoming: 'lan.pair.incoming',
+  LanHistoryUpdated: 'lan.history.updated'
 } as const
 
 export type RpcEventName = (typeof RpcEvent)[keyof typeof RpcEvent]
@@ -1725,6 +1884,10 @@ export interface RpcEventMap {
   'sources.updated': { taskId: string; sources: SourceStat[] }
   'proxy.stats': { taskId: string; stats: ProxyStat }
   'mpv.state': MpvState
+  // P61 局域网
+  'lan.status.changed': LanStatus
+  'lan.pair.incoming': LanPairIncoming
+  'lan.history.updated': { source: 'local' | 'peer'; count: number }
 }
 
 /** core → client 的通知消息（联合类型辅助） */

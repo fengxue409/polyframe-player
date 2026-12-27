@@ -53,9 +53,16 @@ let clock: DanmakuClock | null = null
 /** P17：覆盖层就绪回调的取消订阅 */
 let overlayUnsubReady: (() => void) | null = null
 
-/** mpv 模式下 DOM 层必然被视频子窗口遮住 → 不渲染，省 CPU */
+/**
+ * mpv 模式下 DOM 层必然被视频子窗口遮住 → 不渲染，省 CPU；
+ * hls 与 P60 Android 的 exo 引擎画面都在 WebView 之上/之下可见，Canvas 层照常渲染。
+ */
 const domVisible = computed(
-  () => player.engine === 'hls' && !player.miniActive && dm.settings.enabled && !!(canvasEl.value ?? rootEl.value)
+  () =>
+    player.engine !== 'mpv' &&
+    !player.miniActive &&
+    dm.settings.enabled &&
+    !!(canvasEl.value ?? rootEl.value)
 )
 
 /**
@@ -147,22 +154,29 @@ function teardownEngine(): void {
   mpvClock = null
 }
 
+/** 事件推送型内核（mpv / exo）的时钟输入：统一成 MpvClockState 形状 */
+function interpState(): { timePos?: number | null; duration?: number | null; pause?: boolean; eof?: boolean } | null {
+  if (player.engine === 'mpv') {
+    const s = player.mpvState
+    return s ? { timePos: s.timePos, duration: s.duration, pause: s.pause, eof: s.eof } : null
+  }
+  if (player.engine === 'exo') {
+    const s = player.exoState
+    return s ? { timePos: s.timePos, duration: s.duration, pause: s.paused, eof: s.eof } : null
+  }
+  return null
+}
+
 /** 建引擎；返回实例（供调用方直接 start），失败返回 null */
 function buildEngine(): DanmakuEngine | null {
   const el = canvasEl.value
   if (!el) return null
   teardownEngine()
 
-  if (player.engine === 'mpv') {
+  if (player.engine === 'mpv' || player.engine === 'exo') {
     mpvClock = new MpvInterpolatedClock()
-    if (player.mpvState) {
-      mpvClock.update({
-        timePos: player.mpvState.timePos,
-        duration: player.mpvState.duration,
-        pause: player.mpvState.pause,
-        eof: player.mpvState.eof
-      })
-    }
+    const st = interpState()
+    if (st) mpvClock.update(st)
     clock = mpvClock
   } else {
     const v = props.video
@@ -299,7 +313,7 @@ watch(
   () => player.playing,
   (playing) => {
     if (!engine) return
-    if (playing && dm.settings.enabled && player.engine === 'hls') engine.start()
+    if (playing && dm.settings.enabled && player.engine !== 'mpv') engine.start()
     else engine.stop()
   }
 )
@@ -310,7 +324,7 @@ watch(
   (mini) => {
     if (!engine) return
     if (mini) engine.stop()
-    else if (player.playing && dm.settings.enabled && player.engine === 'hls') engine.start()
+    else if (player.playing && dm.settings.enabled && player.engine !== 'mpv') engine.start()
   }
 )
 
@@ -377,12 +391,12 @@ watch(
   }
 )
 
-// mpv 状态推送 → 事件锚点 + 墙钟插值
+// mpv / exo 状态推送 → 事件锚点 + 墙钟插值
 watch(
-  () => player.mpvState,
-  (s) => {
-    if (!s) return
-    mpvClock?.update({ timePos: s.timePos, duration: s.duration, pause: s.pause, eof: s.eof })
+  () => [player.mpvState, player.exoState] as const,
+  () => {
+    const st = interpState()
+    if (st) mpvClock?.update(st)
   },
   { deep: false }
 )
@@ -396,7 +410,7 @@ function push(item: DanmakuItem): void {
 
 /** seek / 换源后通知引擎时间轴跳变 */
 function seek(seconds: number): void {
-  if (player.engine === 'mpv') mpvClock?.seekTo(seconds)
+  if (player.engine === 'mpv' || player.engine === 'exo') mpvClock?.seekTo(seconds)
   engine?.seek(seconds)
   if (overlayOn.value) overlaySeek(seconds)
 }

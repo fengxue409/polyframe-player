@@ -387,7 +387,7 @@ function setupHls(init: MiniInit): void {
 
 function applyInit(init: MiniInit): void {
   engine = init.engine
-  titleEl.textContent = init.title || 'PolyFrame 小窗'
+  titleEl.textContent = init.title || '聚影小窗'
   position = init.position || 0
   duration = init.duration || 0
   paused = init.paused

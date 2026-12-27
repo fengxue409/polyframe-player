@@ -109,6 +109,7 @@ function dropChip(key: FilterKey) {
 function clearAll() {
   Object.assign(filters, { ...DEFAULT_FILTERS, sort: filters.sort })
   query.value = ''
+  searchQuery.value = ''
   searchCards.value = null
   void load()
 }
@@ -121,6 +122,7 @@ function clearAll() {
 function exitSearch() {
   if (!searchCards.value && !query.value) return
   query.value = ''
+  searchQuery.value = ''
   searchCards.value = null
   stats.value = null
   void load()
@@ -250,6 +252,10 @@ const dataMode = ref<'real' | 'demo'>('demo')
 const realCards = ref<CatalogCard[]>([])
 const realFavs = ref<Favorite[]>([])
 const searchCards = ref<CatalogCard[] | null>(null)
+/** 当前 searchCards 对应的关键词（搜索失败保留旧结果时，标题不能显示成新关键词） */
+const searchQuery = ref('')
+/** 最近一次加载/搜索失败原因：保留已有真实数据，只显示提示与原位重试 */
+const loadError = ref('')
 const failures = ref<string[]>([])
 /** 轮播专用：首次「无筛选」的结果（之后筛选不打断轮播） */
 const bannerCards = ref<CatalogCard[]>([])
@@ -266,6 +272,7 @@ async function load() {
   const token = ++loadToken
   loading.value = true
   searchCards.value = null
+  loadError.value = ''
   failures.value = []
   if (player.mode !== 'desktop') {
     dataMode.value = 'demo'
@@ -332,9 +339,16 @@ async function load() {
   } catch (e) {
     if (token !== loadToken) return
     if (fromCache) return
-    dataMode.value = 'demo'
-    hasMore.value = false
-    notify(`真实片库加载失败（${(e as Error).message}），已回落演示数据`)
+    // 慢网/超时：保留已有的真实数据与当前列表，只提示失败并给原地重试，绝不切回演示库
+    const msg = (e as Error).message
+    if (dataMode.value === 'real') {
+      loadError.value = msg
+      notify(`加载失败（${msg}），已保留当前内容，可点重试`)
+    } else {
+      hasMore.value = false
+      loadError.value = msg
+      notify(`真实片库加载失败（${msg}），请检查网络后重试`)
+    }
   } finally {
     if (token === loadToken) loading.value = false
   }
@@ -400,6 +414,8 @@ async function doSearch() {
       }
       if (token !== loadToken) return
       searchCards.value = r.cards
+      searchQuery.value = q
+      loadError.value = ''
       failures.value = r.failures
       realCards.value = []
       realFavs.value = []
@@ -414,7 +430,12 @@ async function doSearch() {
       return
     } catch (e) {
       if (token !== loadToken) return
-      notify(`聚合搜索失败（${(e as Error).message}），回落演示数据`)
+      // 聚合失败不切演示库：保留已有片库/上一次搜索结果，给提示与原位重试
+      const msg = (e as Error).message
+      loadError.value = msg
+      notify(`聚合搜索失败（${msg}），已保留当前内容，可点重试`)
+      loading.value = false
+      return
     }
   }
   dataMode.value = 'demo'
@@ -452,7 +473,7 @@ const list = computed<HomeCard[]>(() => {
 
 const secTitle = computed(() => {
   // 标题以「真的有搜索结果」为准：只输入没提交时不能谎称这是搜索结果
-  if (searchCards.value) return `「${query.value}」的搜索结果`
+  if (searchCards.value) return `「${searchQuery.value}」的搜索结果`
   if (view.value === 'favorites') return '我的收藏'
   return describeFilters(filters)
 })
@@ -500,8 +521,8 @@ const emptyText = computed(() => {
   if (searchCards.value) {
     // 搜索 + 筛选是叠加的：空结果要说清是「搜不到」还是「条件太窄」
     return filtered.value
-      ? `「${query.value}」的结果里没有符合当前筛选的影片，放宽条件或清空筛选再试`
-      : `「${query.value}」没有找到结果${failures.value.length ? `（${failures.value.length} 个源站失败）` : ''}`
+      ? `「${searchQuery.value}」的结果里没有符合当前筛选的影片，放宽条件或清空筛选再试`
+      : `「${searchQuery.value}」没有找到结果${failures.value.length ? `（${failures.value.length} 个源站失败）` : ''}`
   }
   if (query.value) {
     return `「${query.value}」没有找到结果${failures.value.length ? `（${failures.value.length} 个源站失败）` : ''}`
@@ -512,12 +533,6 @@ const emptyText = computed(() => {
   }
   return '这些条件下没有内容，试试放宽条件'
 })
-
-/** 窄屏（与 CSS 的 720 断点对齐）：用于「推荐位 vs 继续观看」二选一 */
-const narrow = ref(false)
-function syncViewportHeight() {
-  narrow.value = window.innerWidth <= 720
-}
 
 // ---------- 回到顶部 ----------
 // 滚动容器是 App.vue 的 .content（全应用唯一的纵向滚动区），本组件不自己开滚动条。
@@ -539,9 +554,7 @@ const showCarousel = computed(
     view.value === 'library' &&
     !filtered.value &&
     !query.value &&
-    banners.value.length > 0 &&
-    // 窄屏一屏放不下两段：用户自己的进度优先于编辑推荐
-    !(narrow.value && continueItems.value.length > 0)
+    banners.value.length > 0
 )
 
 // ---------- 继续观看 ----------
@@ -1203,8 +1216,6 @@ async function checkFavUpdates(): Promise<void> {
 
 onMounted(() => {
   restartSlideTimer()
-  syncViewportHeight()
-  window.addEventListener('resize', syncViewportHeight)
   // 回到顶部按钮跟着 .content 的滚动位置走
   scrollEl = (rootEl.value?.closest('.content') as HTMLElement | null) ?? null
   scrollEl?.addEventListener('scroll', onContentScroll, { passive: true })
@@ -1222,7 +1233,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (slideTimer) clearInterval(slideTimer)
   if (histTimer !== null) window.clearTimeout(histTimer)
-  window.removeEventListener('resize', syncViewportHeight)
   scrollEl?.removeEventListener('scroll', onContentScroll)
   scrollEl = null
 })
@@ -1520,6 +1530,18 @@ onBeforeUnmount(() => {
         >
           {{ s.label }}
         </button>
+      </div>
+    </div>
+
+    <!-- 加载/搜索失败：保留已有内容，给出失败原因与原位重试 -->
+    <div v-if="loadError" class="boot-alert load-alert" role="alert">
+      <div class="ba-text">
+        <strong>加载没成功</strong>
+        <span class="dim">{{ loadError }}</span>
+      </div>
+      <div class="ba-ops">
+        <button class="btn sm primary" :disabled="loading" @click="refresh">重试</button>
+        <button class="btn sm ghost" @click="loadError = ''">知道了</button>
       </div>
     </div>
 

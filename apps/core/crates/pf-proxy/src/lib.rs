@@ -234,6 +234,7 @@ async fn segment(engine: &Arc<TaskManager>, task_id: &str, seq_str: &str) -> Res
     engine.note_playhead(task_id, seq).await;
     if let Some(bytes) = engine.read_segment(task_id, seq) {
         engine.stat_proxy_hit(task_id, bytes.len());
+        engine.push_proxy_stats_throttled(task_id);
         return bytes_response(200, &bytes, seg_content_type(engine, task_id, seq).await);
     }
     // 未命中：回源（多源择优 + 健康度记账 + AES-128 解密，引擎统一处理）
@@ -252,6 +253,7 @@ async fn segment(engine: &Arc<TaskManager>, task_id: &str, seq_str: &str) -> Res
         }
     }
     engine.stat_proxy_fetch(task_id, bytes.len());
+    engine.push_proxy_stats_throttled(task_id);
     bytes_response(200, &bytes, seg_content_type(engine, task_id, seq).await)
 }
 
@@ -353,6 +355,7 @@ async fn file_virtual(
             let bytes = match engine2.read_segment(&task_id2, seq) {
                 Some(b) => {
                     engine2.stat_proxy_hit(&task_id2, b.len());
+                    engine2.push_proxy_stats_throttled(&task_id2);
                     b
                 }
                 None => match engine2.proxy_fetch_segment(&task_id2, seq).await {
@@ -363,6 +366,7 @@ async fn file_virtual(
                             }
                         }
                         engine2.stat_proxy_fetch(&task_id2, b.len());
+                        engine2.push_proxy_stats_throttled(&task_id2);
                         b
                     }
                     Err(e) => {

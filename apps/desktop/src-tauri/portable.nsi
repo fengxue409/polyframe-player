@@ -1,8 +1,8 @@
-Unicode true
+﻿Unicode true
 RequestExecutionLevel user
 SilentInstall silent
 SetCompressor /SOLID lzma
-Name "PolyFrame Player"
+Name "聚影播放器"
 OutFile "${OUTPUT}"
 Icon "..\build\icon.ico"
 !include "FileFunc.nsh"
@@ -12,7 +12,7 @@ Section
   System::Call 'Kernel32::CreateMutexW(p 0, i 0, w "Local\PolyFrame.Player.Portable") p.r2 ?e'
   Pop $3
   ${If} $3 = 183
-    FindWindow $4 "" "PolyFrame Player"
+    FindWindow $4 "" "聚影播放器"
     ${If} $4 != 0
       System::Call 'User32::ShowWindow(p r4, i 9)'
       System::Call 'User32::SetForegroundWindow(p r4)'

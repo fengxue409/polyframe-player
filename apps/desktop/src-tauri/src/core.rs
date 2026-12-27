@@ -161,6 +161,26 @@ impl Core {
             async move { while let Ok(Some(_)) = stdout.next_line().await {} },
         );
 
+        self.serve(app, port, token, async move {
+            match child.wait().await {
+                Ok(status) => Err(format!("内核进程退出：{status}")),
+                Err(err) => Err(format!("内核进程退出：{err}")),
+            }
+        })
+        .await
+    }
+
+    /// 连接内核 RPC 端口并桥接事件；`terminate` 先返回（或返回错误）即结束本次会话。
+    async fn serve<F>(
+        &self,
+        app: &AppHandle,
+        port: u16,
+        token: String,
+        terminate: F,
+    ) -> Result<(), String>
+    where
+        F: std::future::Future<Output = Result<(), String>>,
+    {
         let mut socket = TcpStream::connect(("127.0.0.1", port))
             .await
             .map_err(|err| err.to_string())?;
@@ -182,7 +202,7 @@ impl Core {
             let info = self
                 .request("core.hello", None, Duration::from_secs(10))
                 .await?;
-            self.publish(app, json!({"status": "online", "port": port, "proxyPort": info["proxyPort"], "info": info, "binPath": bin }));
+            self.publish(app, json!({"status": "online", "port": port, "proxyPort": info["proxyPort"], "info": info }));
             Ok::<(), String>(())
         };
         let transport = async {
@@ -211,8 +231,54 @@ impl Core {
         tokio::select! {
             result = transport => result,
             error = async { handshake.await?; std::future::pending::<Result<(), String>>().await } => error,
-            result = child.wait() => Err(format!("内核进程退出：{}", result.map_err(|err| err.to_string())?)),
+            result = terminate => result,
         }
+    }
+
+    /// P60 Android：在宿主进程内启动 pf-core（lib），连接本地 RPC 并桥接事件；断线自动重启（最多 5 次）。
+    #[cfg(not(windows))]
+    pub async fn run_embedded(&self, app: &AppHandle, data_root: PathBuf, cache_root: PathBuf) {
+        let mut stop = self.stop.subscribe();
+        for attempt in 0..=5 {
+            self.publish(app, json!({"status": "starting", "binPath": "embedded"}));
+            let config = pf_core::CoreConfig::with_cache_root(data_root.clone(), cache_root.clone());
+            let handle = match pf_core::start(config).await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    app.state::<super::Diagnostics>()
+                        .write("core-status", &error);
+                    self.publish(app, json!({"status": "error", "error": error}));
+                    if attempt < 5 {
+                        tokio::select! {
+                            _ = sleep(Duration::from_secs(1)) => (),
+                            _ = stop.wait_for(|stopped| *stopped) => break,
+                        }
+                    }
+                    continue;
+                }
+            };
+            let result = tokio::select! {
+                error = self.serve(app, handle.rpc_port, handle.rpc_token.clone(), std::future::pending::<Result<(), String>>()) => error,
+                _ = stop.wait_for(|stopped| *stopped) => {
+                    handle.shutdown();
+                    break;
+                }
+            };
+            handle.shutdown();
+            self.disconnect();
+            let error = result.err().unwrap_or_else(|| "与内核的连接已断开".into());
+            app.state::<super::Diagnostics>()
+                .write("core-status", &error);
+            self.publish(app, json!({"status": "error", "error": error}));
+            if attempt < 5 {
+                tokio::select! {
+                    _ = sleep(Duration::from_secs(1)) => (),
+                    _ = stop.wait_for(|stopped| *stopped) => break,
+                }
+            }
+        }
+        self.disconnect();
+        self.finished.send_replace(true);
     }
 
     pub async fn request(&self, method: &str, params: Option<Value>, limit: Duration) -> Reply {
@@ -250,6 +316,8 @@ pub fn rpc_timeout(method: &str) -> Duration {
         | "catalog.source.probe_all"
         | "netdisk.share.add"
         | "netdisk.play" => 60,
+        // 弱网下全站扇出 + 填页循环耗时较长；内核 25s 预算会先返回部分结果，这里留足余量
+        "catalog.category" | "catalog.search" => 60,
         // 逐源探测要拉详情 + 首次分片，片源多时可达数十秒
         "catalog.source.probe" => 180,
         "netdisk.list" | "netdisk.account.add" => 45,

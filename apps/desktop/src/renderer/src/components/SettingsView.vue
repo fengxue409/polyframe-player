@@ -14,13 +14,18 @@ import { useCatalogStore } from '../stores/catalog'
 import { useDanmakuStore } from '../stores/danmaku'
 import { useThemeStore } from '../stores/theme'
 import { formatVersion, useUpdateStore } from '../stores/update'
+import { useLanStore } from '../stores/lan'
+import type { LanDiscoveredHost, LanPeer } from '@polyframe/shared'
 import type { UpdatePhase } from '../types'
 
+const props = defineProps<{ initialSection?: string }>()
+const isAndroid = __PLATFORM__ === 'android'
 const store = usePlayerStore()
 const catalog = useCatalogStore()
 const dm = useDanmakuStore()
 const theme = useThemeStore()
 const upd = useUpdateStore()
+const lan = useLanStore()
 upd.init()
 
 // ---- 设置分区目录（长页面锚点导航） ----
@@ -28,12 +33,22 @@ const SECTION_NAVS = [
   { id: 'sec-appearance', label: '外观' },
   { id: 'sec-runtime', label: '运行时与存储' },
   { id: 'sec-update', label: '软件更新' },
+  { id: 'sec-devices', label: '设备与互联' },
   { id: 'sec-sources', label: '内容源' },
   { id: 'sec-danmaku', label: '弹幕' },
   { id: 'sec-about', label: '关于' }
 ]
 const pageEl = ref<HTMLElement | null>(null)
+const stripEl = ref<HTMLElement | null>(null)
 const activeSection = ref(SECTION_NAVS[0].id)
+watch(activeSection, (id) => {
+  const strip = stripEl.value
+  if (!strip) return
+  const chip = strip.querySelector<HTMLElement>('.m-sec-chip.active')
+  if (!chip) return
+  const delta = chip.getBoundingClientRect().left - strip.getBoundingClientRect().left
+  strip.scrollBy({ left: delta - 32, behavior: 'smooth' })
+})
 /** 全应用唯一的滚动容器在 App.vue（.content），页面自身不滚动 */
 let scrollHost: HTMLElement | Window = window
 
@@ -57,16 +72,30 @@ function goSection(id: string): void {
     ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
+function jumpToInitialSection(): void {
+  const id = props.initialSection
+  if (!id) return
+  window.setTimeout(() => goSection(id), 80)
+}
+
 onMounted(() => {
   const host = pageEl.value?.closest('.content')
   scrollHost = host instanceof HTMLElement ? host : window
   scrollHost.addEventListener('scroll', trackSection, { passive: true })
   trackSection()
+  jumpToInitialSection()
 })
 
 onBeforeUnmount(() => {
   scrollHost.removeEventListener('scroll', trackSection)
 })
+
+watch(
+  () => props.initialSection,
+  (id) => {
+    if (id) jumpToInitialSection()
+  }
+)
 
 // ---- P50 软件更新 ----
 const repoDraft = ref('')
@@ -712,6 +741,211 @@ async function onProbeAll(): Promise<void> {
     probeBusy.value = false
   }
 }
+
+// ---- P61 设备与互联（局域网配对 / 记录同步 / 预缓存加速） ----
+const lanNow = ref(Date.now())
+let lanClock: ReturnType<typeof setInterval> | null = null
+const lanStatus = computed(() => lan.status)
+const lanCfg = computed(() => lan.status?.config ?? null)
+const lanPeers = computed<LanPeer[]>(() => lan.peers)
+const pcPeers = computed<LanPeer[]>(() => lan.pcPeers)
+const primaryPc = computed<LanPeer | null>(() => pcPeers.value[0] ?? null)
+const sourcePeers = computed<LanPeer[]>(() => lan.sourcePeers)
+const lanServe = computed(() => lan.serve)
+/** P63：当前生效的加速来源（多来源调度结果，无可用时回退首个来源） */
+const activeSource = computed<LanPeer | null>(() => lan.activeSource)
+const incomingPairs = computed(() => lan.incoming)
+function lanPeerName(deviceId?: string): string {
+  if (!deviceId) return '未知设备'
+  return lanPeers.value.find((p) => p.id === deviceId)?.name || deviceId.slice(0, 8)
+}
+function lanCapabilityLabel(p: LanPeer): string {
+  if (p.authError) return '已失效'
+  if (p.canPull && p.canServe) return '双向'
+  if (p.canPull) return '可作为加速源'
+  return '可使用本机缓存'
+}
+const pairCode = computed(() => lan.pairCode)
+const lanCache = computed(
+  () =>
+    lan.status?.cache ?? {
+      hits: 0,
+      misses: 0,
+      bytesSaved: 0,
+      assistEnabled: true,
+      assistMode: 'stream',
+      sessions: []
+    }
+)
+const manualHost = ref('')
+const manualPort = ref(47890)
+const manualCode = ref('')
+const discoveredHosts = ref<LanDiscoveredHost[]>([])
+const hostCertByAddress = ref<Record<string, string>>({})
+/** P62：配对确认时授予对端的权限（默认全开，可当场关闭） */
+const approvePerms = ref({ syncHistory: true, useCache: true })
+
+const pairSecondsLeft = computed(() => {
+  const exp = pairCode.value?.expiresAt ?? 0
+  return Math.max(0, Math.ceil((exp - lanNow.value) / 1000))
+})
+const pairingWaiting = computed(() => !!lan.clientPending)
+
+function fmtAgo(ts?: number | null): string {
+  if (!ts) return '从未在线'
+  const diff = Math.max(0, Date.now() - ts)
+  if (diff < 60_000) return `${Math.max(1, Math.round(diff / 1000))} 秒前在线`
+  if (diff < 3_600_000) return `${Math.round(diff / 60_000)} 分钟前在线`
+  return `${Math.round(diff / 3_600_000)} 小时前在线`
+}
+function syncAgoText(ts?: number | null): string {
+  if (!ts) return '尚未同步'
+  return fmtAgo(ts).replace('在线', '')
+}
+
+onMounted(() => {
+  lan.init()
+  lanClock = setInterval(() => (lanNow.value = Date.now()), 1000)
+})
+onBeforeUnmount(() => {
+  lan.stop()
+  if (lanClock) clearInterval(lanClock)
+  lanClock = null
+})
+watch(
+  () => store.online,
+  (on) => {
+    if (on) void lan.refresh()
+  }
+)
+
+async function onLanToggleHost(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement
+  try {
+    await lan.setConfig({ hostEnabled: input.checked })
+    notify(input.checked ? '局域网互联已开启' : '局域网互联已关闭')
+  } catch (e) {
+    input.checked = !input.checked
+    notify((e as Error).message)
+  }
+}
+async function onLanStartPair(): Promise<void> {
+  try {
+    const r = await lan.startPairCode()
+    notify(`配对码 ${r.code} 已生成（2 分钟内有效）`)
+  } catch (e) {
+    notify((e as Error).message)
+  }
+}
+async function onLanApprove(requestId: string, accept: boolean): Promise<void> {
+  try {
+    const permissions = accept ? { ...approvePerms.value } : undefined
+    await lan.approvePair(requestId, accept, permissions)
+    if (accept) approvePerms.value = { syncHistory: true, useCache: true }
+    notify(accept ? '已允许关联，等待对方完成配对' : '已拒绝该关联请求')
+  } catch (e) {
+    notify((e as Error).message)
+  }
+}
+async function onLanToggleAssist(ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement
+  await lan.setConfig({ assistEnabled: input.checked }).catch((e) => {
+    input.checked = !input.checked
+    notify((e as Error).message)
+  })
+}
+async function onLanAssistMode(ev: Event): Promise<void> {
+  const select = ev.target as HTMLSelectElement
+  await lan.setConfig({ assistMode: select.value as 'stream' | 'precache' }).catch((e) => {
+    notify((e as Error).message)
+  })
+}
+async function onLanPerm(peer: LanPeer, key: 'syncHistory' | 'useCache', ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement
+  try {
+    await lan.updatePeer(peer.id, {
+      permissions: { ...peer.permissions, [key]: input.checked }
+    })
+  } catch (e) {
+    input.checked = !input.checked
+    notify((e as Error).message)
+  }
+}
+async function onLanRemovePeer(peer: LanPeer): Promise<void> {
+  if (!window.confirm(`解除与「${peer.name}」的关联？解除后对方需要重新输入配对码。`)) return
+  try {
+    await lan.removePeer(peer.id)
+    notify('已解除关联')
+  } catch (e) {
+    notify((e as Error).message)
+  }
+}
+
+async function onLanDiscover(): Promise<void> {
+  try {
+    const hosts = await lan.discover()
+    discoveredHosts.value = hosts
+    const certs = { ...hostCertByAddress.value }
+    for (const h of hosts) {
+      if (h.address) certs[h.address] = h.certHex
+    }
+    hostCertByAddress.value = certs
+    if (!hosts.length) notify('未发现设备：请确认对方已开启互联且在同一局域网，或手动填写地址')
+    else if (hosts.length === 1) onLanPickHost(hosts[0])
+  } catch (e) {
+    notify((e as Error).message)
+  }
+}
+function onLanPickHost(h: LanDiscoveredHost): void {
+  const addr = h.address || ''
+  const idx = addr.lastIndexOf(':')
+  manualHost.value = idx > 0 ? addr.slice(0, idx) : addr
+  manualPort.value = h.tcpPort || 47890
+  notify(`已选择「${h.name}」，请输入对方设备上显示的 6 位配对码`)
+}
+function isHostPicked(h: LanDiscoveredHost): boolean {
+  const addr = h.address || ''
+  const idx = addr.lastIndexOf(':')
+  const host = idx > 0 ? addr.slice(0, idx) : addr
+  const port = idx > 0 ? Number(addr.slice(idx + 1)) : h.tcpPort || 47890
+  return manualHost.value.trim() === host && Number(manualPort.value) === port
+}
+async function onLanConnect(): Promise<void> {
+  const host = manualHost.value.trim()
+  const port = Number(manualPort.value) || 47890
+  const code = manualCode.value.trim()
+  if (!host) {
+    notify('请填写或选择设备地址')
+    return
+  }
+  if (!/^\d{6}$/.test(code)) {
+    notify('请输入 6 位数字配对码')
+    return
+  }
+  const certHex = hostCertByAddress.value[`${host}:${port}`] ?? hostCertByAddress.value[host]
+  try {
+    await lan.pairConnect(host, port, code, certHex)
+    manualCode.value = ''
+    notify('配对请求已发送，请在对方设备点击「允许关联」')
+  } catch (e) {
+    notify((e as Error).message)
+  }
+}
+async function onLanSyncNow(): Promise<void> {
+  try {
+    await lan.syncNow()
+    notify('已触发同步')
+  } catch (e) {
+    notify((e as Error).message)
+  }
+}
+async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): Promise<void> {
+  const input = ev.target as HTMLInputElement
+  await lan.setConfig({ [key]: input.checked }).catch((e) => {
+    input.checked = !input.checked
+    notify((e as Error).message)
+  })
+}
 </script>
 
 <template>
@@ -719,9 +953,24 @@ async function onProbeAll(): Promise<void> {
     <div class="page-head">
       <div class="page-head-text">
         <h2>设置</h2>
-        <p>外观、播放与缓存、更新通道、内容源与弹幕；左侧目录可直接跳到对应分区。</p>
+        <p v-if="isAndroid">外观、缓存、设备互联、内容源与弹幕。</p>
+        <p v-else>外观、播放与缓存、更新通道、内容源与弹幕；左侧目录可直接跳到对应分区。</p>
       </div>
     </div>
+
+    <!-- 手机端分区目录：桌面左侧目录在窄屏隐藏，这里改成可横滑的粘性胶片条 -->
+    <nav v-if="isAndroid" ref="stripEl" class="m-sec-strip" aria-label="设置分区">
+      <button
+        v-for="nav in SECTION_NAVS"
+        :key="nav.id"
+        class="m-sec-chip"
+        :class="{ active: activeSection === nav.id }"
+        :aria-current="activeSection === nav.id ? 'true' : undefined"
+        @click="goSection(nav.id)"
+      >
+        {{ nav.label }}
+      </button>
+    </nav>
 
     <div class="settings-shell">
       <!-- 分区目录：粘性锚点，长页面不必从头滚到尾找入口 -->
@@ -789,9 +1038,13 @@ async function onProbeAll(): Promise<void> {
                 <span class="k">Ping</span>
                 <span class="mono">{{ store.pingMs !== null ? `${store.pingMs} ms` : '—' }}</span>
               </div>
-              <div class="kv">
+              <div v-if="!isAndroid" class="kv">
                 <span class="k">libmpv</span>
                 <span :class="store.mpvAvailable ? 'ok' : ''">{{ store.mpvDllPath || (store.mpvAvailable === false ? '不可用' : '未探测') }}</span>
+              </div>
+              <div v-else class="kv">
+                <span class="k">播放内核</span>
+                <span class="ok">{{ store.engine === 'exo' ? 'Media3 ExoPlayer' : 'hls.js 兜底' }}</span>
               </div>
               <div v-if="store.statusError" class="alert">{{ store.statusError }}</div>
             </section>
@@ -1308,6 +1561,563 @@ async function onProbeAll(): Promise<void> {
           </div>
         </section>
 
+        <!-- P61/P62 设备与互联：电脑端（Hub + Peer 客户端双角色） -->
+        <section v-if="!isAndroid" id="sec-devices" class="sec">
+          <header class="sec-head">
+            <h2>设备与互联</h2>
+            <p>同一局域网内关联手机或其他电脑：自动同步观看记录，互用彼此已缓存 / 正在预缓存的分片加速播放</p>
+          </header>
+
+          <section v-for="req in incomingPairs" :key="req.requestId" class="card lan-incoming">
+            <div class="card-head">
+              <h3>设备请求关联</h3>
+              <span class="lan-badge">待确认</span>
+            </div>
+            <p class="dim small">
+              「{{ req.deviceName }}」（{{ req.platform }} · {{ req.address }}）请求关联本机。
+              允许后可同步观看记录并使用本机缓存加速（可勾选授权）；若需使用对方缓存，请在下方「加速来源」中反向关联。可随时解除关联。
+            </p>
+            <div class="lan-approve-perms">
+              <label class="lan-check">
+                <input v-model="approvePerms.syncHistory" type="checkbox" />
+                允许同步观看记录
+              </label>
+              <label class="lan-check">
+                <input v-model="approvePerms.useCache" type="checkbox" />
+                允许使用本机缓存加速
+              </label>
+            </div>
+            <div class="lan-actions">
+              <button class="about-btn lan-primary" @click="onLanApprove(req.requestId, true)">允许关联</button>
+              <button class="about-btn" @click="onLanApprove(req.requestId, false)">拒绝</button>
+            </div>
+          </section>
+
+          <div class="lan-grid">
+            <!-- 1) 本机互联（服务端） -->
+            <section class="card">
+              <div class="card-head">
+                <h3>本机互联</h3>
+                <span class="lan-badge" :class="{ on: lanStatus?.hosting }">
+                  {{ lanStatus?.hosting ? '运行中' : '未开启' }}
+                </span>
+              </div>
+              <div class="rows">
+                <div class="row">
+                  <div class="row-main">
+                    <div class="row-label">开启局域网互联</div>
+                    <div class="row-desc">
+                      监听 TCP {{ lanStatus?.port ?? 47890 }}（HTTPS 固定证书）与 UDP
+                      {{ lanStatus?.discoveryPort ?? 47891 }} 发现；仅已配对设备可访问，默认关闭。
+                    </div>
+                  </div>
+                  <div class="row-control">
+                    <input
+                      type="checkbox"
+                      :checked="lanCfg?.hostEnabled"
+                      @change="onLanToggleHost"
+                    />
+                  </div>
+                </div>
+                <div v-if="lanStatus?.listenError" class="row">
+                  <div class="row-main">
+                    <div class="row-desc bad-text">{{ lanStatus.listenError }}</div>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-main">
+                    <div class="row-label">本机地址</div>
+                    <div class="row-desc mono">{{ (lanStatus?.addresses ?? []).join(' · ') || '—' }}</div>
+                    <div class="row-desc">
+                      首次开启请允许 Windows 防火墙入站；手机或其他电脑需与本机连接同一局域网（勿用访客网络）。
+                    </div>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-main">
+                    <div class="row-label">关联设备</div>
+                    <div class="row-desc">
+                      在手机或其他电脑的「设置 → 设备与互联」中发现本机并输入下方 6 位配对码；请求会先在这里等待确认。
+                    </div>
+                  </div>
+                  <div class="row-control">
+                    <button class="about-btn" @click="onLanStartPair">
+                      {{ pairCode ? '刷新配对码' : '显示配对码' }}
+                    </button>
+                  </div>
+                </div>
+                <div v-if="pairCode" class="row">
+                  <div class="row-main">
+                    <div class="lan-code">{{ pairCode.code }}</div>
+                    <div class="row-desc">
+                      {{ pairSecondsLeft > 0 ? `${pairSecondsLeft} 秒内有效` : '已过期，请刷新' }} ·
+                      一次有效 · 仅限当前局域网
+                    </div>
+                  </div>
+                  <div class="row-control">
+                    <button class="about-btn" @click="onLanStartPair">换一个</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 2) 加速来源（客户端） -->
+            <section class="card">
+              <div class="card-head">
+                <h3>加速来源</h3>
+                <span class="lan-badge" :class="{ on: activeSource?.online, bad: !!activeSource?.authError }">
+                  {{
+                    activeSource
+                      ? activeSource.authError
+                        ? '已失效'
+                        : activeSource.online
+                          ? '在线'
+                          : '离线'
+                      : '未关联'
+                  }}
+                </span>
+              </div>
+              <div class="rows">
+                <template v-if="activeSource">
+                  <div class="row">
+                    <div class="row-main">
+                      <div class="row-label">
+                        <span class="lan-dot" :class="{ on: activeSource.online }"></span>
+                        {{ activeSource.name }}
+                        <span class="dim small">{{ activeSource.platform }}</span>
+                        <span v-if="sourcePeers.length > 1" class="lan-badge on">当前生效</span>
+                      </div>
+                      <div class="row-desc mono">{{ activeSource.address || activeSource.id }}</div>
+                      <div class="row-desc">
+                        最近同步：{{ lanStatus?.sync.lastSyncAt ? fmtAgo(lanStatus.sync.lastSyncAt).replace('在线', '') : '尚未同步' }}
+                        · 待同步 {{ lanStatus?.sync.pending ?? 0 }} 条
+                        <template v-if="sourcePeers.length > 1"> · 共 {{ sourcePeers.length }} 个加速来源</template>
+                      </div>
+                    </div>
+                    <div class="row-control lan-peer-actions">
+                      <button class="about-btn" @click="onLanSyncNow">立即同步</button>
+                      <button class="about-btn" @click="onLanRemovePeer(activeSource)">解除关联</button>
+                    </div>
+                  </div>
+                  <div class="row">
+                    <div class="row-main">
+                      <div class="row-label">自动同步观看记录</div>
+                      <div class="row-desc">对方看到一半，本机打开历史可直接续播；本机进度也会自动回传。</div>
+                    </div>
+                    <div class="row-control">
+                      <input type="checkbox" :checked="lanCfg?.autoSync" @change="onLanPhoneToggle('autoSync', $event)" />
+                    </div>
+                  </div>
+                  <div class="row">
+                    <div class="row-main">
+                      <div class="row-label">使用对端缓存加速播放</div>
+                      <div class="row-desc">播放优先从对端已缓存 / 预缓存分片取数据；对端离线或未命中时自动回退本机源站。</div>
+                    </div>
+                    <div class="row-control">
+                      <input
+                        type="checkbox"
+                        :checked="lanCfg?.autoCacheAccel"
+                        @change="onLanPhoneToggle('autoCacheAccel', $event)"
+                      />
+                    </div>
+                  </div>
+                  <div class="row">
+                    <div class="row-main">
+                      <div class="row-label">本机加速统计（来自对端）</div>
+                      <div class="row-desc">
+                        命中 {{ lanCache.hits }} 次 · 未命中 {{ lanCache.misses }} 次 · 节省 {{ fmtBytes(lanCache.bytesSaved) }}
+                        <template v-if="lanCache.hits > 0">
+                          · 平均延迟 {{ lanCache.avgLatencyMs ?? 0 }} ms（最近 {{ lanCache.lastLatencyMs ?? 0 }} ms）
+                        </template>
+                        （本次运行累计）
+                      </div>
+                      <div v-if="activeSource?.authError || lanStatus?.sync.error" class="row-desc bad-text">
+                        {{ activeSource?.authError || lanStatus?.sync.error }}
+                      </div>
+                    </div>
+                  </div>
+                </template>
+                <div v-else class="row">
+                  <div class="row-main">
+                    <div class="row-desc">
+                      尚未关联加速来源：在另一台电脑的「设置 → 设备与互联」开启本机互联并显示 6 位配对码，然后在下方发现或填写地址完成关联。
+                    </div>
+                  </div>
+                </div>
+
+                <div class="row">
+                  <div class="row-main">
+                    <div class="row-label">步骤 1 · 发现来源设备</div>
+                    <div class="row-desc">对方需已开启本机互联并与本机在同一局域网（或连接同一 Wi-Fi）。</div>
+                    <div v-if="discoveredHosts.length" class="lan-host-list">
+                      <button
+                        v-for="h in discoveredHosts"
+                        :key="h.hostId"
+                        class="about-btn"
+                        :class="{ 'lan-primary': manualHost && h.address?.startsWith(manualHost) }"
+                        @click="onLanPickHost(h)"
+                      >
+                        {{ h.name }} · {{ h.address }}
+                      </button>
+                    </div>
+                  </div>
+                  <div class="row-control">
+                    <button class="about-btn" :disabled="lan.discovering" @click="onLanDiscover">
+                      {{ lan.discovering ? '扫描中…' : '扫描局域网' }}
+                    </button>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-main">
+                    <div class="row-label">步骤 2 · 输入地址与配对码</div>
+                    <div class="row-desc">选择上方发现的设备会自动填入地址；也可手动填写对方 IP。</div>
+                  </div>
+                </div>
+                <div class="lan-form">
+                  <input v-model="manualHost" class="lan-input lan-input-host" placeholder="设备地址，如 192.168.1.10" />
+                  <input v-model.number="manualPort" class="lan-input lan-input-port" type="number" placeholder="端口" />
+                  <input
+                    v-model="manualCode"
+                    class="lan-input lan-input-code"
+                    inputmode="numeric"
+                    maxlength="6"
+                    placeholder="6 位配对码"
+                  />
+                  <button class="about-btn lan-primary" :disabled="lan.busy === 'pair'" @click="onLanConnect">
+                    {{ lan.busy === 'pair' ? '发送中…' : '关联来源设备' }}
+                  </button>
+                </div>
+                <div v-if="pairingWaiting" class="row">
+                  <div class="row-main">
+                    <div class="row-desc">
+                      配对请求已发送到 {{ lan.clientPending?.host }}，请在对方设备点击「允许关联」…
+                    </div>
+                  </div>
+                </div>
+                <div v-if="lanStatus?.sync.pairingError || lan.error" class="row">
+                  <div class="row-main">
+                    <div class="row-desc bad-text">{{ lanStatus?.sync.pairingError || lan.error }}</div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 3) 加速与同步（服务端） -->
+            <section class="card lan-span">
+              <div class="card-head">
+                <h3>加速与同步</h3>
+                <span class="lan-badge" :class="{ on: lanStatus?.hosting }">本机作为服务端</span>
+              </div>
+              <div class="rows">
+                <div class="row">
+                  <div class="row-main">
+                    <div class="row-label">允许其他设备使用本机缓存加速</div>
+                    <div class="row-desc">其他设备播放时优先从本机已缓存 / 正在预缓存的分片取数据，缺失自动回退源站。</div>
+                  </div>
+                  <div class="row-control">
+                    <input
+                      type="checkbox"
+                      :checked="lanCfg?.assistEnabled"
+                      @change="onLanToggleAssist"
+                    />
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-main">
+                    <div class="row-label">其他设备播放时自动预缓存</div>
+                    <div class="row-desc">本机没有该集任务时，按对方播放头创建辅助任务（会出现在任务列表）。</div>
+                  </div>
+                  <div class="row-control">
+                    <select class="mode-select" :value="lanCfg?.assistMode" @change="onLanAssistMode">
+                      <option value="stream">仅当前窗口（省空间）</option>
+                      <option value="precache">整集预取</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-main">
+                    <div class="row-label">供片统计（向对端提供）</div>
+                    <div class="row-desc">
+                      向对端提供 {{ lanServe.hits }} 片 · 已发送 {{ fmtBytes(lanServe.bytes) }} · 当前对端播放
+                      {{ lanCache.sessions.length }} 路
+                    </div>
+                    <div v-for="s in lanCache.sessions" :key="s.sessionId" class="row-desc">
+                      {{ lanPeerName(s.deviceId) }} · {{ s.title || s.url }} — {{ s.done }}/{{ s.total || '?' }} 分片 ·
+                      已服务 {{ s.servedHits ?? 0 }} 片 / {{ fmtBytes(s.servedBytes ?? 0) }}
+                      <template v-if="s.playhead != null"> · 播放头 {{ s.playhead }}</template>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <!-- 4) 已关联设备 -->
+          <section class="card">
+            <div class="card-head">
+              <h3>已关联设备</h3>
+              <span class="dim small">{{ lanPeers.length }} 台</span>
+            </div>
+            <div v-if="!lanPeers.length" class="dim small lan-empty">
+              还没有关联设备：先开启本机互联并生成配对码，在手机或其他电脑端输入配对码；或在本机「加速来源」中关联另一台电脑。
+            </div>
+            <div v-else class="rows">
+              <div v-for="p in lanPeers" :key="p.id" class="row">
+                <div class="row-main">
+                  <div class="row-label">
+                    <span class="lan-dot" :class="{ on: p.online }"></span>
+                    {{ p.name }}
+                    <span class="dim small">
+                      {{ p.platform }} · {{ p.online ? '在线' : fmtAgo(p.lastSeenAt) }}
+                    </span>
+                    <span
+                      v-if="p.canPull || p.canServe || p.authError"
+                      class="lan-badge"
+                      :class="{ on: (p.canPull || p.canServe) && !p.authError, bad: !!p.authError }"
+                    >
+                      {{ lanCapabilityLabel(p) }}
+                    </span>
+                    <span
+                      v-if="p.canPull && sourcePeers.length > 1 && activeSource?.id === p.id && !p.authError"
+                      class="lan-badge on"
+                    >
+                      当前生效
+                    </span>
+                  </div>
+                  <div class="row-desc mono">{{ p.address || p.id }}</div>
+                  <div v-if="p.canPull && p.avgLatencyMs != null && !p.authError" class="row-desc">
+                    实测延迟：平均 {{ p.avgLatencyMs }} ms · 最近 {{ p.lastLatencyMs ?? p.avgLatencyMs }} ms
+                  </div>
+                  <div v-if="p.authError" class="row-desc bad-text">{{ p.authError }}</div>
+                </div>
+                <div class="row-control lan-peer-actions">
+                  <template v-if="p.canServe">
+                    <label class="lan-check">
+                      <input
+                        type="checkbox"
+                        :checked="p.permissions.syncHistory"
+                        @change="onLanPerm(p, 'syncHistory', $event)"
+                      />
+                      同步记录
+                    </label>
+                    <label class="lan-check">
+                      <input
+                        type="checkbox"
+                        :checked="p.permissions.useCache"
+                        @change="onLanPerm(p, 'useCache', $event)"
+                      />
+                      缓存加速
+                    </label>
+                  </template>
+                  <button class="about-btn" @click="onLanRemovePeer(p)">{{ p.canServe ? '解绑' : '解除关联' }}</button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <!-- P61 设备与互联：手机端（Client） -->
+        <section v-if="isAndroid" id="sec-devices" class="sec">
+          <header class="sec-head">
+            <h2>设备与互联</h2>
+            <p>关联同一 Wi-Fi 下的电脑：观看记录自动同步，播放优先使用电脑预缓存</p>
+          </header>
+
+          <!-- 已关联电脑：状态、开关与加速统计（与 PC 端加速来源卡片对齐） -->
+          <section v-if="primaryPc" class="card m-lan-card">
+            <div class="m-lan-head">
+              <div class="m-lan-peer">
+                <span class="lan-dot" :class="{ on: primaryPc.online }" aria-hidden="true"></span>
+                <div class="m-lan-peer-text">
+                  <h3>{{ primaryPc.name }}</h3>
+                  <p>{{ primaryPc.platform }}<template v-if="pcPeers.length > 1"> · 共 {{ pcPeers.length }} 台电脑</template></p>
+                  <p class="mono">{{ primaryPc.address || primaryPc.id }}</p>
+                </div>
+              </div>
+              <span class="lan-badge" :class="{ on: primaryPc.online }">
+                {{ primaryPc.online ? '在线' : '离线' }}
+              </span>
+            </div>
+
+            <div class="m-lan-sync">
+              <span>最近同步 {{ syncAgoText(lanStatus?.sync.lastSyncAt) }}</span>
+              <span :class="{ pending: (lanStatus?.sync.pending ?? 0) > 0 }">
+                待同步 {{ lanStatus?.sync.pending ?? 0 }} 条
+              </span>
+            </div>
+
+            <div class="m-lan-stats" aria-label="局域网加速统计">
+              <div>
+                <b>{{ lanCache.hits }}</b>
+                <span>命中分片</span>
+              </div>
+              <div>
+                <b>{{ lanCache.misses }}</b>
+                <span>未命中</span>
+              </div>
+              <div>
+                <b>{{ fmtBytes(lanCache.bytesSaved) }}</b>
+                <span>已节省</span>
+              </div>
+            </div>
+
+            <div class="m-lan-actions">
+              <button class="about-btn m-lan-btn" @click="onLanSyncNow">立即同步</button>
+              <button class="about-btn m-lan-btn danger" @click="onLanRemovePeer(primaryPc)">解除关联</button>
+            </div>
+
+            <div v-if="pcPeers.length > 1" class="m-lan-others">
+              <div v-for="p in pcPeers.slice(1)" :key="p.id" class="m-lan-other">
+                <div class="m-lan-other-main">
+                  <span class="lan-dot" :class="{ on: p.online }" aria-hidden="true"></span>
+                  <div>
+                    <b>{{ p.name }}</b>
+                    <p>{{ p.platform }} · {{ p.online ? '在线' : fmtAgo(p.lastSeenAt) }}</p>
+                  </div>
+                </div>
+                <button class="mini" @click="onLanRemovePeer(p)">解除</button>
+              </div>
+            </div>
+
+            <div class="m-lan-switches">
+              <label class="m-switch-row">
+                <span class="m-switch-copy">
+                  <b>自动同步观看记录</b>
+                  <small>电脑看到一半，手机打开历史可直接续播；手机进度也会自动回传电脑。</small>
+                </span>
+                <input
+                  class="m-switch"
+                  type="checkbox"
+                  role="switch"
+                  :checked="lanCfg?.autoSync"
+                  @change="onLanPhoneToggle('autoSync', $event)"
+                />
+              </label>
+              <label class="m-switch-row">
+                <span class="m-switch-copy">
+                  <b>使用电脑缓存加速播放</b>
+                  <small>播放优先从电脑已缓存或正在预缓存的分片取数据；电脑离线或未命中时自动回退本机源站。</small>
+                </span>
+                <input
+                  class="m-switch"
+                  type="checkbox"
+                  role="switch"
+                  :checked="lanCfg?.autoCacheAccel"
+                  @change="onLanPhoneToggle('autoCacheAccel', $event)"
+                />
+              </label>
+            </div>
+            <p v-if="lanStatus?.sync.error" class="m-lan-error">
+              {{
+                primaryPc.online
+                  ? lanStatus.sync.error
+                  : '暂时连不上电脑，观看记录会在恢复连接后自动同步；播放会自动回退本机源站。'
+              }}
+            </p>
+          </section>
+
+          <section v-else class="card m-lan-empty">
+            <div class="card-head">
+              <h3>尚未关联电脑</h3>
+              <span class="lan-badge">未关联</span>
+            </div>
+            <p class="m-lan-empty-copy">
+              在电脑端打开「设置 → 设备与互联」，开启本机互联并显示 6 位配对码；手机与电脑连上同一个 Wi-Fi 后，在下方发现设备并输入配对码即可。
+            </p>
+          </section>
+
+          <!-- 发现与配对 -->
+          <section class="card m-lan-pair">
+            <div class="card-head">
+              <h3>{{ primaryPc ? '添加或重新关联电脑' : '发现并关联电脑' }}</h3>
+            </div>
+
+            <div class="m-pair-step">
+              <div class="m-pair-step-head">
+                <span class="m-step-no" aria-hidden="true">1</span>
+                <div>
+                  <b>发现电脑</b>
+                  <p>扫描同一局域网内已开启本机互联的电脑；只发现一台时会自动选中。</p>
+                </div>
+              </div>
+              <button class="m-scan-btn" :disabled="lan.discovering" @click="onLanDiscover">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="2.5" />
+                  <path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M5 5a10 10 0 0 0 0 14M19 5a10 10 0 0 1 0 14" />
+                </svg>
+                {{ lan.discovering ? '正在搜索局域网…' : '扫描局域网' }}
+              </button>
+              <div v-if="discoveredHosts.length" class="m-host-list" role="listbox" aria-label="发现的电脑">
+                <button
+                  v-for="h in discoveredHosts"
+                  :key="h.hostId"
+                  class="m-host-row"
+                  :class="{ active: isHostPicked(h) }"
+                  role="option"
+                  :aria-selected="isHostPicked(h)"
+                  @click="onLanPickHost(h)"
+                >
+                  <span class="m-host-ico" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="3" y="4" width="18" height="12" rx="2" /><path d="M8 20h8M12 16v4" />
+                    </svg>
+                  </span>
+                  <span class="m-host-copy">
+                    <b>{{ h.name }}</b>
+                    <small>{{ h.platform }} · {{ h.address || h.hostId }}</small>
+                  </span>
+                  <span class="m-host-pick">{{ isHostPicked(h) ? '已选' : '选择' }}</span>
+                </button>
+              </div>
+              <p v-else class="m-pair-hint">未发现设备？请确认电脑端已开启互联，或在下方手动填写地址。</p>
+            </div>
+
+            <div class="m-pair-rule"></div>
+
+            <div class="m-pair-step">
+              <div class="m-pair-step-head">
+                <span class="m-step-no" aria-hidden="true">2</span>
+                <div>
+                  <b>输入配对码</b>
+                  <p>点选上方电脑会自动填入地址，也可以手动输入电脑 IP 与端口。</p>
+                </div>
+              </div>
+              <div class="lan-form m-lan-form">
+                <label class="m-field m-field-host">
+                  <span>电脑地址</span>
+                  <input v-model="manualHost" class="lan-input lan-input-host" placeholder="192.168.1.10" aria-label="电脑地址" autocomplete="off" />
+                </label>
+                <label class="m-field m-field-port">
+                  <span>端口</span>
+                  <input v-model.number="manualPort" class="lan-input lan-input-port" type="number" placeholder="47890" aria-label="端口" autocomplete="off" />
+                </label>
+                <label class="m-field m-field-code">
+                  <span>6 位配对码</span>
+                  <input
+                    v-model="manualCode"
+                    class="lan-input lan-input-code"
+                    inputmode="numeric"
+                    maxlength="6"
+                    placeholder="000000"
+                    aria-label="6 位配对码"
+                    autocomplete="off"
+                  />
+                </label>
+                <button class="about-btn lan-primary m-pair-submit" :disabled="lan.busy === 'pair'" @click="onLanConnect">
+                  {{ lan.busy === 'pair' ? '发送中…' : primaryPc ? '关联这台电脑' : '关联电脑' }}
+                </button>
+              </div>
+              <div v-if="pairingWaiting" class="m-pair-wait" role="status">
+                <span class="spinner" aria-hidden="true"></span>
+                <span>配对请求已发送到 <b>{{ lan.clientPending?.host }}</b>，请在电脑端点击「允许关联」…</span>
+              </div>
+              <p v-if="lanStatus?.sync.pairingError || lan.error" class="m-lan-error">
+                {{ lanStatus?.sync.pairingError || lan.error }}
+              </p>
+            </div>
+          </section>
+        </section>
+
         <!-- 发现源站（P7） -->
         <section id="sec-sources" class="sec">
           <header class="sec-head">
@@ -1366,7 +2176,30 @@ async function onProbeAll(): Promise<void> {
               <input v-model="newSource.api" class="w-api" placeholder="https://…/api.php/provide/vod" />
               <button class="primary" @click="onAddSource">添加（自动探测）</button>
             </div>
-            <div v-if="catalog.sources.length" class="table-wrap mt-3">
+            <!-- 手机端：表格式在窄屏会截断 API 并把操作列挤出屏幕，改为卡片列表 -->
+            <div v-if="catalog.sources.length && isAndroid" class="m-src-list mt-3">
+              <article v-for="s in catalog.sources" :key="s.id" class="m-src-card">
+                <div class="m-src-top">
+                  <div class="m-src-title">
+                    <b>{{ s.name }}</b>
+                    <span v-if="s.builtin" class="badge builtin-tag">内置</span>
+                  </div>
+                  <label class="m-src-toggle">
+                    <input type="checkbox" :checked="s.enabled" @change="onToggleSource(s.id, !s.enabled)" />
+                    <span>{{ s.enabled ? '已启用' : '已停用' }}</span>
+                  </label>
+                </div>
+                <p class="m-src-api mono">{{ s.api }}</p>
+                <div class="m-src-foot">
+                  <span class="m-src-lat mono">延迟 {{ s.latencyMs != null ? `${s.latencyMs}ms` : '—' }}</span>
+                  <div class="m-src-ops">
+                    <button class="mini" @click="onTestSource(s.id)">测速</button>
+                    <button class="mini danger" @click="onRemoveSource(s.id)">删除</button>
+                  </div>
+                </div>
+              </article>
+            </div>
+            <div v-else-if="catalog.sources.length" class="table-wrap mt-3">
               <table>
                 <thead>
                   <tr>
@@ -1638,9 +2471,9 @@ async function onProbeAll(): Promise<void> {
             <p>版本信息与诊断日志</p>
           </header>
           <section class="card about">
-            <h3>PolyFrame Player</h3>
+            <h3>聚影播放器</h3>
             <p class="dim small">
-              PolyFrame Player v{{ upd.st.currentVersion || '0.1' }} · Windows 桌面端多源视频播放器 —— 多镜像带宽聚合（P2SP）+ 分片级缓存与预取 + 双播放内核（hls.js / libmpv）。
+              聚影播放器 v{{ upd.st.currentVersion || '0.1' }} · {{ isAndroid ? 'Android 端多源视频播放器 —— 进程内内核 + Media3 ExoPlayer（hls.js 兜底）' : 'Windows 桌面端多源视频播放器 —— 多镜像带宽聚合（P2SP）+ 分片级缓存与预取 + 双播放内核（hls.js / libmpv）' }}。
               本地 HTTP 代理是下载与播放的唯一边界（Stremio 模式），播放器只见 127.0.0.1 地址。
             </p>
             <div class="about-row">
@@ -2350,6 +3183,699 @@ async function onProbeAll(): Promise<void> {
   }
   .kv .mode-select {
     max-width: 150px;
+  }
+}
+
+/* P61 设备与互联 */
+.lan-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3);
+}
+.lan-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+.lan-badge.on {
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.lan-badge.bad {
+  border-color: color-mix(in srgb, #ef4444 55%, transparent);
+  background: color-mix(in srgb, #ef4444 14%, transparent);
+  color: #f87171;
+}
+.lan-approve-perms {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4, 16px);
+  flex-wrap: wrap;
+  margin: 8px 0 12px;
+}
+.lan-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 34px;
+  font-weight: 700;
+  letter-spacing: 0.28em;
+  line-height: 1.15;
+  color: var(--text);
+}
+.lan-actions {
+  display: flex;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+  flex-wrap: wrap;
+}
+.lan-primary {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent) !important;
+  background: var(--accent-soft) !important;
+  color: var(--accent-ink) !important;
+}
+.lan-empty {
+  padding: var(--sp-2) 0;
+}
+.lan-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--line-strong, var(--line));
+  vertical-align: middle;
+}
+.lan-dot.on {
+  background: var(--success, #22c55e);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--success, #22c55e) 20%, transparent);
+}
+.lan-peer-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.lan-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.lan-host-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+.lan-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  align-items: center;
+  padding: 0 var(--sp-1);
+}
+.lan-input {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--panel-2, var(--panel));
+  color: var(--text);
+  font-size: var(--fs-xs);
+  outline: none;
+}
+.lan-input:focus {
+  border-color: var(--accent);
+}
+.lan-input-host {
+  flex: 1 1 190px;
+  min-width: 140px;
+}
+.lan-input-port {
+  width: 86px;
+}
+.lan-input-code {
+  width: 120px;
+  letter-spacing: 0.18em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.lan-incoming {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.lan-span {
+  grid-column: 1 / -1;
+}
+.row-label .lan-badge {
+  margin-left: 6px;
+  vertical-align: middle;
+}
+@media (max-width: 1100px) {
+  .lan-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ---- P63 手机端设置：粘性分区胶片条 ---- */
+.m-sec-strip {
+  position: sticky;
+  /* .m-content 有 12px 顶部内边距，向上偏移让粘性条贴住滚动视口顶边，不露出下层文字 */
+  top: -12px;
+  z-index: 14;
+  display: flex;
+  gap: 7px;
+  margin: 0 -12px 14px;
+  padding: 8px 12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  backdrop-filter: blur(16px) saturate(130%);
+  border-bottom: 1px solid var(--line);
+}
+.m-sec-strip::-webkit-scrollbar {
+  display: none;
+}
+.m-sec-chip {
+  flex: none;
+  min-height: 32px !important;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel) 78%, transparent);
+  color: var(--text-dim);
+  font-size: 12.5px;
+  font-weight: 600;
+  box-shadow: none;
+  transform: none !important;
+}
+.m-sec-chip.active {
+  color: #fff;
+  border-color: transparent;
+  background: var(--accent);
+}
+
+/* ---- P63 手机端设备与互联：与 PC 端加速来源卡片同构 ---- */
+.m-lan-card,
+.m-lan-pair,
+.m-lan-empty {
+  padding: 16px;
+}
+.m-lan-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.m-lan-peer {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+.m-lan-peer .lan-dot {
+  flex: none;
+  margin-top: 6px;
+}
+.m-lan-peer-text {
+  min-width: 0;
+}
+.m-lan-peer-text h3 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.m-lan-peer-text p {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+.m-lan-peer-text p.mono {
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.m-lan-head .lan-badge {
+  flex: none;
+}
+.m-lan-card .lan-badge.on {
+  color: #8ce8bd;
+  border-color: color-mix(in srgb, var(--ok) 42%, transparent);
+  background: color-mix(in srgb, var(--ok) 16%, transparent);
+}
+.m-lan-sync {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line-2);
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+.m-lan-sync .pending {
+  color: var(--warn);
+  font-weight: 600;
+}
+.m-lan-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+.m-lan-stats > div {
+  padding: 9px 10px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg) 42%, transparent);
+  border: 1px solid var(--line);
+}
+.m-lan-stats b {
+  display: block;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.m-lan-stats span {
+  display: block;
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--text-faint);
+}
+.m-lan-actions {
+  display: flex;
+  gap: 9px;
+  margin-top: 12px;
+}
+.m-lan-btn {
+  flex: 1;
+  min-height: 44px !important;
+  justify-content: center;
+  border-radius: 12px;
+  font-weight: 600;
+}
+.m-lan-btn.danger {
+  color: var(--danger);
+}
+.m-lan-others {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.m-lan-other {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.m-lan-other-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.m-lan-other-main b {
+  display: block;
+  font-size: 13px;
+}
+.m-lan-other-main p {
+  margin: 1px 0 0;
+  font-size: 11px;
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+.m-lan-other .mini {
+  flex: none;
+}
+.m-lan-switches {
+  margin-top: 13px;
+  border-top: 1px solid var(--line);
+}
+.m-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+}
+.m-switch-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 2px;
+}
+.m-switch-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.m-switch-copy b {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.m-switch-copy small {
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-faint);
+}
+.m-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  width: 46px !important;
+  height: 27px !important;
+  min-height: 0 !important;
+  margin: 0;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  /* 用径向渐变画滑块：input 是替换元素，::after 在 WebView 中不生效 */
+  background:
+    radial-gradient(circle at 12px 50%, #fff 0 10px, transparent 10.5px),
+    var(--panel-3);
+  cursor: pointer;
+}
+.m-switch:checked {
+  background:
+    radial-gradient(circle at 33px 50%, #fff 0 10px, transparent 10.5px),
+    var(--accent);
+  border-color: transparent;
+}
+.m-switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.m-lan-empty-copy {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text-dim);
+}
+.m-pair-step-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.m-step-no {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin-top: 1px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1px solid var(--accent-line);
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel-2));
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.m-pair-step-head b {
+  display: block;
+  font-size: 14px;
+  font-weight: 700;
+}
+.m-pair-step-head p {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-faint);
+}
+.m-pair-rule {
+  height: 1px;
+  margin: 15px 0;
+  background: var(--line);
+}
+.m-scan-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px !important;
+  border-radius: 12px;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: none;
+  transform: none !important;
+}
+.m-scan-btn:active:not(:disabled) {
+  background: var(--panel-3);
+}
+.m-scan-btn svg {
+  color: var(--accent-ink);
+}
+.m-host-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.m-host-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  width: 100%;
+  min-height: 58px !important;
+  padding: 10px 11px;
+  border-radius: 13px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel-2) 70%, transparent);
+  color: var(--text);
+  text-align: left;
+  box-shadow: none;
+  transform: none !important;
+}
+.m-host-row.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.m-host-ico {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  background: var(--panel-3);
+  color: var(--text-dim);
+}
+.m-host-row.active .m-host-ico {
+  background: var(--accent);
+  color: #fff;
+}
+.m-host-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.m-host-copy b {
+  font-size: 13.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.m-host-copy small {
+  font-size: 11px;
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+.m-host-pick {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-ink);
+}
+.m-pair-hint {
+  margin: 10px 0 0;
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+.m-lan-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  align-items: end;
+  gap: 10px;
+}
+.m-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.m-field > span {
+  padding-left: 2px;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.m-field-host {
+  grid-column: 1 / -1;
+}
+.m-field-port {
+  grid-column: 1 / 2;
+}
+.m-field-code {
+  grid-column: 2 / 3;
+}
+.m-lan-form .lan-input {
+  flex: none; /* 覆盖全局 input { flex: 1 }，否则在纵向 label 里会被拉高/压扁 */
+  width: 100%;
+  min-width: 0;
+  height: 44px;
+  padding: 0 12px;
+  border-radius: 12px;
+  font-size: 16px; /* 16px 避免 Android WebView 聚焦时自动放大 */
+  background: var(--panel-2);
+}
+.m-lan-form .lan-input-code {
+  letter-spacing: 0.22em;
+}
+.m-pair-submit {
+  grid-column: 1 / -1;
+  width: 100%;
+  min-height: 44px !important;
+  justify-content: center;
+  border-radius: 12px;
+  font-weight: 600;
+}
+.m-pair-wait {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--info-line);
+  background: var(--info-bg);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.m-pair-wait .spinner {
+  flex: none;
+  margin-top: 3px;
+}
+.m-lan-error {
+  margin: 10px 0 0;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--danger-line);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* ---- P64 手机端内容源：卡片列表替代窄屏表格（API 可读、操作不挡） ---- */
+.m-src-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.m-src-card {
+  min-width: 0;
+  padding: 12px 13px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel-2);
+}
+.m-src-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.m-src-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.m-src-title b {
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.m-src-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.m-src-toggle input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent);
+}
+.m-src-api {
+  margin: 7px 0 0;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.m-src-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+}
+.m-src-lat {
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+.m-src-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.m-src-ops .mini {
+  min-height: 30px;
+  padding: 0 12px;
+}
+@media (max-width: 640px) {
+  .settings-page .sec {
+    scroll-margin-top: 54px;
+  }
+  /* 窄窗口下 PC/通用表单也换行，避免端口与配对码输入框被压窄 */
+  .lan-form:not(.m-lan-form) {
+    flex-wrap: wrap;
+  }
+  .lan-form:not(.m-lan-form) .lan-input-host {
+    flex: 1 1 100%;
+  }
+  .lan-form:not(.m-lan-form) .lan-input-port {
+    flex: 1 1 92px;
+    width: auto;
+  }
+  .lan-form:not(.m-lan-form) .lan-input-code {
+    flex: 1 1 140px;
+    width: auto;
+  }
+  .lan-form:not(.m-lan-form) .lan-primary {
+    flex: 1 1 100%;
   }
 }
 </style>

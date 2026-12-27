@@ -1,13 +1,18 @@
 [package]
 name = "polyframe-player"
-version = "0.2.10"
+version = "0.2.11"
 edition = "2021"
+
+[lib]
+name = "polyframe_player_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
 chrono = "0.4"
+futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "system-proxy", "json", "stream"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
@@ -20,6 +25,10 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process"
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }
+
+# P60 Android：Tauri 宿主进程内直接启动 pf-core（lib），不 spawn 独立可执行文件
+[target.'cfg(not(windows))'.dependencies]
+pf-core = { path = "../../core/crates/pf-core" }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

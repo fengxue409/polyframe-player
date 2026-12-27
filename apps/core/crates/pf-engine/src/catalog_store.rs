@@ -74,7 +74,7 @@ pub struct WatchProgressRow {
 }
 
 /// P26 历史播放记录行（按「片」去重：同一影片只留最近一集）
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayHistoryRow {
     /// 去重键（有来源站时 `vod|api|vodId`，否则归一化后的 URL）
@@ -93,6 +93,13 @@ pub struct PlayHistoryRow {
     pub duration_sec: f64,
     /// 最近播放时间（Unix ms）
     pub played_at: i64,
+    /// P61 同步元数据（不暴露给前端 PlayHistoryItem）
+    #[serde(default, skip_serializing)]
+    pub hlc: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub origin_device: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub deleted_at: Option<i64>,
 }
 
 /// 写入/更新历史记录入参（position/duration 为 None 时保留旧值）
@@ -169,7 +176,11 @@ CREATE TABLE IF NOT EXISTS play_history(
   group_index INTEGER NOT NULL DEFAULT 0,
   position_sec REAL NOT NULL DEFAULT 0,
   duration_sec REAL NOT NULL DEFAULT 0,
-  played_at INTEGER NOT NULL
+  played_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL DEFAULT 0,
+  hlc TEXT,
+  origin_device TEXT,
+  deleted_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_play_history_played ON play_history(played_at DESC);
 CREATE INDEX IF NOT EXISTS idx_play_history_episode_url ON play_history(episode_url);
@@ -663,13 +674,16 @@ impl CacheStore {
 
     /// 记录/更新历史：同一 key 覆盖（换集只更新），position/duration 为 None 时保留旧值
     pub fn upsert_play_history(&self, rec: &PlayHistoryRecord) -> Result<PlayHistoryRow, String> {
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
         let played_at = iso_now_millis();
         let has_pos = i64::from(rec.position_sec.is_some());
         let has_dur = i64::from(rec.duration_sec.is_some());
-        conn.execute(
-            "INSERT INTO play_history(hkey,title,episode_name,episode_url,site_name,api,vod_id,poster,groups,group_index,position_sec,duration_sec,played_at) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
+        let device = crate::lan_store::ensure_device_id(&tx);
+        let hlc = crate::lan_store::next_hlc(&tx, &device);
+        tx.execute(
+            "INSERT INTO play_history(hkey,title,episode_name,episode_url,site_name,api,vod_id,poster,groups,group_index,position_sec,duration_sec,played_at,updated_at,hlc,origin_device,deleted_at) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?16,?17,?18,NULL) \
              ON CONFLICT(hkey) DO UPDATE SET \
                title=excluded.title, \
                episode_name=excluded.episode_name, \
@@ -682,7 +696,8 @@ impl CacheStore {
                group_index=excluded.group_index, \
                position_sec=CASE WHEN ?14=1 THEN excluded.position_sec ELSE play_history.position_sec END, \
                duration_sec=CASE WHEN ?15=1 THEN excluded.duration_sec ELSE play_history.duration_sec END, \
-               played_at=excluded.played_at",
+               played_at=excluded.played_at, updated_at=excluded.updated_at, hlc=excluded.hlc, \
+               origin_device=excluded.origin_device, deleted_at=NULL",
             rusqlite::params![
                 rec.key,
                 rec.title,
@@ -699,17 +714,24 @@ impl CacheStore {
                 played_at,
                 has_pos,
                 has_dur,
+                played_at,
+                hlc,
+                device,
             ],
         )
         .map_err(|e| e.to_string())?;
-        conn.query_row(
-            &format!("{} WHERE hkey=?1", Self::PLAY_HISTORY_SQL),
-            [rec.key.as_str()],
-            Self::row_to_history,
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "历史记录写入后读回失败".to_string())
+        let row = tx
+            .query_row(
+                &format!("{} WHERE hkey=?1", Self::PLAY_HISTORY_SQL),
+                [rec.key.as_str()],
+                Self::row_to_history,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "历史记录写入后读回失败".to_string())?;
+        crate::lan_store::record_local_change(&tx, &row, &hlc, &device, false, played_at)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(row)
     }
 
     /// 只刷进度（进度上报高频路径，不重复写元数据）；行不存在返回 None
@@ -719,25 +741,40 @@ impl CacheStore {
         position_sec: f64,
         duration_sec: f64,
     ) -> Result<Option<PlayHistoryRow>, String> {
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        conn.execute(
-            "UPDATE play_history SET position_sec=?2, duration_sec=?3, played_at=?4 WHERE hkey=?1",
-            rusqlite::params![key, position_sec, duration_sec, iso_now_millis()],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.query_row(
-            &format!("{} WHERE hkey=?1", Self::PLAY_HISTORY_SQL),
-            [key],
-            Self::row_to_history,
-        )
-        .optional()
-        .map_err(|e| e.to_string())
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let now = iso_now_millis();
+        let device = crate::lan_store::ensure_device_id(&tx);
+        let hlc = crate::lan_store::next_hlc(&tx, &device);
+        let changed = tx
+            .execute(
+                "UPDATE play_history SET position_sec=?2, duration_sec=?3, played_at=?4, \
+                 updated_at=?4, hlc=?5, origin_device=?6 WHERE hkey=?1 AND deleted_at IS NULL",
+                rusqlite::params![key, position_sec, duration_sec, now, hlc, device],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let row = tx
+            .query_row(
+                &format!("{} WHERE hkey=?1", Self::PLAY_HISTORY_SQL),
+                [key],
+                Self::row_to_history,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(row) = &row {
+            crate::lan_store::record_local_change(&tx, row, &hlc, &device, false, now)?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(row)
     }
 
     pub fn get_play_history(&self, key: &str) -> Result<Option<PlayHistoryRow>, String> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         conn.query_row(
-            &format!("{} WHERE hkey=?1", Self::PLAY_HISTORY_SQL),
+            &format!("{} WHERE hkey=?1 AND deleted_at IS NULL", Self::PLAY_HISTORY_SQL),
             [key],
             Self::row_to_history,
         )
@@ -748,7 +785,7 @@ impl CacheStore {
     pub fn play_history_for_episode(&self, url: &str) -> Result<Option<PlayHistoryRow>, String> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         conn.query_row(
-            &format!("{} WHERE episode_url=?1 AND api IS NOT NULL AND vod_id IS NOT NULL
+            &format!("{} WHERE episode_url=?1 AND api IS NOT NULL AND vod_id IS NOT NULL AND deleted_at IS NULL
                      ORDER BY played_at DESC LIMIT 1", Self::PLAY_HISTORY_SQL),
             [url],
             Self::row_to_history,
@@ -765,10 +802,10 @@ impl CacheStore {
     ) -> Result<(Vec<PlayHistoryRow>, i64), String> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let total: i64 = conn
-            .query_row("SELECT COUNT(*) FROM play_history", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM play_history WHERE deleted_at IS NULL", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         let sql = format!(
-            "{} ORDER BY played_at DESC LIMIT {} OFFSET {}",
+            "{} WHERE deleted_at IS NULL ORDER BY played_at DESC LIMIT {} OFFSET {}",
             Self::PLAY_HISTORY_SQL,
             limit.max(1),
             offset
@@ -783,20 +820,58 @@ impl CacheStore {
     }
 
     pub fn delete_play_history(&self, key: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let n = conn
-            .execute("DELETE FROM play_history WHERE hkey=?1", [key])
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let existing = tx
+            .query_row(
+                &format!("{} WHERE hkey=?1 AND deleted_at IS NULL", Self::PLAY_HISTORY_SQL),
+                [key],
+                Self::row_to_history,
+            )
+            .optional()
             .map_err(|e| e.to_string())?;
-        Ok(n > 0)
+        let Some(row) = existing else {
+            return Ok(false);
+        };
+        let now = iso_now_millis();
+        let device = crate::lan_store::ensure_device_id(&tx);
+        let hlc = crate::lan_store::next_hlc(&tx, &device);
+        tx.execute(
+            "UPDATE play_history SET deleted_at=?2, updated_at=?2, hlc=?3, origin_device=?4 WHERE hkey=?1",
+            rusqlite::params![key, now, hlc, device],
+        )
+        .map_err(|e| e.to_string())?;
+        crate::lan_store::record_local_change(&tx, &row, &hlc, &device, true, now)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
-    /// 清空历史，返回删除条数
+    /// 清空历史（写墓碑参与同步），返回删除条数
     pub fn clear_play_history(&self) -> Result<u32, String> {
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let n = conn
-            .execute("DELETE FROM play_history", [])
+        let mut conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let rows: Vec<PlayHistoryRow> = {
+            let mut stmt = tx
+                .prepare(&format!("{} WHERE deleted_at IS NULL", Self::PLAY_HISTORY_SQL))
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], Self::row_to_history)
+                .map_err(|e| e.to_string())?;
+            mapped.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+        };
+        let now = iso_now_millis();
+        let device = crate::lan_store::ensure_device_id(&tx);
+        for row in &rows {
+            let hlc = crate::lan_store::next_hlc(&tx, &device);
+            tx.execute(
+                "UPDATE play_history SET deleted_at=?2, updated_at=?2, hlc=?3, origin_device=?4 WHERE hkey=?1",
+                rusqlite::params![row.key, now, hlc, device],
+            )
             .map_err(|e| e.to_string())?;
-        Ok(n as u32)
+            crate::lan_store::record_local_change(&tx, row, &hlc, &device, true, now)?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(rows.len() as u32)
     }
 
     const PLAY_HISTORY_SQL: &str = "SELECT hkey,title,episode_name,episode_url,site_name,api,\
@@ -817,6 +892,9 @@ impl CacheStore {
             position_sec: r.get(10)?,
             duration_sec: r.get(11)?,
             played_at: r.get(12)?,
+            hlc: None,
+            origin_device: None,
+            deleted_at: None,
         })
     }
 }

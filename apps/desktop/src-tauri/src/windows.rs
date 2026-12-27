@@ -193,7 +193,7 @@ impl Overlay {
                             "danmaku",
                             WebviewUrl::App("overlay.html".into()),
                         )
-                        .title("PolyFrame 弹幕")
+                        .title("聚影弹幕")
                         .visible(false)
                         .transparent(true)
                         .decorations(false)
@@ -300,7 +300,7 @@ pub fn open_mini(app: &AppHandle) -> Result<Value, String> {
         return Ok(json!({ "opened": true, "reused": true }));
     }
     let mut builder = WebviewWindowBuilder::new(app, "mini", WebviewUrl::App("mini.html".into()))
-        .title("PolyFrame 小窗")
+        .title("聚影小窗")
         // 800×450：640×360 时控制条被挤得只剩几十像素轨道，进度条几乎拖不准
         .inner_size(800.0, 450.0)
         .min_inner_size(560.0, 315.0)

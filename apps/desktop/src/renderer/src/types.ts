@@ -12,10 +12,58 @@ export interface CoreStatusPayload {
   binPath?: string
 }
 
-/** 桌面桥接 API。浏览器预览模式下不存在。 */
+/** P60 Android：原生 ExoPlayer 状态（与 Kotlin PolyframePlugin 的状态事件同构） */
+export interface ExoRect {
+  x: number
+  y: number
+  w: number
+  h: number
+  dpr?: number
+}
+
+export interface ExoTrack {
+  id: string
+  kind: 'audio' | 'video' | 'text'
+  label: string
+  selected: boolean
+}
+
+export interface ExoState {
+  playing: boolean
+  paused: boolean
+  buffering: boolean
+  timePos: number
+  duration: number
+  bufferedPos: number
+  eof: boolean
+  /** 原生侧正在执行 seek（期间 timePos 可能还是旧值） */
+  seeking: boolean
+  loadId: number
+  seekId: number
+  speed: number
+  tracks: ExoTrack[]
+  error?: string
+}
+
+export interface ExoLoadOptions {
+  url: string
+  startAt?: number
+  title?: string
+  /** 播放器因编码/容器失败时的提示，供上层回退 hls.js */
+  prefer?: 'hls' | 'progressive'
+}
+
+export interface AndroidRemoteAction {
+  action: 'toggle' | 'next' | 'prev' | 'seek' | 'stop'
+  value?: number
+}
+
+/** 桌面 / Android 桥接 API。浏览器预览模式下不存在。 */
 declare global {
   interface Window {
     polyframe?: {
+      /** Android 桥接标记（桌面端为空） */
+      platform?: 'android'
       status(): Promise<CoreStatusPayload>
       rpc(method: string, params?: unknown): Promise<unknown>
       /** 主窗口 HWND（10 进制；0 = 不可用） */
@@ -74,6 +122,33 @@ declare global {
       updateRestoreBackup?(): Promise<UpdateState>
       updateOpenDir?(): Promise<boolean>
       onUpdateState?(cb: (st: UpdateState) => void): () => void
+
+      // ---- P60 Android：Media3 ExoPlayer ----
+      exoAttach?(rect: ExoRect): Promise<void>
+      exoDetach?(): Promise<void>
+      exoLoad?(opts: ExoLoadOptions): Promise<void>
+      exoPlay?(): Promise<void>
+      exoPause?(): Promise<void>
+      exoSeek?(seconds: number): Promise<void>
+      exoSetSpeed?(rate: number): Promise<void>
+      exoSetVolume?(volume: number, muted: boolean): Promise<void>
+      exoSelectTrack?(kind: 'audio' | 'video' | 'text', id: string): Promise<void>
+      exoStop?(): Promise<void>
+      onExoState?(cb: (state: ExoState) => void): () => void
+      onRemote?(cb: (payload: AndroidRemoteAction) => void): () => void
+      onPip?(cb: (inPip: boolean) => void): () => void
+      enterPip?(): Promise<boolean>
+      setOrientation?(mode: 'portrait' | 'landscape' | 'auto'): Promise<void>
+      /** P2 后台下载保活（前台服务） */
+      keepAlive?(opts: { active: boolean; title?: string; text?: string }): Promise<void>
+      /** P2 导出到系统「电影/PolyFrame」（MediaStore） */
+      exportToMediaStore?(opts: { path: string; name: string }): Promise<{ uri: string; display: string }>
+      /** P3 调起系统 APK 安装器 */
+      installApk?(path: string): Promise<void>
+      /** P3 应用内解析页 WebView（替代桌面隐藏窗口） */
+      openParseOverlay?(url: string): Promise<{ ok: boolean }>
+      /** P3 解析页覆盖层捕获到媒体地址 */
+      onParseFound?(cb: (payload: { url: string }) => void): () => void
     }
   }
 }

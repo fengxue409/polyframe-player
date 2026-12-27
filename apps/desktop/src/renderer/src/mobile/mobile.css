@@ -1,0 +1,1121 @@
+/* ==========================================================================
+   P60 Android 移动壳补充样式
+   复用桌面视图（Home/History/Tasks/Settings/Parse/Netdisk/Magnet）的响应式规则，
+   这里只处理：视口安全区、底部导航、内容区滚动、全屏详情弹层与播放页透明舞台。
+   ========================================================================== */
+
+html,
+body,
+#app {
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+body {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+/* 播放页：整页透明，让 WebView 下方原生 SurfaceView 透出来 */
+html[data-route='player'],
+html[data-route='player'] body,
+html[data-route='player'] #app {
+  background: transparent !important;
+}
+
+.mobile-app {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.mobile-app .m-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding: calc(env(safe-area-inset-top) + 12px) 12px calc(72px + env(safe-area-inset-bottom));
+  background: var(--bg);
+}
+
+/* 全屏详情弹层（手机窄屏） */
+@media (max-width: 640px) {
+  .mobile-app .modal-mask,
+  .modal-mask:has(.detail-modal) {
+    padding: 0;
+    align-items: stretch;
+  }
+  .detail-modal {
+    width: 100vw !important;
+    max-width: 100vw !important;
+    height: 100vh;
+    height: 100dvh;
+    max-height: 100dvh !important;
+    border-radius: 0 !important;
+    border: none !important;
+    padding: calc(env(safe-area-inset-top) + 14px) 14px calc(env(safe-area-inset-bottom) + 16px) !important;
+  }
+  .detail-modal .close-btn {
+    top: calc(env(safe-area-inset-top) + 8px) !important;
+    right: 10px !important;
+    width: 38px !important;
+    height: 38px !important;
+  }
+}
+
+/* 底部导航 */
+.m-nav {
+  position: relative;
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  background: var(--bg-nav);
+  border-top: 1px solid var(--line);
+  padding-bottom: env(safe-area-inset-bottom);
+  z-index: 30;
+}
+
+.m-nav button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 56px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-faint);
+  font-size: 11px;
+  box-shadow: none;
+  position: relative;
+  padding: 4px 0;
+  transform: none !important;
+}
+
+.m-nav button:hover:not(:disabled),
+.m-nav button:active:not(:disabled) {
+  background: transparent;
+  border: none;
+  transform: none;
+  color: var(--text-dim);
+}
+
+.m-nav button.active {
+  color: var(--accent-ink);
+}
+
+.m-nav button.active::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 22px;
+  height: 2px;
+  margin-left: -11px;
+  border-radius: 0 0 2px 2px;
+  background: var(--accent);
+}
+
+.m-nav svg {
+  width: 22px;
+  height: 22px;
+}
+
+.m-nav-dot {
+  position: absolute;
+  top: 6px;
+  right: calc(50% - 22px);
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 9px;
+  line-height: 15px;
+  text-align: center;
+}
+
+/* 我的页内的工具切换条 */
+.m-pane-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-top: 2px;
+}
+.m-pane-tabs::-webkit-scrollbar {
+  display: none;
+}
+.m-pane-tabs .chip {
+  min-height: 34px;
+  padding: 4px 14px;
+  font-size: 13px;
+}
+
+/* 触控目标：桌面视图里的小按钮在手机上抬高一点 */
+.mobile-app button:not(.arco-btn),
+.mobile-app .btn,
+.mobile-app .chip {
+  min-height: 36px;
+}
+.mobile-app .ep-btn {
+  min-height: 40px;
+}
+.mobile-app input,
+.mobile-app select,
+.mobile-app textarea {
+  font-size: 16px; /* 避免 Android WebView 聚焦缩放 */
+}
+.mobile-app input[type='range'] {
+  font-size: inherit;
+}
+
+/* ---- 播放页 ---- */
+.m-player {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  background: transparent;
+  color: var(--text);
+}
+
+.m-player-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: 56vh;
+  flex: none;
+  background: transparent;
+  overflow: hidden;
+}
+
+/* hls.js 兜底：画面在 WebView 内，需要深色底 */
+.m-player-stage.is-hls {
+  background: #000;
+}
+
+.m-player.is-landscape {
+  background: #000;
+}
+
+.m-player.is-landscape .m-player-stage {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  max-height: none;
+  aspect-ratio: auto;
+  background: transparent;
+}
+
+.m-player-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+
+.m-player-stage .m-tap-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+}
+
+.m-player-controls {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  background: linear-gradient(180deg, rgb(0 0 0 / 0.52), transparent 30%, transparent 62%, rgb(0 0 0 / 0.66));
+  transition: opacity 160ms ease;
+  padding: calc(env(safe-area-inset-top) + 8px) 10px calc(env(safe-area-inset-bottom) + 10px);
+}
+
+.m-player.is-landscape .m-player-controls {
+  padding: calc(env(safe-area-inset-top) + 10px) calc(env(safe-area-inset-right) + 16px)
+    calc(env(safe-area-inset-bottom) + 10px) calc(env(safe-area-inset-left) + 16px);
+}
+
+.m-player-controls.hidden-ui {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.m-stage-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #fff;
+}
+.m-stage-top .m-icon-btn {
+  width: 40px;
+  height: 40px;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 0.35);
+  color: #fff;
+  box-shadow: none;
+}
+.m-stage-top .m-icon-btn:hover:not(:disabled) {
+  background: rgb(0 0 0 / 0.5);
+  border: none;
+}
+.m-stage-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  text-shadow: 0 1px 3px rgb(0 0 0 / 0.8);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.m-stage-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 34px;
+}
+.m-big-btn {
+  width: 58px;
+  height: 58px;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 0.42);
+  color: #fff;
+  box-shadow: none;
+}
+.m-big-btn:hover:not(:disabled),
+.m-big-btn:active:not(:disabled) {
+  background: rgb(0 0 0 / 0.58);
+  border: none;
+  transform: none;
+}
+.m-big-btn.play {
+  width: 68px;
+  height: 68px;
+  background: rgb(0 0 0 / 0.55);
+}
+.m-side-btn {
+  width: 44px;
+  height: 44px;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 0.32);
+  color: #fff;
+  box-shadow: none;
+}
+.m-side-btn:hover:not(:disabled) {
+  background: rgb(0 0 0 / 0.5);
+  border: none;
+}
+
+.m-stage-bottom {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.m-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.m-progress-row input[type='range'] {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  accent-color: #fff;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+.m-time {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #f1eff1;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 0.8);
+  white-space: nowrap;
+}
+.m-stage-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.m-stage-actions::-webkit-scrollbar {
+  display: none;
+}
+.m-chip-btn {
+  flex: none;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid rgb(255 255 255 / 0.24);
+  border-radius: 999px;
+  background: rgb(0 0 0 / 0.36);
+  color: #fff;
+  font-size: 12px;
+  box-shadow: none;
+}
+.m-chip-btn:hover:not(:disabled),
+.m-chip-btn:active:not(:disabled) {
+  background: rgb(0 0 0 / 0.55);
+  border-color: rgb(255 255 255 / 0.35);
+  transform: none;
+}
+.m-chip-btn.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 55%, rgb(0 0 0 / 0.4));
+}
+.m-chip-btn:disabled {
+  opacity: 0.4;
+}
+
+.m-stage-hint {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-radius: 12px;
+  background: rgb(0 0 0 / 0.52);
+  color: #fff;
+  font-size: 12px;
+  text-align: center;
+  max-width: 82%;
+  pointer-events: none;
+}
+
+.m-player-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  background: var(--bg);
+  padding: 12px 12px calc(env(safe-area-inset-bottom) + 16px);
+}
+.m-player.is-landscape .m-player-body {
+  display: none;
+}
+
+.m-player-meta h2 {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.m-player-meta p {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.m-player-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+.m-player-actions .btn {
+  flex: 1 1 auto;
+  min-height: 38px;
+}
+
+.m-player-section {
+  margin-top: 14px;
+}
+.m-player-section h3 {
+  margin-bottom: 8px;
+  font-size: 13px;
+  color: var(--text-dim);
+  font-weight: 600;
+}
+.m-player-eplist {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(82px, 1fr));
+  gap: 8px;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+.m-player-eplist button {
+  min-height: 38px;
+  padding: 4px 6px;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+}
+.m-player-eplist button.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.m-player-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.m-player-chips .chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 底部弹出面板（横屏/竖屏共用的选集、片源、倍速、轨道、弹幕） */
+.m-sheet-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgb(0 0 0 / 0.45);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+.m-sheet {
+  max-height: 72vh;
+  overflow-y: auto;
+  background: var(--modal-bg);
+  border-top: 1px solid var(--line-2);
+  border-radius: 16px 16px 0 0;
+  padding: 12px 14px calc(env(safe-area-inset-bottom) + 14px);
+  box-shadow: var(--shadow-3);
+}
+.m-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+.m-sheet-head h3 {
+  margin: 0;
+  font-size: 14px;
+}
+.m-sheet-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+  gap: 8px;
+}
+.m-sheet-list button {
+  min-height: 40px;
+  padding: 4px 8px;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+}
+.m-sheet-list button.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.m-sheet-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.m-sheet-row input {
+  flex: 1;
+}
+
+.m-dm-status {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.m-dm-status.warn {
+  color: var(--warn);
+}
+.m-dm-status.err {
+  color: var(--danger);
+}
+
+/* 画中画态：隐藏所有 WebView 覆盖层，只留原生视频表面 */
+html[data-pip='1'] .m-player-controls,
+html[data-pip='1'] .m-player-body,
+html[data-pip='1'] .m-player-controls.hidden-ui {
+  display: none !important;
+}
+html[data-pip='1'] .m-player-stage {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  max-height: none;
+  aspect-ratio: auto;
+}
+html[data-pip='1'] .m-player {
+  background: #000;
+}
+
+/* ==========================================================================
+   移动端视觉打磨
+   1. 全局触控放大规则会误伤轮播指示点与底部导航，这里单独修正
+   2. 首页轮播、工具条、海报角标在小屏下的紧凑化
+   ========================================================================== */
+.mobile-app .hero .dots .dot {
+  position: relative;
+  width: 6px;
+  height: 6px;
+  min-height: 0 !important;
+  padding: 0;
+}
+.mobile-app .hero .dots .dot::after {
+  content: '';
+  position: absolute;
+  inset: -9px -3px;
+}
+.mobile-app .hero .dots .dot.on {
+  width: 18px;
+}
+
+.mobile-app .m-nav {
+  padding: 2px 2px 4px;
+}
+.mobile-app .m-nav button {
+  min-height: 54px !important;
+  gap: 4px;
+}
+.mobile-app .m-nav button.active::before {
+  top: 5px;
+  width: 40px;
+  height: 26px;
+  margin-left: -20px;
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.mobile-app .m-nav svg {
+  width: 23px;
+  height: 23px;
+  position: relative;
+}
+
+@media (max-width: 640px) {
+  /* 安全区已由原生窗口内边距处理，这里只留内容呼吸空间 */
+  .mobile-app .m-content {
+    padding: 12px 12px 20px;
+  }
+
+  /* 首页工具条：搜索独占一行，分类条与视图切换左对齐 */
+  .mobile-app .toolbar {
+    gap: 8px;
+    margin-bottom: 2px;
+  }
+  .mobile-app .search-bar {
+    flex: 1 1 100%;
+    max-width: none;
+    min-width: 0;
+  }
+  .mobile-app .qb-types {
+    flex: 1 1 100%;
+    margin-left: 0;
+    height: 40px;
+    justify-content: space-between;
+  }
+  .mobile-app .qb-types .type-chip {
+    height: 32px;
+    min-height: 32px;
+    padding: 0 15px;
+  }
+  .mobile-app .view-seg {
+    margin-left: 0;
+  }
+  .mobile-app .filter-btn {
+    margin-left: auto;
+    height: 36px;
+  }
+  .mobile-app .icon-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  /* 推荐位：紧凑竖版轮播，指示器收进右下角小胶囊 */
+  .mobile-app .hero {
+    --hero-h: 196px;
+    height: var(--hero-h);
+    margin-bottom: 16px;
+    border-radius: 18px;
+    box-shadow: 0 14px 30px -22px rgb(0 0 0 / 0.9);
+  }
+  .mobile-app .hero .slide {
+    padding: 0 16px;
+  }
+  .mobile-app .hero .slide-shade {
+    background: linear-gradient(180deg, rgb(6 9 14 / 0.1) 0%, rgb(6 9 14 / 0.4) 40%, rgb(6 9 14 / 0.92) 100%);
+  }
+  .mobile-app .hero .slide-info {
+    max-width: none;
+    flex: 1 1 auto;
+    align-self: flex-end;
+    margin-right: 8px;
+    padding-bottom: 22px;
+  }
+  /* 手机端也保留竖版小海报，推荐位右侧不再空荡 */
+  .mobile-app .hero .slide-poster {
+    display: block;
+    height: 126px;
+    width: auto;
+    aspect-ratio: 2 / 3;
+    object-fit: cover;
+    border-radius: 12px;
+    box-shadow: 0 14px 26px -14px rgb(0 0 0 / 0.95), 0 0 0 1px rgb(255 255 255 / 0.12);
+  }
+  .mobile-app .hero .slide-tag {
+    margin-bottom: 7px;
+  }
+  .mobile-app .hero .slide-info h2 {
+    font-size: 23px;
+    margin-bottom: 4px;
+  }
+  .mobile-app .hero .slide-meta {
+    font-size: 11px;
+  }
+  .mobile-app .hero .slide-ops {
+    margin-top: 11px;
+  }
+  .mobile-app .hero .slide-play {
+    min-height: 34px;
+    padding: 0 16px;
+    font-size: 13px;
+  }
+  .mobile-app .hero .car-btn {
+    display: none;
+  }
+  .mobile-app .hero .dots {
+    left: auto;
+    right: 12px;
+    bottom: 11px;
+    transform: none;
+    gap: 5px;
+    padding: 6px 8px;
+    border-radius: 999px;
+    background: rgb(0 0 0 / 0.3);
+    backdrop-filter: blur(8px);
+  }
+  .mobile-app .hero .dots .dot {
+    width: 5px;
+    height: 5px;
+  }
+  .mobile-app .hero .dots .dot.on {
+    width: 16px;
+  }
+
+  /* 海报角标：小屏缩小字号，减少截断 */
+  .mobile-app .p-card .p-score {
+    left: 5px;
+    top: 5px;
+    padding: 1px 5px;
+    font-size: 10px;
+  }
+  .mobile-app .p-card .p-tag {
+    right: 5px;
+    top: 5px;
+    max-width: calc(100% - 10px);
+    padding: 1px 5px;
+    font-size: 9px;
+  }
+  .mobile-app .p-card .p-score + .p-tag {
+    max-width: calc(100% - 46px);
+  }
+  .mobile-app .p-card .p-st {
+    left: 5px;
+    bottom: 5px;
+    padding: 1px 5px;
+    font-size: 9px;
+  }
+  .mobile-app .p-card .p-title {
+    font-size: 13px;
+  }
+  .mobile-app .p-card .p-sub {
+    font-size: 10px;
+  }
+}
+
+/* ==========================================================================
+   P63 暗夜放映厅：移动端视觉系统
+   - 延续 PC 的炭黑底 / 聚影红强调，增加暖金票据色与「放映搭档」票据符号
+   - 底部导航改为悬浮式放映控制坞；设置页增加粘性分区胶片条
+   - 所有颜色仍从全局 token 派生，明暗皮肤通用
+   ========================================================================== */
+.mobile-app {
+  --m-radius: 18px;
+  --m-r-card: 16px;
+  font-family: 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
+  background: var(--bg);
+}
+
+.mobile-app .m-content {
+  padding: 12px 12px 14px;
+  background:
+    radial-gradient(120% 34% at 50% -4%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 68%),
+    var(--bg);
+  scrollbar-width: none;
+}
+.mobile-app .m-content::-webkit-scrollbar {
+  display: none;
+}
+
+/* 底部导航：悬浮放映控制坞（在文档流内，不遮挡列表底部） */
+.mobile-app .m-nav {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 2px;
+  margin: 0 12px 8px;
+  padding: 6px 6px 5px;
+  border-radius: 22px;
+  border: 1px solid color-mix(in srgb, var(--line-2) 78%, transparent);
+  background: color-mix(in srgb, var(--bg-nav) 82%, transparent);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: 0 16px 36px -20px rgb(0 0 0 / 0.9), inset 0 1px 0 rgb(255 255 255 / 0.05);
+  padding-bottom: 5px;
+  z-index: 30;
+}
+.mobile-app .m-nav button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-height: 52px !important;
+  padding: 4px 0 2px;
+  border: 0;
+  border-radius: 16px;
+  background: transparent;
+  color: var(--text-faint);
+  font-size: 10.5px;
+  box-shadow: none;
+  transform: none !important;
+}
+.mobile-app .m-nav button:hover:not(:disabled),
+.mobile-app .m-nav button:active:not(:disabled) {
+  background: transparent;
+  color: var(--text-dim);
+}
+.mobile-app .m-nav button.active {
+  color: var(--text);
+}
+.mobile-app .m-nav button.active::before {
+  display: none;
+}
+.mobile-app .m-nav-ico {
+  width: 44px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  transition: background var(--t-base) var(--ease), color var(--t-base) var(--ease),
+    box-shadow var(--t-base) var(--ease);
+}
+.mobile-app .m-nav button.active .m-nav-ico {
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 7px 16px -8px color-mix(in srgb, var(--accent) 85%, transparent);
+}
+.mobile-app .m-nav svg {
+  width: 21px;
+  height: 21px;
+  position: relative;
+}
+.mobile-app .m-nav-label {
+  line-height: 1.1;
+  letter-spacing: 0.02em;
+}
+.mobile-app .m-nav button.active .m-nav-label {
+  font-weight: 600;
+}
+.mobile-app .m-nav-dot {
+  position: absolute;
+  top: 1px;
+  right: calc(50% - 27px);
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 8px;
+  border: 1px solid var(--bg-nav);
+  background: var(--accent);
+  color: #fff;
+  font-size: 9px;
+  line-height: 13px;
+  text-align: center;
+  z-index: 2;
+}
+
+/* 通用页头与卡片：统一手机端节奏 */
+.mobile-app .page-head {
+  align-items: flex-end;
+  gap: 8px;
+  margin: 4px 3px 15px;
+}
+.mobile-app .page-head h2 {
+  font-size: 25px;
+  font-weight: 750;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+}
+.mobile-app .page-head p {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-faint);
+}
+.mobile-app .page-head .btn.sm {
+  min-height: 32px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+.mobile-app .card {
+  border-radius: var(--m-r-card);
+  border-color: var(--line);
+  background: color-mix(in srgb, var(--panel) 95%, #fff 1.5%);
+}
+
+/* 设置页：紧凑标题、分区节奏与卡片密度 */
+.mobile-app .settings-page .page-head {
+  align-items: flex-start;
+  margin: 2px 3px 10px;
+}
+.mobile-app .settings-page .page-head h2 {
+  font-size: 24px;
+}
+.mobile-app .settings-page .settings-view {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  min-width: 0;
+}
+.mobile-app .settings-page .sec {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.mobile-app .settings-page .sec-head {
+  gap: 4px 8px;
+  padding: 0 3px;
+}
+.mobile-app .settings-page .sec-head h2 {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.mobile-app .settings-page .sec-head h2::before {
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.mobile-app .settings-page .sec-head p {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-faint);
+}
+.mobile-app .settings-page .card {
+  padding: 14px;
+}
+.mobile-app .settings-page .card-head {
+  margin-bottom: 2px;
+}
+.mobile-app .settings-page .card-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+.mobile-app .settings-page .rows .row {
+  gap: 10px;
+  padding: 11px 0;
+}
+.mobile-app .settings-page .row-label {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.mobile-app .settings-page .row-desc {
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-faint);
+}
+.mobile-app .settings-page .row-control {
+  flex: none;
+}
+.mobile-app .settings-page .note {
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+.mobile-app .settings-page .about-btn,
+.mobile-app .settings-page .mini {
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+}
+.mobile-app .settings-page .head-actions {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* 播放页：信息区与局域网加速提示 */
+.mobile-app .m-player-body {
+  padding: 15px 15px calc(22px + env(safe-area-inset-bottom));
+  background: linear-gradient(180deg, color-mix(in srgb, var(--bg) 94%, #000) 0%, var(--bg) 96px);
+}
+.mobile-app .m-player-meta h2 {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+.mobile-app .m-player-meta p {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+.mobile-app .m-player-meta p.m-lan-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--gold) 28%, var(--line));
+  background: color-mix(in srgb, var(--gold) 10%, transparent);
+  color: var(--gold);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.mobile-app .m-lan-note-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 18%, transparent);
+}
+.mobile-app .m-player-actions {
+  gap: 8px;
+  margin-top: 13px;
+}
+.mobile-app .m-player-actions .btn {
+  min-height: 38px;
+  border-radius: 11px;
+  font-size: 12.5px;
+}
+.mobile-app .m-player-section h3 {
+  margin-bottom: 9px;
+  font-size: 13px;
+  font-weight: 700;
+}
+.mobile-app .m-sheet {
+  border-radius: 22px 22px 0 0;
+  padding-bottom: calc(18px + env(safe-area-inset-bottom));
+}
+
+/* 首页/历史/任务在放映厅主题下的细节 */
+.mobile-app .search-bar {
+  border-radius: 15px;
+  border-color: var(--line);
+  background: var(--panel);
+}
+.mobile-app .qb-types {
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.mobile-app .qb-types .type-chip.active {
+  background: var(--accent);
+  color: #fff;
+  border-color: transparent;
+}
+.mobile-app .view-seg {
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.mobile-app .filter-btn {
+  border-radius: 11px;
+  border-color: var(--line);
+  background: var(--panel);
+}
+.mobile-app .p-card .p-title {
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.mobile-app .history-view .group-head {
+  margin: 4px 2px 10px;
+}
+.mobile-app .tasks-view .card {
+  padding: 10px 12px;
+}
+.mobile-app .tasks-view .task-row {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    'check title status'
+    'progress progress progress'
+    'speed retain mode'
+    'actions actions actions';
+  gap: 8px 10px;
+  padding: 11px 8px;
+  border-radius: 12px;
+}
+.mobile-app .tasks-view .task-row .task-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  overflow: hidden;
+  line-height: 1.35;
+}
+.mobile-app .tasks-view .task-row .task-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mobile-app .tasks-view .task-row .prog-label {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.45;
+}
+.mobile-app .tasks-view .task-row .col-speed {
+  align-self: center;
+}
+.mobile-app .tasks-view .task-row .col-retain {
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.mobile-app .tasks-view .task-row .col-mode {
+  justify-self: end;
+}
+

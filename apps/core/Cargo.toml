@@ -9,6 +9,7 @@ members = [
     "crates/pf-netdisk",
     "crates/pf-danmaku",
     "crates/pf-magnet",
+    "crates/pf-lan",
 ]
 
 [workspace.package]
@@ -22,6 +23,12 @@ tokio-stream = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
+async-trait = "0.1"
+# P61：局域网互联（自签 TLS + 证书指纹固定）
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = "0.14"
+uuid = { version = "1", features = ["v4"] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
@@ -45,3 +52,4 @@ pf-mpv = { path = "crates/pf-mpv" }
 pf-netdisk = { path = "crates/pf-netdisk" }
 pf-danmaku = { path = "crates/pf-danmaku" }
 pf-magnet = { path = "crates/pf-magnet" }
+pf-lan = { path = "crates/pf-lan" }

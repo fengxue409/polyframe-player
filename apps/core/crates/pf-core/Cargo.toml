@@ -2,8 +2,12 @@
 name = "pf-core"
 version.workspace = true
 edition.workspace = true
-description = "PolyFrame Rust 内核主进程（RPC 编排入口）"
+description = "PolyFrame Rust 内核（RPC 编排入口；桌面独立进程与 Android 进程内共用）"
 default-run = "pf-core"
+
+[lib]
+name = "pf_core"
+path = "src/lib.rs"
 
 [[bin]]
 name = "pf-core"
@@ -13,10 +17,10 @@ path = "src/main.rs"
 pf-engine = { workspace = true }
 pf-parser = { workspace = true }
 pf-proxy = { workspace = true }
-pf-mpv = { workspace = true }
 pf-netdisk = { workspace = true }
 pf-danmaku = { workspace = true }
 pf-magnet = { workspace = true }
+pf-lan = { workspace = true }
 sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -25,3 +29,7 @@ rand = { workspace = true }
 reqwest = { workspace = true }
 futures-util = { workspace = true }
 pinyin = { version = "0.11.0", default-features = false, features = ["plain"] }
+
+# P60：libmpv 绑定仅 Windows 桌面端编译；Android 使用原生 Media3 播放器
+[target.'cfg(windows)'.dependencies]
+pf-mpv = { workspace = true }

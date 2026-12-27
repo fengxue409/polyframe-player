@@ -5,7 +5,8 @@ edition.workspace = true
 description = "磁力/BT 片源：磁力链接归一 / 选片策略 / librqbit 会话封装（下载 + 流式读取）"
 
 [dependencies]
-librqbit = { version = "9", default-features = false, features = ["default-tls"] }
+# P60：TLS 与 SHA1 统一走 rustls/aws-lc（default-tls 在 Android 依赖 OpenSSL 无法交叉编译）
+librqbit = { version = "9", default-features = false, features = ["rust-tls"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

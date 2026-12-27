@@ -16,6 +16,7 @@ mod cleanup;
 use pf_parser::crypto;
 mod danmaku_store;
 mod health;
+mod lan_store;
 mod magnet_store;
 mod netdisk;
 mod netdisk_store;
@@ -29,6 +30,7 @@ pub use catalog_store::{
     WatchProgressRow, CATALOG_SCHEMA,
 };
 pub use danmaku_store::{DanmakuChannelRow, DANMAKU_SCHEMA};
+pub use lan_store::{HistoryChange, HistoryFeed, LanPeerRow, LanPermissions};
 pub use magnet_store::{MagnetTaskRow, MAGNET_SCHEMA};
 pub use netdisk::NetdiskService;
 pub use netdisk_store::{NetdiskAccountRow, NetdiskShareRow, NETDISK_SCHEMA};
@@ -223,6 +225,12 @@ pub struct ProxyStat {
     pub cache_hits: u64,
     pub origin_fetches: u64,
     pub bytes_served: u64,
+    /// P62：其中来自局域网 Peer 的命中次数 / 字节数
+    pub peer_hits: u64,
+    pub peer_bytes: u64,
+    /// P63：Peer 取片最近 / 平均延迟（毫秒，仅成功命中累计）
+    pub peer_last_latency_ms: u64,
+    pub peer_avg_latency_ms: u64,
 }
 
 /// 合并导出探测（与 packages/shared 的 ExportInfo 同构）
@@ -281,6 +289,45 @@ pub enum EngineEvent {
     ProxyStats { task_id: String, stats: ProxyStat },
     /// libmpv 播放状态快照（P3；payload 与 packages/shared 的 MpvState 同构）
     MpvState { state: serde_json::Value },
+    /// P61 局域网事件：method = 通知名（lan.status.changed / lan.pair.incoming / lan.history.updated ...）
+    Lan { method: String, params: serde_json::Value },
+}
+
+/// P63：Peer 取片命中结果（携带客户端实测的取片网络耗时）
+#[derive(Debug, Clone)]
+pub struct PeerSegmentResult {
+    pub bytes: Vec<u8>,
+    /// 单次成功取片的网络耗时（毫秒，至少 1）
+    pub latency_ms: u64,
+}
+
+/// P61 局域网 Peer 取片来源（pf-lan 客户端实现并注入；引擎不反向依赖 pf-lan）
+#[async_trait::async_trait]
+pub trait PeerSegmentSource: Send + Sync {
+    /// 按任务原始 URL + 分片序号向已配对电脑取分片；None = 未命中/不可用（调用方回退源站）
+    async fn fetch_segment(
+        &self,
+        url: &str,
+        title: Option<&str>,
+        seq: u64,
+        wait_ms: u64,
+    ) -> Option<PeerSegmentResult>;
+    /// 播放头变化（调用方已节流；实现方异步发送 hint，不阻塞）
+    fn hint_playhead(&self, url: &str, title: Option<&str>, seq: u64, total: Option<u64>);
+    /// 任务删除/结束
+    fn close_task(&self, url: &str);
+}
+
+/// P61 局域网加速统计（全局累计）
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub bytes: u64,
+    /// P63：取片延迟（毫秒，成功命中才采样；平均为 EWMA 0.8/0.2）
+    pub avg_latency_ms: u64,
+    pub last_latency_ms: u64,
 }
 
 // ---------- 存储层（SQLite + 分片文件，DESIGN §4.6 的 P1/P2/P2.5 子集） ----------
@@ -370,6 +417,11 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE tasks ADD COLUMN cache_mode_explicit INTEGER NOT NULL DEFAULT 0",
     // P33：片源自带封面。同一部影片在不同站的海报不同，是「一个视频多张缩略图」的真实来源
     "ALTER TABLE favorite_sources ADD COLUMN poster TEXT",
+    // P61 历史同步元数据
+    "ALTER TABLE play_history ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE play_history ADD COLUMN hlc TEXT",
+    "ALTER TABLE play_history ADD COLUMN origin_device TEXT",
+    "ALTER TABLE play_history ADD COLUMN deleted_at INTEGER",
 ];
 
 /// 分片缓存存储：SQLite 索引 + 幂等文件命名 `{task_id}/{seq:08}.bin`
@@ -412,6 +464,8 @@ impl CacheStore {
         for m in MIGRATIONS {
             let _ = conn.execute_batch(m);
         }
+        // P61：局域网名册 / 历史同步变更日志 / 旧历史回填
+        crate::lan_store::init(&conn).map_err(|e| format!("初始化局域网同步失败: {e}"))?;
         Ok(Self {
             conn: Mutex::new(conn),
             cache_dir,
@@ -1156,6 +1210,8 @@ pub struct TaskManager {
     keys_cache: TokioMutex<HashMap<(String, String), [u8; 16]>>,
     /// proxy 实时统计
     pstats: Mutex<HashMap<String, ProxyStat>>,
+    /// P62：代理路径 ProxyStats 事件频控（task_id → 上次推送时间）
+    proxy_push: Mutex<HashMap<String, Instant>>,
     /// 探测/解析中的任务 id（并发去重）
     probing: Mutex<HashSet<String>>,
     /// 探测/解析最终失败的错误（id → 错误消息）。探测被去重时，
@@ -1179,6 +1235,9 @@ pub struct TaskManager {
     prefetch_schedule: TokioMutex<()>,
     /// P46 预缓存是定时循环驱动的，没有 RPC 的 proxy 入参 —— 启动时注入一份
     proxy_slot: Mutex<Option<ProxyInfo>>,
+    /// P61 局域网 Peer 取片来源（手机端由 pf-lan 注入；桌面未配对时为 None）
+    peer: Mutex<Option<Arc<dyn PeerSegmentSource>>>,
+    peer_stats: Mutex<PeerStats>,
 }
 
 // ---------- 网络出口（设置项 network.proxy） ----------
@@ -1285,6 +1344,51 @@ const WINDOW_WAIT_MS: u64 = 400;
 
 /// IDM 窃取门槛：在途块剩余 ≥4 片（16MiB）才值得对半分接管
 const IDM_STEAL_MIN: u64 = 4;
+/// P61-D：precache 有播放头锚点时，认领小块上限（让多个 worker 都贴近播放头顺序补齐）
+const FOCUS_CLAIM_SEGS: u64 = 24;
+/// P61-D：播放头跳变超过该分片数视为 seek/起播落点，需要重排既有认领块（围绕新锚点）
+const SEEK_REBALANCE_SEGS: u64 = 24;
+
+/// P61-D：认领块切分点。无锚点沿用 P59 对半分（全量预取吞吐最大化）；
+/// precache 且已有播放头锚点时限制首块长度，使空闲 worker 依次认领
+/// [anchor, anchor+24)、[anchor+24, anchor+48)…，快速填满播放头前沿。
+fn claim_split_mid(a: u64, b: u64, anchor: Option<u64>, mode: CacheMode) -> u64 {
+    if b <= a {
+        return b;
+    }
+    if b - a == 1 {
+        return b;
+    }
+    let half = a + (b - a + 1) / 2;
+    if anchor.is_some() && mode == CacheMode::Precache {
+        a + ((b - a + 1) / 2).min(FOCUS_CLAIM_SEGS)
+    } else {
+        half
+    }
+}
+
+/// P61-D：播放头锚点状态（代际用于让旧认领块在起播/seek 后主动归还重排）。
+#[derive(Default)]
+struct AnchorState {
+    last: Option<u64>,
+    gen: u64,
+}
+
+fn sync_anchor_state(state: &mut AnchorState, anchor: Option<u64>, mode: CacheMode) -> (Option<u64>, u64) {
+    if mode == CacheMode::Precache {
+        if let Some(a) = anchor {
+            let jump = match state.last {
+                None => true,
+                Some(prev) => a.abs_diff(prev) > SEEK_REBALANCE_SEGS,
+            };
+            if jump {
+                state.gen = state.gen.wrapping_add(1);
+            }
+            state.last = Some(a);
+        }
+    }
+    (anchor, state.gen)
+}
 
 /// P6 IDM 动态分段认领块（DESIGN §4.2，仅 MP4 任务）：
 /// worker 认领一段连续 seq（块）后原子游标逐片取件；空闲 worker 可把
@@ -1296,13 +1400,16 @@ struct Claim {
     next: AtomicU64,
     /// 本 worker 负责终点（不含；被窃取后前移）
     stop_at: AtomicU64,
+    /// P61-D：创建该块时的播放头代际；代际变化说明起播/seek 需要重排
+    gen: u64,
 }
 
 impl Claim {
-    fn new(next: u64, stop_at: u64) -> Arc<Self> {
+    fn new(next: u64, stop_at: u64, gen: u64) -> Arc<Self> {
         Arc::new(Self {
             next: AtomicU64::new(next),
             stop_at: AtomicU64::new(stop_at),
+            gen,
         })
     }
 
@@ -1389,7 +1496,7 @@ fn claim_range(
 
 /// IDM 空闲窃取：把剩余量最大的在途块的剩余段对半分，返回接管后半段的
 /// 新认领块（原块 stop_at 前移至切分点）。剩余 < min_rem 不切分。
-fn try_steal_claim(claims: &[Arc<Claim>], min_rem: u64) -> Option<Arc<Claim>> {
+fn try_steal_claim(claims: &[Arc<Claim>], min_rem: u64, gen: u64) -> Option<Arc<Claim>> {
     let mut best: Option<(u64, usize)> = None; // (remaining, idx)
     for (i, c) in claims.iter().enumerate() {
         let rem = c.remaining();
@@ -1401,7 +1508,7 @@ fn try_steal_claim(claims: &[Arc<Claim>], min_rem: u64) -> Option<Arc<Claim>> {
     let c = &claims[i];
     let mid = c.next.load(Ordering::Relaxed) + c.remaining() / 2;
     let stop = c.stop_at.swap(mid, Ordering::Relaxed);
-    Some(Claim::new(mid, stop))
+    Some(Claim::new(mid, stop, gen))
 }
 
 /// P59 自适应并发上限（AIMD）：源站限连接/风控导致分片失败时上限减半，
@@ -2039,6 +2146,7 @@ impl TaskManager {
             playheads: TokioMutex::new(BTreeMap::new()),
             keys_cache: TokioMutex::new(HashMap::new()),
             pstats: Mutex::new(HashMap::new()),
+            proxy_push: Mutex::new(HashMap::new()),
             probing: Mutex::new(HashSet::new()),
             probe_errors: TokioMutex::new(HashMap::new()),
             playback: TokioMutex::new(PlaybackSelection::default()),
@@ -2052,7 +2160,70 @@ impl TaskManager {
             prefetch_inflight: TokioMutex::new(HashSet::new()),
             prefetch_schedule: TokioMutex::new(()),
             proxy_slot: Mutex::new(None),
+            peer: Mutex::new(None),
+            peer_stats: Mutex::new(PeerStats::default()),
         }
+    }
+
+    /// P61 注入/清空局域网 Peer 取片来源
+    pub fn set_peer_source(&self, source: Option<Arc<dyn PeerSegmentSource>>) {
+        *self.peer.lock().unwrap_or_else(|p| p.into_inner()) = source;
+    }
+
+    pub fn peer_stats(&self) -> PeerStats {
+        *self.peer_stats.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn record_peer_hit(&self, bytes: usize, latency_ms: u64) {
+        let mut s = self.peer_stats.lock().unwrap_or_else(|p| p.into_inner());
+        let prev_hits = s.hits;
+        s.hits += 1;
+        s.bytes += bytes as u64;
+        s.last_latency_ms = latency_ms;
+        s.avg_latency_ms = if prev_hits == 0 {
+            latency_ms
+        } else {
+            (s.avg_latency_ms * 4 + latency_ms + 2) / 5
+        };
+    }
+
+    fn record_peer_miss(&self) {
+        let mut s = self.peer_stats.lock().unwrap_or_else(|p| p.into_inner());
+        s.misses += 1;
+    }
+
+    /// P61 局域网取片：命中返回明文分片（与源站解密后的口径一致），任何异常都回退 None
+    async fn peer_fetch_segment(&self, task_id: &str, seg: &Segment, wait_ms: u64) -> Option<Vec<u8>> {
+        let peer = self.peer.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+        let (url, title) = {
+            let tasks = self.tasks.lock().await;
+            let task = tasks.get(task_id)?;
+            (task.url.clone(), task.title.clone())
+        };
+        let live = {
+            let media = self.media.lock().await;
+            media.get(task_id).map(|ss| ss.primary.live).unwrap_or(false)
+        };
+        if live {
+            return None;
+        }
+        let hit = peer.fetch_segment(&url, title.as_deref(), seg.seq, wait_ms).await?;
+        let latency_ms = hit.latency_ms;
+        let bytes = hit.bytes;
+        if bytes.is_empty() {
+            self.record_peer_miss();
+            return None;
+        }
+        // MP4 块按本机 MediaIR 的 byterange 长度校验，避免镜像字节错位
+        if let Some((_, len)) = seg.byterange {
+            if bytes.len() as u64 != len {
+                self.record_peer_miss();
+                return None;
+            }
+        }
+        self.record_peer_hit(bytes.len(), latency_ms);
+        self.stat_peer_hit(task_id, bytes.len(), latency_ms);
+        Some(bytes)
     }
 
     /// P46：启动时注入代理信息（预缓存循环建任务要用它拼 playUrl）
@@ -2769,11 +2940,14 @@ impl TaskManager {
             inflight: Mutex<HashSet<u64>>,
             /// P59 IDM 认领块（HLS / MP4 共用）：空闲 worker 窃取的候选
             claims: Mutex<Vec<Arc<Claim>>>,
+            /// P61-D：播放头锚点代际（起播/seek 时重排旧认领块到新锚点附近）
+            anchor_state: Mutex<AnchorState>,
         }
         let sched = Arc::new(Sched {
             todo: Mutex::new(todo),
             inflight: Mutex::new(HashSet::new()),
             claims: Mutex::new(Vec::new()),
+            anchor_state: Mutex::new(AnchorState::default()),
         });
         if sched.todo.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
             self.finish_job(&task_id, job_start, stop.clone()).await;
@@ -2835,6 +3009,14 @@ impl TaskManager {
                     let pick = {
                         let anchor = this.playheads.lock().await.get(&task_id).copied();
                         let mode = mode_for_job(this.cache_mode_of(&task_id).await);
+                        // P61-D：起播/seek 使播放头大幅跳变时递增代际，旧认领块会在处理循环里归还未下完片
+                        let (anchor, gen) = {
+                            let mut st = sched
+                                .anchor_state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            sync_anchor_state(&mut st, anchor, mode)
+                        };
                         // P59 有效并发 = 自适应上限（按分片成败收放），让路时再压到槽位
                         let slots = this
                             .prefetch_slots
@@ -2858,12 +3040,12 @@ impl TaskManager {
                         if at_cap {
                             Pick::Wait
                         } else if let Some((a, b)) = claim_range(&todo, anchor, mode, live) {
-                            let mid = if b - a > 1 { a + (b - a + 1) / 2 } else { b };
+                            let mid = claim_split_mid(a, b, anchor, mode);
                             for s in a..mid {
                                 todo.remove(&s);
                                 inflight.insert(s);
                             }
-                            let c = Claim::new(a, mid);
+                            let c = Claim::new(a, mid, gen);
                             sched
                                 .claims
                                 .lock()
@@ -2876,6 +3058,7 @@ impl TaskManager {
                             match try_steal_claim(
                                 &sched.claims.lock().unwrap_or_else(|p| p.into_inner()),
                                 IDM_STEAL_MIN,
+                                gen,
                             ) {
                                 Some(c) => Pick::Claim(c),
                                 None => Pick::Wait,
@@ -2890,13 +3073,21 @@ impl TaskManager {
                             loop {
                                 let Some(seq) = c.take_next() else { break };
                                 if !stop.running() { break; }
-                                let (anchor, mode) = {
+                                let (anchor, mode, gen) = {
                                     let a = this.playheads.lock().await.get(&task_id).copied();
                                     let m = mode_for_job(this.cache_mode_of(&task_id).await);
-                                    (a, m)
+                                    let mut st = sched
+                                        .anchor_state
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    let (a, g) = sync_anchor_state(&mut st, a, m);
+                                    (a, m, g)
                                 };
-                                if !in_schedule_window(seq, anchor, mode, live) {
-                                    // 出窗：本块剩余片（含当前）归还 todo，随窗口重排再认领
+                                let stale = mode == CacheMode::Precache
+                                    && anchor.is_some()
+                                    && c.gen != gen;
+                                if stale || !in_schedule_window(seq, anchor, mode, live) {
+                                    // 出窗 / 播放头跳变：本块剩余片（含当前）归还 todo，随锚点重排再认领
                                     let stop_at = c.stop_at.load(Ordering::Relaxed);
                                     let mut todo =
                                         sched.todo.lock().unwrap_or_else(|p| p.into_inner());
@@ -3350,6 +3541,7 @@ impl TaskManager {
     /// 级联删库行（tasks/sources/segments）→ 移除全部内存态，返回释放字节。
     pub async fn delete_task(self: &Arc<Self>, task_id: &str) -> Result<u64, String> {
         let one = task_id.to_string();
+        let url_before = self.tasks.lock().await.get(task_id).map(|t| t.url.clone());
         let (deleted, freed, failed) = self.delete_tasks(std::slice::from_ref(&one)).await;
         if deleted == 0 {
             return Err(failed
@@ -3357,6 +3549,12 @@ impl TaskManager {
                 .next()
                 .map(|(_, e)| e)
                 .unwrap_or_else(|| "任务不存在".into()));
+        }
+        if let (Some(url), Some(peer)) = (
+            url_before,
+            self.peer.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+        ) {
+            peer.close_task(&url);
         }
         Ok(freed)
     }
@@ -3741,6 +3939,11 @@ impl TaskManager {
             .get(task_id)
             .map(|t| t.protocol == pf_parser::Protocol::Mp4)
             .unwrap_or(false);
+        // P61：局域网 Peer 优先（后台预取可多等一会），命中即视为明文落盘，不走源站/二次解密
+        if let Some(plain) = self.peer_fetch_segment(task_id, seg, 3000).await {
+            self.store_segment(task_id, seg.seq, &plain, tag)?;
+            return Ok(plain.len() as u64);
+        }
         loop {
             let idx = {
                 let hs = self.healths.lock().await;
@@ -3825,6 +4028,10 @@ impl TaskManager {
                 .cloned()
                 .ok_or("segment not found")?
         };
+        // P61：局域网 Peer 优先（当前播放片最长等 600ms），未命中回退现有源站链路
+        if let Some(plain) = self.peer_fetch_segment(task_id, &seg, 600).await {
+            return Ok(plain);
+        }
         let mut exclude: Vec<usize> = Vec::new();
         let mut same_tried = 0usize;
         let mut last_idx = usize::MAX;
@@ -3956,6 +4163,27 @@ impl TaskManager {
         });
     }
 
+    /// P62：代理路径（在线播放 / 纯代理取片）的统计推送——
+    /// worker ticker 只在下载任务运行时推送，online 模式没有 worker，
+    /// 由 pf-proxy 在每次命中/回源后调用本方法，按任务 300ms 频控推送事件。
+    pub fn push_proxy_stats_throttled(&self, task_id: &str) {
+        let now = Instant::now();
+        {
+            let mut m = self.proxy_push.lock().unwrap_or_else(|p| p.into_inner());
+            if m
+                .get(task_id)
+                .is_some_and(|t| now.duration_since(*t) < Duration::from_millis(300))
+            {
+                return;
+            }
+            if m.len() > 128 {
+                m.clear();
+            }
+            m.insert(task_id.to_string(), now);
+        }
+        self.push_proxy_stats(task_id);
+    }
+
     // ---------- 播放头与 proxy 统计（pf-proxy 调用） ----------
 
     /// 播放头锚点更新（proxy /seg 请求驱动）：跳跃 >2 片视为 seek；
@@ -3983,6 +4211,28 @@ impl TaskManager {
         if due {
             self.store.touch_played(task_id, now_ms() as i64);
         }
+        // P61：把播放头传给已配对电脑，驱动其预取窗口跟随手机进度
+        let peer_opt = self.peer.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(peer) = peer_opt {
+            let (url, title) = {
+                let tasks = self.tasks.lock().await;
+                match tasks.get(task_id) {
+                    Some(t) => (t.url.clone(), t.title.clone()),
+                    None => return,
+                }
+            };
+            let total = {
+                let media = self.media.lock().await;
+                media.get(task_id).map(|ss| {
+                    (ss.primary.live, ss.primary.tracks.first().map(|t| t.segments.len() as u64))
+                })
+            };
+            if let Some((live, total)) = total {
+                if !live {
+                    peer.hint_playhead(&url, title.as_deref(), seq, total);
+                }
+            }
+        }
     }
 
     pub fn stat_proxy_hit(&self, task_id: &str, bytes: usize) {
@@ -3997,6 +4247,21 @@ impl TaskManager {
         let s = m.entry(task_id.to_string()).or_default();
         s.origin_fetches += 1;
         s.bytes_served += bytes as u64;
+    }
+
+    /// P62：每任务累计局域网 Peer 命中（不含全局总量，由 record_peer_hit 负责）
+    fn stat_peer_hit(&self, task_id: &str, bytes: usize, latency_ms: u64) {
+        let mut m = self.pstats.lock().unwrap_or_else(|p| p.into_inner());
+        let s = m.entry(task_id.to_string()).or_default();
+        let prev_hits = s.peer_hits;
+        s.peer_hits += 1;
+        s.peer_bytes += bytes as u64;
+        s.peer_last_latency_ms = latency_ms;
+        s.peer_avg_latency_ms = if prev_hits == 0 {
+            latency_ms
+        } else {
+            (s.peer_avg_latency_ms * 4 + latency_ms + 2) / 5
+        };
     }
 
     pub fn proxy_stat(&self, task_id: &str) -> ProxyStat {
@@ -4467,6 +4732,112 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    struct MockPeer {
+        payload: Vec<u8>,
+        latency_ms: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl PeerSegmentSource for MockPeer {
+        async fn fetch_segment(
+            &self,
+            _url: &str,
+            _title: Option<&str>,
+            _seq: u64,
+            _wait_ms: u64,
+        ) -> Option<PeerSegmentResult> {
+            Some(PeerSegmentResult {
+                bytes: self.payload.clone(),
+                latency_ms: self.latency_ms,
+            })
+        }
+        fn hint_playhead(&self, _url: &str, _title: Option<&str>, _seq: u64, _total: Option<u64>) {}
+        fn close_task(&self, _url: &str) {}
+    }
+
+    #[test]
+    fn proxy_stats_event_emitted_and_throttled() {
+        let (store, dir) = temp_store("proxypush");
+        let tm = TaskManager::new(store);
+        let mut rx = tm.subscribe();
+        tm.stat_proxy_hit("t1", 100);
+        tm.push_proxy_stats_throttled("t1");
+        match rx.try_recv() {
+            Ok(EngineEvent::ProxyStats { task_id, stats }) => {
+                assert_eq!(task_id, "t1");
+                assert_eq!(stats.cache_hits, 1);
+                assert_eq!(stats.bytes_served, 100);
+            }
+            other => panic!("应收到 ProxyStats 事件，实际: {}", matches!(other, Ok(_))),
+        }
+        // 同一任务 300ms 内再次推送被频控
+        tm.stat_proxy_hit("t1", 100);
+        tm.push_proxy_stats_throttled("t1");
+        assert!(rx.try_recv().is_err());
+        // 其它任务不受影响
+        tm.push_proxy_stats_throttled("t2");
+        assert!(matches!(rx.try_recv(), Ok(EngineEvent::ProxyStats { .. })));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn peer_hit_accumulates_per_task_proxy_stats() {
+        let (store, dir) = temp_store("peerstat");
+        let tm = TaskManager::new(store);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let task = Task {
+                id: "t1".into(),
+                url: "https://a.com/p.m3u8".into(),
+                protocol: Protocol::Hls,
+                title: Some("测试".into()),
+                series: None,
+                status: TaskStatus::Ready,
+                created_at: iso_now(),
+                play_url: None,
+                master_url: None,
+                cache_mode: CacheMode::Stream,
+                retain_until: None,
+                seg_done: None,
+                seg_total: None,
+                bytes_done: None,
+                speed_bps: None,
+                playhead_seq: None,
+            };
+            tm.tasks.lock().await.insert("t1".into(), task);
+            tm.media.lock().await.insert(
+                "t1".into(),
+                SourceSet {
+                    primary: ir(vec![seg(0, 4.0, "u")], 4.0),
+                    mirrors: Vec::new(),
+                },
+            );
+            tm.set_peer_source(Some(Arc::new(MockPeer { payload: vec![9u8; 128], latency_ms: 42 })));
+            let s = seg(0, 4.0, "u");
+            let got = tm.peer_fetch_segment("t1", &s, 600).await;
+            assert_eq!(got.as_ref().map(|b| b.len()), Some(128));
+            let ps = tm.proxy_stat("t1");
+            assert_eq!((ps.peer_hits, ps.peer_bytes), (1, 128));
+            assert_eq!((ps.peer_last_latency_ms, ps.peer_avg_latency_ms), (42, 42));
+            let global = tm.peer_stats();
+            assert_eq!((global.hits, global.bytes), (1, 128));
+            assert_eq!((global.last_latency_ms, global.avg_latency_ms), (42, 42));
+            // 第二次命中延迟样本：EWMA = (42*4 + 62 + 2) / 5 = 46
+            tm.set_peer_source(Some(Arc::new(MockPeer { payload: vec![9u8; 128], latency_ms: 62 })));
+            assert!(tm.peer_fetch_segment("t1", &s, 600).await.is_some());
+            let ps = tm.proxy_stat("t1");
+            assert_eq!((ps.peer_last_latency_ms, ps.peer_avg_latency_ms), (62, 46));
+            assert_eq!(tm.peer_stats().avg_latency_ms, 46);
+            // 无来源时不计入任何统计，ProxyStat 默认零值
+            tm.set_peer_source(None);
+            assert!(tm.peer_fetch_segment("t1", &s, 600).await.is_none());
+            let ps = tm.proxy_stat("t1");
+            assert_eq!((ps.peer_hits, ps.peer_bytes), (2, 256));
+        });
+        rt.shutdown_timeout(Duration::from_secs(1));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn iv_defaults_to_media_seq() {
         // 分片 seq=5 且 KEY 无 IV → IV = 5（big-endian）
@@ -4567,17 +4938,48 @@ mod tests {
         assert_eq!(claim_range(&todo, None, CacheMode::Precache, false), Some((0, 3)));
     }
 
+    /// P61-D：precache 有播放头锚点时认领块按小块切开，让多个 worker 都贴近播放头；
+    /// 无锚点/stream 保持 P59 对半分。
+    #[test]
+    fn focus_claim_split_and_anchor_generation() {
+        // 无锚点：沿用对半分
+        assert_eq!(claim_split_mid(70, 1053, None, CacheMode::Precache), 70 + (983 + 1) / 2);
+        // 有锚点 + precache：限制首块 24 片
+        assert_eq!(claim_split_mid(70, 1053, Some(70), CacheMode::Precache), 94);
+        // 剩余不足 24 片：仍按对半分（切分点不超过块长度）
+        assert_eq!(claim_split_mid(70, 80, Some(70), CacheMode::Precache), 75);
+        // 单片
+        assert_eq!(claim_split_mid(70, 71, Some(70), CacheMode::Precache), 71);
+        // stream 模式仍对半分
+        assert_eq!(claim_split_mid(93, 115, Some(100), CacheMode::Stream), 93 + 23 / 2);
+
+        // 代际：首锚点触发一次；平滑推进不触发；seek 跳变触发
+        let mut st = AnchorState::default();
+        let (_, g0) = sync_anchor_state(&mut st, None, CacheMode::Precache);
+        assert_eq!(g0, 0);
+        let (a, g1) = sync_anchor_state(&mut st, Some(70), CacheMode::Precache);
+        assert_eq!((a, g1), (Some(70), 1));
+        let (_, g2) = sync_anchor_state(&mut st, Some(75), CacheMode::Precache);
+        assert_eq!(g2, 1);
+        let (_, g3) = sync_anchor_state(&mut st, Some(120), CacheMode::Precache);
+        assert_eq!(g3, 2);
+        // stream 模式不依赖代际重排（窗口自身会归还出窗分片）
+        let (_, g4) = sync_anchor_state(&mut st, Some(500), CacheMode::Stream);
+        assert_eq!(g4, 2);
+    }
+
     /// IDM 认领块：CAS 游标逐片取件 + 空闲窃取对半分接管
     #[test]
     fn idm_claim_and_steal() {
-        let c = Claim::new(10, 20);
+        let c = Claim::new(10, 20, 7);
         assert_eq!(c.take_next(), Some(10));
         assert_eq!(c.take_next(), Some(11));
         assert_eq!(c.remaining(), 8);
         // 窃取：剩余 8 ≥ 4 → 对半分，原块 [12, 16)，新块 [16, 20)
-        let stolen = try_steal_claim(std::slice::from_ref(&c), IDM_STEAL_MIN).unwrap();
+        let stolen = try_steal_claim(std::slice::from_ref(&c), IDM_STEAL_MIN, 7).unwrap();
         assert_eq!(c.stop_at.load(Ordering::Relaxed), 16);
         assert_eq!(c.remaining(), 4);
+        assert_eq!(stolen.gen, 7);
         assert_eq!(stolen.take_next(), Some(16));
         // 原块耗尽
         assert_eq!(c.take_next(), Some(12));
@@ -4589,8 +4991,8 @@ mod tests {
         let got: Vec<u64> = std::iter::from_fn(|| stolen.take_next()).collect();
         assert_eq!(got, vec![17, 18, 19]);
         // 剩余不足不窃取
-        let small = Claim::new(0, 3);
-        assert!(try_steal_claim(std::slice::from_ref(&small), IDM_STEAL_MIN).is_none());
+        let small = Claim::new(0, 3, 0);
+        assert!(try_steal_claim(std::slice::from_ref(&small), IDM_STEAL_MIN, 0).is_none());
     }
 
     #[test]

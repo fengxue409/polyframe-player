@@ -1,4 +1,4 @@
-# PolyFrame Player
+# PolyFrame Player（聚影播放器）
 
 Windows 桌面端视频播放器：**多源镜像聚合 + 自动分片 + 多线程并行加载 + 边下边播**。
 

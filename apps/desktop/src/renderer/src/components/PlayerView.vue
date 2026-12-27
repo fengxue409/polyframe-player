@@ -2585,6 +2585,12 @@ function fmtBytes(b: number): string {
   if (b >= 1024) return `${Math.round(b / 1024)} KB/s`
   return `${Math.round(b)} B/s`
 }
+function fmtTraffic(b: number): string {
+  if (b >= 1073741824) return `${(b / 1073741824).toFixed(2)} GB`
+  if (b >= 1048576) return `${(b / 1048576).toFixed(1)} MB`
+  if (b >= 1024) return `${Math.round(b / 1024)} KB`
+  return `${b} B`
+}
 function pct(x: number): string {
   return `${Math.round(x * 100)}%`
 }
@@ -3482,6 +3488,15 @@ function pct(x: number): string {
               <div v-if="store.proxyStats" class="kv pstat">
                 <span class="k">代理命中 / 回源</span>
                 <span class="mono">{{ store.proxyStats.cacheHits }} / {{ store.proxyStats.originFetches }}</span>
+              </div>
+              <div v-if="store.proxyStats?.peerBytes" class="kv pstat">
+                <span class="k">局域网加速</span>
+                <span class="mono">
+                  {{ store.proxyStats.peerHits }} 次 · {{ fmtTraffic(store.proxyStats.peerBytes) }}
+                  <template v-if="store.proxyStats.peerAvgLatencyMs">
+                    · 平均 {{ store.proxyStats.peerAvgLatencyMs }} ms
+                  </template>
+                </span>
               </div>
             </template>
             <p v-else class="dim empty-hint">创建任务后显示各源健康度（EWMA / 熔断状态）</p>

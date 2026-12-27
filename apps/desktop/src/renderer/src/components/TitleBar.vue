@@ -58,7 +58,7 @@ function close(): void {
 <template>
   <header class="title-bar" data-tauri-drag-region @dblclick="toggleMaximize">
     <img class="tb-mark" :src="brandMark" alt="" draggable="false" data-tauri-drag-region />
-    <span class="tb-title" data-tauri-drag-region>PolyFrame Player</span>
+    <span class="tb-title" data-tauri-drag-region>聚影播放器</span>
     <div v-if="desktop" class="tb-controls" @dblclick.stop>
       <button class="tb-btn" type="button" title="最小化" aria-label="最小化" @click="minimize">
         <span class="glyph glyph-min" aria-hidden="true"></span>

@@ -1,6 +1,6 @@
 /** 独立小窗协议：主窗口 ↔ 小窗（都经 Tauri 事件，不走内核 RPC）。 */
 
-export type MiniEngine = 'hls' | 'mpv'
+export type MiniEngine = 'hls' | 'mpv' | 'exo'
 
 /** 视频区在**小窗客户区**内的物理像素矩形（mpv.move 坐标系） */
 export interface MiniRect {

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+      本应用是多源视频播放器：
+      - 内核本地代理走 127.0.0.1 明文；
+      - 解析/嗅探得到的直链与部分源站仍为 http（与桌面端一致），
+        ExoPlayer / WebView 均需要能直接访问，因此放行明文 HTTP。
+    -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

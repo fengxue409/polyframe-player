@@ -15,7 +15,7 @@
       {
         "label": "main",
         "create": false,
-        "title": "PolyFrame Player",
+        "title": "聚影播放器",
         "width": 1280,
         "height": 800,
         "minWidth": 720,

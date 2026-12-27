@@ -58,7 +58,7 @@ function onRingClick(): void {
 <template>
   <footer class="update-footer">
     <div class="version-row">
-      <div class="version" :title="`PolyFrame Player ${version}`">
+      <div class="version" :title="`聚影播放器 ${version}`">
         <span class="online" :class="{ connected: player.online }" role="img" :aria-label="player.statusText" :title="player.statusText"></span>
         <span class="version-text">{{ version }}</span>
       </div>

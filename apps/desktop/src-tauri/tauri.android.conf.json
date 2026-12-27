@@ -1,0 +1,17 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "create": true,
+        "title": "聚影播放器",
+        "width": 1280,
+        "height": 800,
+        "decorations": false,
+        "visible": true,
+        "backgroundColor": "#111216",
+        "additionalBrowserArgs": "--autoplay-policy=no-user-gesture-required"
+      }
+    ]
+  }
+}

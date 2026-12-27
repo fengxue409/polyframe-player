@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures_util::future::join_all;
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use pf_engine::{CacheStore, CatalogSourceRow, PlayHistoryRecord, ProxyInfo, SrcCachePolicy, TaskManager};
 use pf_parser::cms::{self, CmsVodItem};
 use pf_parser::sourcelist;
@@ -40,6 +40,13 @@ const SIMILAR_SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_sec
 /// 一次 `catalog.category` 调用内最多往后翻几页（P43 填页循环上限）。
 /// 常见情况（无筛/宽筛选）第一页就够，只有窄条件才会用满。
 const CAT_PAGE_WINDOW: u32 = 3;
+
+/// 单次 `catalog.category` 的总时间预算：弱网下 30 个源站 × 填页窗口最坏可拖到 80s+，
+/// 会超过客户端 RPC 超时。预算到点就带着已聚合到的部分结果返回（不丢已拿到的数据）。
+const CATEGORY_BUDGET: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// 单次 `catalog.search` 的总时间预算（含首批扇出与相似片名补查）。
+const SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// 收藏聚合时最多为几张卡片条目拉取详情（防收藏请求过重）
 const FAVORITE_DETAIL_CAP: usize = 3;
@@ -835,6 +842,7 @@ async fn add_similar_titles(
     sources: &[CatalogSourceRow],
     matcher: &TitleSearch,
     map: &mut std::collections::BTreeMap<String, Acc>,
+    overall_deadline: tokio::time::Instant,
 ) {
     if map.values().any(|a| matcher.rank(&a.name) == SearchMatch::Exact) {
         return;
@@ -848,7 +856,8 @@ async fn add_similar_titles(
             });
         }
     }
-    let deadline = tokio::time::Instant::now() + SIMILAR_SEARCH_BUDGET;
+    let deadline =
+        (tokio::time::Instant::now() + SIMILAR_SEARCH_BUDGET).min(overall_deadline);
     while let Ok(Some((source, result))) = tokio::time::timeout_at(deadline, pending.next()).await {
         let Ok((mut page, _)) = result else { continue };
         page.items.retain(|item| {
@@ -1195,43 +1204,52 @@ pub async fn handle(
             let pg = params.get("pg").and_then(Value::as_u64).unwrap_or(1).clamp(1, 200) as u32;
             let limit =
                 params.get("limit").and_then(Value::as_u64).unwrap_or(60).clamp(12, 120) as usize;
-            let mut results = Vec::new();
-            for chunk in sources.chunks(IMPORT_CONCURRENCY) {
-                let futs = chunk.iter().map(|s| {
-                    let api = s.api.clone();
-                    let q = q.clone();
-                    let pol = policy.clone();
-                    async move {
-                        let t0 = Instant::now();
-                        let r = search_one(store, &pol, &api, &q, pg).await;
-                        (r, t0.elapsed().as_millis() as i64)
-                    }
-                });
-                for (s, (r, ms)) in chunk.iter().zip(join_all(futs).await) {
-                    results.push((s.clone(), r, ms));
+            // 总时间预算：到点后未返回的源站按超时计，已拿到的结果照常聚合返回
+            let deadline = tokio::time::Instant::now() + SEARCH_BUDGET;
+            let jobs: Vec<(String, String, String)> = sources
+                .iter()
+                .map(|s| (s.id.clone(), s.name.clone(), s.api.clone()))
+                .collect();
+            let mut fanout = stream::iter(jobs.into_iter().map(|(sid, sname, api)| {
+                let q = q.clone();
+                let pol = policy.clone();
+                async move {
+                    let t0 = Instant::now();
+                    let r = match tokio::time::timeout_at(deadline, search_one(store, &pol, &api, &q, pg))
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err("搜索超时".to_string()),
+                    };
+                    ((sid, sname, api), r, t0.elapsed().as_millis() as i64)
                 }
+            }))
+            .buffer_unordered(IMPORT_CONCURRENCY);
+            let mut results = Vec::new();
+            while let Some(item) = fanout.next().await {
+                results.push(item);
             }
             let mut map: std::collections::BTreeMap<String, Acc> = Default::default();
             let mut failures = Vec::new();
             let mut summary = CacheSummary::default();
             let mut has_more = false;
-            for (s, r, ms) in results {
+            for ((sid, sname, api), r, ms) in results {
                 match r {
                     Ok((vp, mark)) if !vp.items.is_empty() => {
                         summary.record(mark);
-                        let _ = store.update_catalog_source(&s.id, None, None, None, Some(ms), true);
+                        let _ = store.update_catalog_source(&sid, None, None, None, Some(ms), true);
                         // 任一源站还有下一页 ⇒ 全局还有更多（多站聚合是并集）
                         if page_has_more(&vp, pg) {
                             has_more = true;
                         }
-                        accumulate(&mut map, &s.id, &s.name, &s.api, vp.items, &Filters::default());
+                        accumulate(&mut map, &sid, &sname, &api, vp.items, &Filters::default());
                     }
-                    _ => failures.push(s.name.clone()),
+                    _ => failures.push(sname),
                 }
             }
             if let Some(matcher) = &matcher {
                 if pg == 1 {
-                    add_similar_titles(store, &policy, &sources, matcher, &mut map).await;
+                    add_similar_titles(store, &policy, &sources, matcher, &mut map, deadline).await;
                 }
             }
             coalesce_catalog(&mut map);
@@ -1315,23 +1333,35 @@ pub async fn handle(
             let mut got_any = false;
             let mut pg_cur = pg;
             let mut pages_fetched = 0u32;
-            while pages_fetched < CAT_PAGE_WINDOW && map.len() < need && done.iter().any(|d| !d) {
+            // 总时间预算：到点停止继续填页 / 丢下未返回的源站，已聚合结果照常返回
+            let deadline = tokio::time::Instant::now() + CATEGORY_BUDGET;
+            while pages_fetched < CAT_PAGE_WINDOW
+                && map.len() < need
+                && done.iter().any(|d| !d)
+                && tokio::time::Instant::now() < deadline
+            {
                 let active: Vec<usize> = (0..sources.len()).filter(|i| !done[*i]).collect();
-                let mut batch = Vec::with_capacity(active.len());
-                for chunk in active.chunks(IMPORT_CONCURRENCY) {
-                    let futs = chunk.iter().map(|&i| {
+                let batch: Vec<(usize, Result<(cms::VodPage, Mark), String>, i64)> =
+                    stream::iter(active.into_iter().map(|i| {
                         let api = sources[i].api.clone();
                         let pol = policy.clone();
                         async move {
                             let t0 = Instant::now();
-                            let r = fetch_cms_page(store, &pol, &api, pg_cur, hours).await;
-                            (r, t0.elapsed().as_millis() as i64)
+                            let r = match tokio::time::timeout_at(
+                                deadline,
+                                fetch_cms_page(store, &pol, &api, pg_cur, hours),
+                            )
+                            .await
+                            {
+                                Ok(r) => r,
+                                Err(_) => Err("请求超时".to_string()),
+                            };
+                            (i, r, t0.elapsed().as_millis() as i64)
                         }
-                    });
-                    for (&i, (r, ms)) in chunk.iter().zip(join_all(futs).await) {
-                        batch.push((i, r, ms));
-                    }
-                }
+                    }))
+                    .buffer_unordered(IMPORT_CONCURRENCY)
+                    .collect::<Vec<_>>()
+                    .await;
                 for (i, r, ms) in batch {
                     let s = &sources[i];
                     match r {
@@ -1405,7 +1435,12 @@ pub async fn handle(
                 // 加权排序 score = source_count + min(popularity/10, 20)；未命中/无 Key 纯站数排序。
                 if let Some(key) = store.setting_get(SET_TMDB_KEY).filter(|k| !k.is_empty()) {
                     let candidate_n = cards.len().min(30);
-                    enrich_hot_cards(store, &policy, &key, &mut cards[..candidate_n]).await;
+                    // 预算内能补多少算多少（已写入的人气保留），到点直接用现有数据排序返回
+                    let _ = tokio::time::timeout_at(
+                        deadline,
+                        enrich_hot_cards(store, &policy, &key, &mut cards[..candidate_n]),
+                    )
+                    .await;
                     cards.sort_by(|a, b| {
                         let sa = a.source_count as f64 + a.tmdb.and_then(|t| t.popularity).map(|p| (p / 10.0).min(20.0)).unwrap_or(0.0);
                         let sb = b.source_count as f64 + b.tmdb.and_then(|t| t.popularity).map(|p| (p / 10.0).min(20.0)).unwrap_or(0.0);

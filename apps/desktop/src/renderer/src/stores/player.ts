@@ -15,9 +15,10 @@ import {
   type SourceStat,
   type Task
 } from '@polyframe/shared'
-import type { CoreStatusPayload } from '@/types'
+import type { CoreStatusPayload, ExoState } from '@/types'
 import type { MiniAction, MiniInit, MiniRect } from '../mini/protocol'
 import { useCatalogStore } from './catalog'
+import { emitLanEvent } from './lanBus'
 
 /** P1 默认测试源（Apple bipbop：CORS 开放、大陆可达，见 DESIGN.md §6） */
 export const DEFAULT_TEST_URL =
@@ -126,6 +127,10 @@ let mediaAttempt = 0
 let mpvLoadAttempt = -1
 let mpvPreviousLoadId = 0
 let mpvPlaybackUrl = ''
+// P60 Android：ExoPlayer 与 mpv 同构的「当前装载」哨兵（loadId/seekId 来自原生状态泵）
+let exoLoadAttempt = -1
+let exoPreviousLoadId = 0
+let exoPlaybackUrl = ''
 let playbackStartAttempt = -1
 let savedPlaybackRequest = 0
 /** 独立小窗的初始化数据：小窗页面 ready 后下发一次 */
@@ -216,8 +221,11 @@ export const usePlayerStore = defineStore('player', {
     /** 最近一次起播的任务快照（playSeq 变化时由 PlayerView 消费） */
     lastPlay: null as null | { taskId: string; url: string; title: string; at: number },
     // ---- P3 libmpv 双内核 ----
-    /** 播放内核：hls（页内 MSE）/ mpv（libmpv 子窗口） */
-    engine: 'hls' as 'hls' | 'mpv',
+    /** 播放内核：hls（页内 MSE）/ mpv（libmpv 子窗口）/ exo（Android Media3 ExoPlayer） */
+    engine: 'hls' as 'hls' | 'mpv' | 'exo',
+    /** P60 Android：原生 ExoPlayer 状态泵（250ms 一次） */
+    exoState: null as ExoState | null,
+    exoReady: false,
     /** DLL 可用性（null = 未探测） */
     mpvAvailable: null as boolean | null,
     mpvDllPath: '',
@@ -304,6 +312,12 @@ export const usePlayerStore = defineStore('player', {
       }
       if (!api) return // 浏览器模式：仅本地直连播放可用
 
+      // P60 Android：默认 ExoPlayer（硬解 + 原生表面），可手动切回 hls.js 兜底
+      if (__PLATFORM__ === 'android') {
+        this.engine = localStorage.getItem('pf.engine.android') === 'hls' ? 'hls' : 'exo'
+        api.onExoState?.((state) => this.handleExoState(state))
+      }
+
       api.onStatus((st) => this.applyStatus(st as CoreStatusPayload))
       api.onEvent((ev) => this.handleEvent(ev as RpcNotification))
 
@@ -328,6 +342,16 @@ export const usePlayerStore = defineStore('player', {
       // （见 pf-engine restore_from_db），而此刻没有播放、也没有手动启动 →
       // 按策略它们都该是「已暂停」。这条同时兜住「重启后自动恢复下载」。
       if (st.status === 'online' && !wasOnline) void this.reconcileDownloads()
+    },
+
+    /** P60 Android：原播放器状态泵 → store + 观看区间采样 */
+    handleExoState(state: ExoState) {
+      this.exoState = state
+      this.exoReady = true
+      if (state.error) {
+        this.playerError = state.error
+      }
+      this.observeExoWatchProgress(state)
     },
 
     handleEvent(ev: RpcNotification) {
@@ -372,6 +396,20 @@ export const usePlayerStore = defineStore('player', {
           const p = ev.params as { taskId: string; stats: ProxyStat }
           if (!this.sourceTaskId || this.sourceTaskId === p.taskId) {
             this.proxyStats = p.stats
+          }
+          break
+        }
+        case RpcEvent.LanStatusChanged:
+        case RpcEvent.LanPairIncoming:
+        case RpcEvent.LanHistoryUpdated: {
+          // P61：局域网通知转发给 lan store / 历史刷新（历史 store 用动态导入避免静态循环依赖）
+          emitLanEvent(ev.method, ev.params)
+          if (ev.method === RpcEvent.LanHistoryUpdated) {
+            void import('./history').then(({ useHistoryStore }) => {
+              void useHistoryStore()
+                .refresh()
+                .catch(() => {})
+            })
           }
           break
         }
@@ -438,6 +476,9 @@ export const usePlayerStore = defineStore('player', {
       if (memorize) this.saveUiPrefs()
       if (this.engine === 'mpv' && this.mpvReady) {
         await this.rpc(RpcMethod.MpvSet, { name: 'speed', value: String(r) }).catch(() => {})
+      }
+      if (this.engine === 'exo' && this.exoReady) {
+        await window.polyframe?.exoSetSpeed?.(r).catch(() => {})
       }
     },
 
@@ -821,7 +862,7 @@ export const usePlayerStore = defineStore('player', {
     },
 
     /** 切换播放内核（停止当前播放后生效） */
-    async switchEngine(engine: 'hls' | 'mpv', video?: HTMLVideoElement) {
+    async switchEngine(engine: 'hls' | 'mpv' | 'exo', video?: HTMLVideoElement, persist = true) {
       if (engine === this.engine) return
       if (this.miniActive) await this.exitMini({ restore: false })
       if (engine === 'mpv') {
@@ -838,7 +879,90 @@ export const usePlayerStore = defineStore('player', {
       if (this.engine === 'mpv') await this.mpvPushSurface(false)
       this.stop(video)
       this.engine = engine
-      this.pushLog('info', `播放内核切换 → ${engine === 'mpv' ? 'libmpv' : 'hls.js'}`)
+      // 只有用户手动切换才记住偏好；编码失败自动回退不改变默认内核
+      if (__PLATFORM__ === 'android' && persist) localStorage.setItem('pf.engine.android', engine === 'hls' ? 'hls' : 'exo')
+      this.pushLog('info', `播放内核切换 → ${engine === 'mpv' ? 'libmpv' : engine === 'exo' ? 'ExoPlayer' : 'hls.js'}`)
+    },
+
+    // ---- P60 Android：Media3 ExoPlayer 控制面 ----
+
+    /** Exo 播放（与 play() 的 hls/mpv 分支同构：起播打点、观看区间、下载槽接管） */
+    async playExo(url: string, startAt = 0): Promise<void> {
+      this.flushWatchProgress()
+      watchSession = undefined
+      const attempt = ++mediaAttempt
+      this.playerError = ''
+      const src = url.trim()
+      if (!src) {
+        this.playerError = '请输入播放地址'
+        return
+      }
+      if (this.sourceTaskId && this.mode === 'desktop') {
+        watchSession = {
+          taskId: this.sourceTaskId,
+          attempt,
+          video: undefined,
+          duration: 0,
+          ranges: [],
+          sentAt: -Infinity,
+          sentRanges: ''
+        }
+      }
+      if (this.sourceTaskId && (this.playbackDownloadId !== this.sourceTaskId || stopReconcileTimer !== null)) {
+        void this.syncDownloadSlotForPlayback(this.sourceTaskId)
+      }
+      const api = window.polyframe
+      if (!api?.exoLoad) {
+        this.playerError = '当前环境不支持 ExoPlayer（缺少原生插件）'
+        this.endPlayback()
+        return
+      }
+      this.playing = false
+      exoPreviousLoadId = this.exoState?.loadId ?? 0
+      exoPlaybackUrl = src
+      try {
+        await api.exoLoad({
+          url: src,
+          startAt: startAt > 0 ? startAt : undefined,
+          title: this.lastPlay?.title || this.url
+        })
+        if (attempt !== mediaAttempt) return
+        exoLoadAttempt = attempt
+        if (this.playbackRate !== 1) {
+          await api.exoSetSpeed?.(this.playbackRate).catch(() => {})
+        }
+        this.playing = true
+        this.exoReady = true
+      } catch (e) {
+        if (attempt !== mediaAttempt) return
+        this.playerError = `ExoPlayer 播放失败：${(e as Error).message}`
+        this.endPlayback()
+      }
+    },
+
+    async exoTogglePause(): Promise<void> {
+      const s = this.exoState
+      if (!s) return
+      if (s.paused || s.eof) {
+        // 播放到结尾后再次点击播放：从 0 重新开始
+        if (s.eof || (s.duration > 0 && s.timePos >= s.duration - 0.05)) {
+          await window.polyframe?.exoSeek?.(0)
+        }
+        await window.polyframe?.exoPlay?.()
+      } else {
+        await window.polyframe?.exoPause?.()
+      }
+    },
+
+    async exoSeekTo(seconds: number): Promise<void> {
+      const s = this.exoState
+      const dur = s?.duration ?? 0
+      const target = Math.min(Math.max(0, seconds), dur > 0 ? Math.max(0, dur - 0.05) : Number.MAX_SAFE_INTEGER)
+      await window.polyframe?.exoSeek?.(target)
+    },
+
+    async exoSelectTrack(kind: 'audio' | 'video' | 'text', id: string): Promise<void> {
+      await window.polyframe?.exoSelectTrack?.(kind, id)
     },
 
     /** mpv 播放（attach + loadfile；URL 需为本地代理地址） */
@@ -1489,6 +1613,11 @@ export const usePlayerStore = defineStore('player', {
         this.mpvState = null
         this.mpvTracks = []
       }
+      // P60：ExoPlayer 停止（保留原生实例，仅清空媒体）
+      if (this.exoReady || this.exoState) {
+        void window.polyframe?.exoStop?.().catch(() => {})
+      }
+      this.exoState = null
       this.endPlayback()
     },
 
@@ -1497,6 +1626,7 @@ export const usePlayerStore = defineStore('player', {
       const taskId = this.playingTaskId
       if (this.mode !== 'desktop' || !this.online || !taskId || taskId !== this.sourceTaskId) return
       if (this.engine === 'mpv' && mpvLoadAttempt !== attempt) return
+      if (this.engine === 'exo' && exoLoadAttempt !== attempt) return
       if (playbackStartAttempt === attempt) return
       playbackStartAttempt = attempt
       void playbackSync.then(async () => {
@@ -1510,6 +1640,42 @@ export const usePlayerStore = defineStore('player', {
     isCurrentMpvPlayback(state: MpvState): boolean {
       return this.engine === 'mpv' && mpvLoadAttempt === mediaAttempt &&
         state.loadId !== mpvPreviousLoadId && state.mediaPath === mpvPlaybackUrl
+    },
+
+    isCurrentExoPlayback(state: ExoState): boolean {
+      return this.engine === 'exo' && exoLoadAttempt === mediaAttempt &&
+        state.loadId !== exoPreviousLoadId && state.loadId > 0 &&
+        (exoPlaybackUrl === '' || !!state.loadId)
+    },
+
+    /** P60 Android：Exo 状态泵 → 观看区间采样（口径与 mpv 完全一致） */
+    observeExoWatchProgress(state: ExoState): void {
+      const session = watchSession
+      if (!session || session.attempt !== mediaAttempt || session.taskId !== this.sourceTaskId || !this.playing) return
+      if (!this.isCurrentExoPlayback(state)) return
+      const duration = state.duration ?? 0
+      const position = state.timePos
+      if (position == null || !Number.isFinite(position) || !Number.isFinite(duration) || duration <= 0 || state.error) {
+        session.anchor = undefined
+        return
+      }
+      const at = performance.now()
+      const prev = session.anchor
+      session.duration = duration
+      session.anchor = state.playing && !state.paused && !state.eof ? { position, at, seekId: state.seekId } : undefined
+      if (!prev || prev.seekId !== state.seekId) {
+        if (state.eof || state.paused) this.flushWatchProgress()
+        return
+      }
+      const advanceLimit = ((at - prev.at) / 1000) * this.playbackRate + 0.4
+      const end = state.eof && duration - prev.position <= advanceLimit ? duration : position
+      if (end > prev.position && end - prev.position <= advanceLimit) {
+        const last = session.ranges.at(-1)
+        if (last && last[1] === prev.position) last[1] = end
+        else session.ranges.push([prev.position, end])
+        if (session.ranges.length > 512) session.ranges.shift()
+      }
+      this.flushWatchProgress(state.eof || state.paused)
     },
 
     observeMpvWatchProgress(state: MpvState): void {

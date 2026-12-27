@@ -1,0 +1,23 @@
+[package]
+name = "pf-lan"
+version.workspace = true
+edition.workspace = true
+description = "P61 局域网互联：设备发现/配对、观看记录同步、预缓存 Peer 加速"
+
+[dependencies]
+pf-engine = { workspace = true }
+pf-parser = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rcgen = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+uuid = { workspace = true }
+async-trait = { workspace = true }
