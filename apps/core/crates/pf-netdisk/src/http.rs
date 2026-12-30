@@ -135,7 +135,7 @@ pub(crate) async fn post_json(
 
 /// M6：限量读取响应体（Content-Length 预检 + 流式截断，16MB 上限）。
 /// 目录列表 JSON 理论上可达数 MB，16MB 足够宽裕；防恶意网关推大响应耗内存。
-async fn read_limited_text(resp: &mut reqwest::Response) -> Result<String, String> {
+pub(crate) async fn read_limited_text(resp: &mut reqwest::Response) -> Result<String, String> {
     const MAX: usize = 16 * 1024 * 1024;
     if let Some(len) = resp.content_length() {
         if len as usize > MAX {

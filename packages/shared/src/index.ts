@@ -150,6 +150,14 @@ export interface ProxyStat {
   /** P63 Peer 取片平均 / 最近延迟（毫秒，仅成功命中累计） */
   peerAvgLatencyMs?: number
   peerLastLatencyMs?: number
+  /** P68 seek 抢占取消的在途回源次数 */
+  seekPreempts?: number
+  /** P68 命中已有单飞回源（未重复回源）次数 */
+  singleFlightHits?: number
+  /** P68 最近一次流式回源首字节耗时（毫秒） */
+  streamFirstByteMs?: number
+  /** P68 部分缓存续传命中字节数累计 */
+  streamResumeBytes?: number
 }
 
 /** core.hello 返回的内核信息 */
@@ -207,6 +215,8 @@ export interface DownloadConfig {
   connections: number
   /** 播放任务出网时预取任务保留的并发分片数（1..=4，下一轮取件生效） */
   prefetchSlots: number
+  /** P67 MP4 多进程下载子进程数（0 = 关闭；1..=8；每进程按 connections 路并发，总并发上限 64） */
+  processes: number
 }
 
 /**
@@ -813,10 +823,10 @@ export interface ParseProbe {
 // ---------- P9 网盘视频源（与 Rust pf_netdisk / pf_engine::netdisk 同构） ----------
 
 /** 网盘种类 */
-export type NetdiskProviderKind = 'baidu' | 'aliyun' | 'onedrive' | 'http'
+export type NetdiskProviderKind = 'baidu' | 'aliyun' | 'onedrive' | 'http' | 'seafile'
 
-/** 授权方式：Cookie（百度）/ 粘贴 token（阿里云盘）/ 设备码（OneDrive） */
-export type NetdiskAuthMode = 'cookie' | 'token' | 'deviceCode'
+/** 授权方式：Cookie（百度）/ 粘贴 token（阿里云盘）/ 设备码（OneDrive）/ 账号密码（Seafile） */
+export type NetdiskAuthMode = 'cookie' | 'token' | 'deviceCode' | 'password'
 
 /** 适配器能力描述（UI 渲染授权表单） */
 export interface NetdiskProviderInfo {
@@ -1358,7 +1368,7 @@ export interface RpcMethodMap {
   /** 下载并发配置（connections 下一次起 job 生效；prefetchSlots 下一轮取件生效） */
   'config.get_download': { params: undefined; result: DownloadConfig }
   'config.set_download': {
-    params: { connections?: number; prefetchSlots?: number }
+    params: { connections?: number; prefetchSlots?: number; processes?: number }
     result: DownloadConfig
   }
   // ---------- P19 片源内容缓存 ----------
@@ -1608,6 +1618,7 @@ export interface RpcMethodMap {
    * - 阿里云盘：传 `refreshToken`（自动换 access_token）
    * - OneDrive：`auth.begin/poll` 完成授权后自动入库
    * - HTTP 网关：传 `baseUrl` + `accessToken`
+   * - Seafile：传 `baseUrl` + `username` + `password`，或 `baseUrl` + `accessToken`（API Token）
    */
   'netdisk.account.add': {
     params: {
@@ -1618,6 +1629,8 @@ export interface RpcMethodMap {
       refreshToken?: string
       baseUrl?: string
       clientId?: string
+      username?: string
+      password?: string
     }
     result: { account: NetdiskAccount; probe: NetdiskProbe }
   }

@@ -130,11 +130,21 @@ pub fn sweep(
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
+            let task_exists = store.task_exists(&task_id);
             if let Ok(files) = std::fs::read_dir(&task_dir) {
                 for f in files.filter_map(|e| e.ok()) {
                     let p = f.path();
                     if p.extension().map(|e| e != "bin").unwrap_or(true) {
-                        continue; // .part 临时文件由下载侧管理
+                        // P68：任务已不存在时清理残留临时/部分缓存（.part/.start/.mp*）；
+                        // 任务仍存在时 .part 由下载/流式侧管理（部分缓存用于续传），不动
+                        if !task_exists {
+                            let bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+                            if std::fs::remove_file(&p).is_ok() {
+                                report.orphan_files += 1;
+                                report.orphan_bytes += bytes;
+                            }
+                        }
+                        continue;
                     }
                     let seq: Option<u64> = p
                         .file_stem()
@@ -153,7 +163,7 @@ pub fn sweep(
                 }
             }
             // 任务目录空且任务已不存在 → 移除空目录
-            if !store.task_exists(&task_id) {
+            if !task_exists {
                 if let Ok(mut it) = std::fs::read_dir(&task_dir) {
                     if it.next().is_none() {
                         let _ = std::fs::remove_dir(&task_dir);
@@ -373,14 +383,21 @@ mod tests {
         std::fs::write(&stray, vec![0u8; 55]).unwrap();
         let part = cache.join("t1").join("00000008.part");
         std::fs::write(&part, vec![0u8; 10]).unwrap();
+        let stream_part = cache.join("t1").join("00000007.stream.part");
+        std::fs::write(&stream_part, vec![0u8; 6]).unwrap();
         std::fs::create_dir_all(cache.join("ghost")).unwrap();
         std::fs::write(cache.join("ghost").join("00000000.bin"), vec![0u8; 30]).unwrap();
+        // P68：已删除任务的残留临时/部分缓存也随目录一起清掉
+        std::fs::write(cache.join("ghost").join("00000000.stream.part"), vec![0u8; 7]).unwrap();
+        std::fs::write(cache.join("ghost").join("00000000.stream.start"), vec![0u8; 1]).unwrap();
+        std::fs::write(cache.join("ghost").join("00000000.mp0.1.part"), vec![0u8; 5]).unwrap();
 
         let report = sweep(&store, &cache, &cfg(), &HashSet::new(), now);
-        assert_eq!(report.orphan_files, 2); // t1/00000009.bin + ghost/00000000.bin
-        assert_eq!(report.orphan_bytes, 85);
+        assert_eq!(report.orphan_files, 5); // t1 孤儿 bin + ghost 全部残留（含 3 个临时文件）
+        assert_eq!(report.orphan_bytes, 98);
         assert!(!stray.exists());
-        assert!(part.exists()); // .part 不归清扫管
+        assert!(part.exists()); // 任务仍在：.part 不归清扫管
+        assert!(stream_part.exists()); // 任务仍在：流式部分缓存保留供续传
         assert!(!cache.join("ghost").exists()); // 空目录被移除
         assert!(cache.join("t1").join("00000000.bin").exists()); // 索引内分片保留
         std::fs::remove_dir_all(dir).ok();

@@ -37,15 +37,42 @@ export function formatVersion(tag?: string): string {
   return version ? `v${version}` : '—'
 }
 
+/** 升级包已下载并校验完成（桌面端等待重启 / 安卓端等待安装） */
+function isReadyState(st: UpdateState): boolean {
+  return st.phase === 'restart-required' || (st.phase === 'downloaded' && !!st.pkg)
+}
+
 export const useUpdateStore = defineStore('update', {
   state: () => ({
     st: { ...EMPTY } as UpdateState,
     /** 通道探测结果（手动触发） */
     probes: [] as ChannelProbe[],
     probing: false,
-    historyLoading: false
+    historyLoading: false,
+    /** 本次会话已点「稍后」的就绪版本，避免重复弹窗打扰 */
+    promptDismissedTag: '',
+    /** 本次会话已点「稍后」的待下载版本（自动下载关闭时） */
+    availableDismissedTag: ''
   }),
   getters: {
+    /** 新版本已就绪时的提醒弹窗数据（含本次更新内容），null 表示不弹 */
+    readyPrompt: (s): ReleaseInfo | null => {
+      const st = s.st
+      if (!isReadyState(st)) return null
+      const tag = st.pkg?.tag || st.latest?.tag || ''
+      if (!tag || s.promptDismissedTag === tag) return null
+      if (st.latest && st.latest.tag === tag) return st.latest
+      const known = st.history.find((r) => r.tag === tag)
+      if (known) return known
+      return { tag, name: tag, notes: '', publishedAt: '', url: '' }
+    },
+    /** 发现新版本但未开启自动下载时的提醒弹窗数据 */
+    availablePrompt: (s): ReleaseInfo | null => {
+      const st = s.st
+      if (st.phase !== 'available' || st.config.autoDownload || !st.latest) return null
+      if (s.availableDismissedTag === st.latest.tag) return null
+      return st.latest
+    },
     restartHint: (s): string => {
       const tag = s.st.pkg?.tag
       const version = tag ? formatVersion(tag) : '所选版本'
@@ -87,16 +114,39 @@ export const useUpdateStore = defineStore('update', {
       if (st) this.st = st
     },
     async download(): Promise<void> {
-      const st = await window.polyframe?.updateDownload?.()
-      if (st) this.st = st
+      try {
+        const st = await window.polyframe?.updateDownload?.()
+        if (st) this.st = st
+      } catch (error) {
+        this.st = { ...this.st, phase: 'error', error: String(error) }
+      }
+    },
+    async pause(): Promise<void> {
+      try {
+        const st = await window.polyframe?.updatePause?.()
+        if (st) this.st = st
+      } catch (error) {
+        this.st = { ...this.st, phase: 'error', error: String(error) }
+      }
     },
     async install(): Promise<void> {
+      this.dismissReadyPrompt()
       try {
         const st = await window.polyframe?.updateInstall?.()
         if (st) this.st = st
       } catch (error) {
         this.st = { ...this.st, phase: 'error', error: String(error) }
       }
+    },
+    /** 关闭本次版本的就绪提醒（「稍后」/ 遮罩 / Esc） */
+    dismissReadyPrompt(): void {
+      const tag = this.st.pkg?.tag || this.st.latest?.tag || ''
+      if (tag) this.promptDismissedTag = tag
+    },
+    /** 关闭本次版本的待下载提醒（自动下载关闭时） */
+    dismissAvailablePrompt(): void {
+      const tag = this.st.latest?.tag || ''
+      if (tag) this.availableDismissedTag = tag
     },
     async setConfig(patch: Partial<UpdateConfig>): Promise<void> {
       const st = await window.polyframe?.updateSetConfig?.(patch)
@@ -112,8 +162,12 @@ export const useUpdateStore = defineStore('update', {
       }
     },
     async installVersion(tag: string): Promise<void> {
-      const st = await window.polyframe?.updateInstallVersion?.(tag)
-      if (st) this.st = st
+      try {
+        const st = await window.polyframe?.updateInstallVersion?.(tag)
+        if (st) this.st = st
+      } catch (error) {
+        this.st = { ...this.st, phase: 'error', error: String(error) }
+      }
     },
     async testChannels(): Promise<void> {
       this.probing = true

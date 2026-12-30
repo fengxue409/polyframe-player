@@ -257,6 +257,7 @@ async fn desktop(
         "update-state" => Ok(updater.snapshot()),
         "update-check" => Ok(updater.check(&app).await),
         "update-download" => Ok(updater.download(&app, None).await),
+        "update-pause" => Ok(updater.pause(&app)),
         "update-install" => Ok(updater.install(&app, false).await),
         "update-config" => updater.configure(&app, payload),
         "update-history" => Ok(json!(updater.history(&app).await?)),
@@ -342,11 +343,15 @@ async fn desktop(
         "update-state" => Ok(app.state::<android_update::AndroidUpdate>().snapshot()),
         "update-check" => Ok(app.state::<android_update::AndroidUpdate>().check(&app).await),
         "update-download" => Ok(app.state::<android_update::AndroidUpdate>().download(&app, None).await),
+        "update-pause" => Ok(app.state::<android_update::AndroidUpdate>().pause(&app)),
         "update-install" => Ok(app.state::<android_update::AndroidUpdate>().install(&app).await),
         "update-config" => Ok(app
             .state::<android_update::AndroidUpdate>()
             .configure(&app, &payload)),
-        "update-history" => Ok(app.state::<android_update::AndroidUpdate>().history()),
+        "update-history" => app
+            .state::<android_update::AndroidUpdate>()
+            .history(&app)
+            .await,
         "update-version" => {
             let tag = field(&payload, "tag").to_string();
             Ok(app.state::<android_update::AndroidUpdate>().download(&app, Some(tag)).await)
@@ -511,6 +516,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             &root,
             &cache_root,
         ));
+        let update_handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            update_handle
+                .state::<android_update::AndroidUpdate>()
+                .auto_check(&update_handle)
+                .await;
+        });
         let handle = app.handle().clone();
         let data = root.clone();
         let cache = cache_root;

@@ -235,6 +235,9 @@ try {
 
   const fileBase = taskA.playUrl
   const total = originA.size
+  // P68：MP4 分块 1MiB（≤64MiB 小文件 512KiB）——按同一规则算期望分片数
+  const expectChunks = (size) => Math.ceil(size / (size <= 64 * 1024 * 1024 ? 512 * 1024 : 1024 * 1024))
+  const segsA = expectChunks(total)
 
   // 精确 Range：起点在块 1（4MiB 处），跨块
   const r1 = await httpGet(fileBase, { Range: `bytes=${4 * 1024 * 1024}-${4 * 1024 * 1024 + 65535}` })
@@ -263,15 +266,15 @@ try {
     `${r3.body.length}B`
   )
 
-  // precache 全量落盘（24MiB / 4MiB = 6 块）
+  // precache 全量落盘（24MiB → 512KiB 分块 = 48 块）
   let segDone = 0
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 120; i++) {
     await sleep(500)
     const list = await request('task.list')
     segDone = list?.tasks?.find((t) => t.id === taskA.id)?.segDone ?? 0
-    if (segDone >= 6) break
+    if (segDone >= segsA) break
   }
-  check('precache 全量落盘（segDone=6）', segDone === 6, `${segDone}/6`)
+  check(`precache 全量落盘（segDone=${segsA}）`, segDone === segsA, `${segDone}/${segsA}`)
 
   // 落盘后 /file 命中读盘（再拉一次全量字节一致）
   const r4 = await httpGet(fileBase, { Range: `bytes=${8 * 1024 * 1024}-` })
@@ -294,14 +297,15 @@ try {
   const taskB = createB?.task
   check('双镜像任务创建（两源均被接受）', !!taskB?.id, `id=${taskB?.id}`)
 
+  const segsB = expectChunks(originB1.size)
   let segDoneB = 0
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 160; i++) {
     await sleep(500)
     const list = await request('task.list')
     segDoneB = list?.tasks?.find((t) => t.id === taskB.id)?.segDone ?? 0
-    if (segDoneB >= 6) break
+    if (segDoneB >= segsB) break
   }
-  check('双镜像全量落盘', segDoneB === 6, `${segDoneB}/6`)
+  check('双镜像全量落盘', segDoneB === segsB, `${segDoneB}/${segsB}`)
   check(
     'P2SP 分摊（两源均被回源命中）',
     stB1.rangeHits > 0 && stB2.rangeHits > 0,
@@ -324,18 +328,19 @@ try {
     cacheMode: 'precache'
   })
   const taskC = createC?.task
+  const segsC = expectChunks(originC1.size)
   let segDoneC = 0
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 160; i++) {
     await sleep(500)
     const list = await request('task.list')
     segDoneC = list?.tasks?.find((t) => t.id === taskC.id)?.segDone ?? 0
-    if (segDoneC >= 6) break
+    if (segDoneC >= segsC) break
   }
   const rc = await httpGet(taskC.playUrl, { Range: 'bytes=0-1048575' })
   check(
     '异源镜像被剔除 + 任务照常完成（字节 == 主源）',
-    segDoneC === 6 && rc.body.equals(originC1.body.subarray(0, 1048576)),
-    `seg=${segDoneC}/6`
+    segDoneC === segsC && rc.body.equals(originC1.body.subarray(0, 1048576)),
+    `seg=${segDoneC}/${segsC}`
   )
 
   // ================= D 轮：token 刷新（下载中 kill → 重启同 DB 续传） =================
@@ -410,7 +415,8 @@ try {
   try {
     for (const s of extra) s.close()
     proc?.kill()
-    execSync('taskkill /IM pf-core.exe /F 2>nul')
+    // 只杀本次脚本启动的内核进程树（含多进程 worker），避免误杀桌面端内核
+    if (proc?.pid) execSync(`taskkill /PID ${proc.pid} /T /F 2>nul`)
   } catch {}
 }
 

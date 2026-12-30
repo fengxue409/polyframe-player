@@ -24,6 +24,8 @@ mod parse_store;
 pub mod series;
 mod srccache;
 mod watch_progress;
+mod worker;
+pub use worker::run_download_worker;
 
 pub use catalog_store::{
     CatalogSourceRow, FavoriteRow, FavoriteSourceRow, PlayHistoryRecord, PlayHistoryRow,
@@ -42,17 +44,20 @@ pub use srccache::{
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures_util::StreamExt;
 use pf_parser::{KeyInfo, MediaIR, Protocol, Segment};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, watch, Mutex as TokioMutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex as TokioMutex};
 
 pub use health::SourceStat;
+use worker::WorkerPool;
 
 /// 代理信息（引擎用它生成 playUrl）
 #[derive(Debug, Clone)]
@@ -231,6 +236,23 @@ pub struct ProxyStat {
     /// P63：Peer 取片最近 / 平均延迟（毫秒，仅成功命中累计）
     pub peer_last_latency_ms: u64,
     pub peer_avg_latency_ms: u64,
+    /// P68：seek 抢占取消的在途回源次数
+    pub seek_preempts: u64,
+    /// P68：加入已有单飞回源的次数（避免重复回源）
+    pub single_flight_hits: u64,
+    /// P68：最近一次流式回源首字节耗时（毫秒，仅源站回源路径）
+    pub stream_first_byte_ms: u64,
+    /// P68：部分缓存续传命中字节数累计
+    pub stream_resume_bytes: u64,
+}
+
+/// P68：字节级流式回源结果（pf-proxy /file 虚拟文件用）
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamReport {
+    /// 本次推送给客户端的字节数（含部分缓存命中）
+    pub sent: u64,
+    /// 本次从源站新拉取的字节数（0 = 全部来自缓存/部分缓存）
+    pub origin_bytes: u64,
 }
 
 /// 合并导出探测（与 packages/shared 的 ExportInfo 同构）
@@ -274,6 +296,8 @@ pub struct DownloadConfig {
     pub connections: u32,
     /// 播放任务还在出网时，预取任务保留的并发分片数（1..=4）
     pub prefetch_slots: u32,
+    /// MP4 多进程下载子进程数（0 = 关闭；1..=8；每进程按 connections 路并发，总并发上限 64）
+    pub processes: u32,
 }
 
 /// 引擎事件：经 pf-core 转发为 JSON-RPC 通知
@@ -663,6 +687,15 @@ impl CacheStore {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         conn.query_row("SELECT 1 FROM tasks WHERE id=?1", rusqlite::params![id], |_| Ok(()))
             .is_ok()
+    }
+
+    /// P68：读取任务上次探测缓存的 MediaIR（仅用于分块几何兼容校验）
+    pub fn cached_media_raw(&self, id: &str) -> Option<String> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .query_row("SELECT cached_media FROM tasks WHERE id=?1", [id], |row| row.get(0))
+            .ok()
     }
 
     fn cached_playback_media(&self, id: &str) -> Option<MediaIR> {
@@ -1170,6 +1203,82 @@ enum DownloadState {
     Finished,
 }
 
+/// P68：同任务同分片的共享回源（proxy 与下载调度共用一次回源，避免重复拉同块）。
+/// 等待方全部断开（客户端 seek/断连）且回源未完成时，最后一个等待者负责 abort 回源任务。
+struct FetchFlight {
+    state: Mutex<Option<Result<Vec<u8>, String>>>,
+    done: watch::Sender<bool>,
+    waiters: AtomicUsize,
+    abort: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl FetchFlight {
+    fn new() -> Self {
+        let (done, _) = watch::channel(false);
+        Self {
+            state: Mutex::new(None),
+            done,
+            waiters: AtomicUsize::new(0),
+            abort: Mutex::new(None),
+        }
+    }
+
+    fn result(&self) -> Option<Result<Vec<u8>, String>> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn complete(&self, result: Result<Vec<u8>, String>) {
+        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
+        let _ = self.done.send(true);
+    }
+}
+
+/// P68：下载 worker 单次取片结果（Done = 完成；Preempted = seek 抢占取消；Stopped = job 停止）
+enum WorkerFetch {
+    Done(Result<Vec<u8>, String>),
+    Preempted,
+    Stopped,
+}
+
+/// 单飞等待计数：future 被 drop（客户端断开）时递减；归零即取消回源并摘除条目
+struct FlightWaitGuard<'a> {
+    flight: Arc<FetchFlight>,
+    flights: &'a Mutex<HashMap<(String, u64), Arc<FetchFlight>>>,
+    key: (String, u64),
+}
+
+impl Drop for FlightWaitGuard<'_> {
+    fn drop(&mut self) {
+        if self.flight.waiters.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        let pending = self
+            .flight
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_none();
+        if pending {
+            if let Some(handle) = self
+                .flight
+                .abort
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                handle.abort();
+            }
+        }
+        let mut map = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+        if map
+            .get(&self.key)
+            .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
 struct DownloadJob(watch::Sender<DownloadState>);
 
 impl DownloadJob {
@@ -1206,6 +1315,14 @@ pub struct TaskManager {
     healths: TokioMutex<BTreeMap<String, Vec<health::SourceHealth>>>,
     /// 播放头锚点（proxy /seg 请求驱动）
     playheads: TokioMutex<BTreeMap<String, u64>>,
+    /// P68：seek 抢占信号（task_id → epoch watch；播放头跳变时递增，取消在途旧回源）
+    seek_txs: TokioMutex<HashMap<String, watch::Sender<u64>>>,
+    /// P68：同分片单飞回源（(task_id, seq) → 共享在途回源）
+    flights: Mutex<HashMap<(String, u64), Arc<FetchFlight>>>,
+    /// P68：moov 在文件尾部的 MP4 任务 → 覆盖 moov 的分片序号闭区间（起播后台预取）
+    moov_prefetch: Mutex<HashMap<String, (u64, u64)>>,
+    /// P68：分片级互斥锁（流式回源写部分缓存 vs 下载 worker 整片回源，同片串行避免重复拉取）
+    segment_locks: Mutex<HashMap<(String, u64), Arc<TokioMutex<()>>>>,
     /// 解密 key 缓存：(task_id, key_uri) → 16B（yt-dlp 式按 URI 缓存）
     keys_cache: TokioMutex<HashMap<(String, String), [u8; 16]>>,
     /// proxy 实时统计
@@ -1228,6 +1345,8 @@ pub struct TaskManager {
     connections: AtomicUsize,
     /// P59 播放让路时预取 job 保留的并发分片数（设置项 download.prefetch_slots，逐轮读取）
     prefetch_slots: AtomicUsize,
+    /// P67 MP4 多进程下载子进程数（设置项 download.processes，起 job 时读取）
+    processes: AtomicUsize,
     /// P9b 网盘播放直链缓存（core 解析 / proxy 取用共享同一份，403 时强制失效）
     links: pf_netdisk::LinkCache,
     /// P46 预缓存窗口的在途集（同一时刻只推进一集：抢播放带宽比「多存几集」代价高）
@@ -1263,7 +1382,7 @@ fn proxy_mode_str(mode: pf_parser::ProxyMode) -> &'static str {
 ///
 /// 两种出口策略各缓存一份静态 client：OnceLock 不能重建，切换设置后
 /// 下一次请求自然拿到另一份，无需重启进程。
-fn http_client() -> &'static reqwest::Client {
+pub(crate) fn http_client() -> &'static reqwest::Client {
     fn build() -> reqwest::Client {
         pf_parser::with_proxy(reqwest::Client::builder())
             // 浏览器 UA：部分片源 CDN（如非凡 ffzy）WAF 会拦非浏览器 UA，
@@ -1303,13 +1422,6 @@ const RETRY_PER_SEGMENT: usize = 6;
 const SAME_SOURCE_TRIES: usize = 2;
 /// 重试基础退避（指数：300ms * 2^n）
 const RETRY_BACKOFF_MS: u64 = 300;
-/// proxy 按需回源的尝试次数：hls.js 自己还会重试，这里不做 6 次长链，
-/// 否则单片能卡十几秒，播放端迟迟走不到「跳过坏片」的兜底
-const PROXY_SEGMENT_TRIES: i64 = 6;
-/// proxy 同源连续失败上限（1 次就换源，多轮由 hls.js 外层重试兜住）
-const PROXY_SAME_SOURCE_TRIES: usize = 1;
-/// proxy 回源退避基数（指数：200ms * 2^n）
-const PROXY_RETRY_BACKOFF_MS: u64 = 200;
 /// 一轮内所有源都被排除后再解冻重试的轮数（源站/本地代理整体抖动时，
 /// 不换源、不换集就能自愈；仍失败才判定这一片真拿不到）
 const SOURCE_ROUNDS: usize = 2;
@@ -1335,12 +1447,21 @@ const DOWNLOAD_CONNECTIONS_MAX: usize = 16;
 /// P59 播放优先：播放任务还在出网时，预取 job 最多保留的并发分片数（默认 1 路，可配到 4）
 const PREFETCH_SLOTS_DEFAULT: usize = 1;
 const PREFETCH_SLOTS_MAX: usize = 4;
+/// P67 MP4 多进程下载：默认关闭，最多 8 个子进程；总并发上限 64（防源站限流/本机过载）
+const DOWNLOAD_PROCESSES_DEFAULT: usize = 0;
+const DOWNLOAD_PROCESSES_MAX: usize = 8;
+const DOWNLOAD_TOTAL_CONNECTIONS_MAX: usize = 64;
 /// P59 自适应上限恢复节奏：连续成功这么多次才把并发 +1
 const ADAPTIVE_RECOVER_STREAK: usize = 8;
 /// last_played_at 落库限频
 const TOUCH_THROTTLE: Duration = Duration::from_secs(30);
 /// stream 模式窗口未开时 worker 等待间隔（等播放头推进）
 const WINDOW_WAIT_MS: u64 = 400;
+/// P68：流式回源单次推送给客户端的切片上限（避免大块响应体长期占内存）
+const STREAM_PUSH_BYTES: usize = 64 * 1024;
+/// P68：首段回源切片上限（seek 首块先拉 256KiB 让首帧尽快出，再续拉剩余；避免源站/CDN
+/// 对整块大 Range 做缓冲导致首字节被推迟）
+const STREAM_FIRST_SPAN: u64 = 256 * 1024;
 
 /// IDM 窃取门槛：在途块剩余 ≥4 片（16MiB）才值得对半分接管
 const IDM_STEAL_MIN: u64 = 4;
@@ -1349,21 +1470,32 @@ const FOCUS_CLAIM_SEGS: u64 = 24;
 /// P61-D：播放头跳变超过该分片数视为 seek/起播落点，需要重排既有认领块（围绕新锚点）
 const SEEK_REBALANCE_SEGS: u64 = 24;
 
-/// P61-D：认领块切分点。无锚点沿用 P59 对半分（全量预取吞吐最大化）；
-/// precache 且已有播放头锚点时限制首块长度，使空闲 worker 依次认领
-/// [anchor, anchor+24)、[anchor+24, anchor+48)…，快速填满播放头前沿。
-fn claim_split_mid(a: u64, b: u64, anchor: Option<u64>, mode: CacheMode) -> u64 {
+/// P67：认领块切分点。按「当前空闲 worker 数」均分剩余连续 run（而非固定对半分），
+/// 避免 8 片小文件被切成 4/2/1/1 导致首个 worker 独扛 4 片、多进程/多连接吃不满。
+/// precache 且已有播放头锚点时仍保留焦点块上限 24 片，使空闲 worker 依次贴近播放头。
+fn claim_split_mid(
+    a: u64,
+    b: u64,
+    anchor: Option<u64>,
+    mode: CacheMode,
+    slots_left: usize,
+) -> u64 {
     if b <= a {
         return b;
     }
-    if b - a == 1 {
+    let len = b - a;
+    if len == 1 {
         return b;
     }
-    let half = a + (b - a + 1) / 2;
+    let slots = slots_left.max(1) as u64;
+    // 向上取整均分，保证每个空闲 worker 至少分到 1 片
+    let even = a + (len + slots - 1) / slots;
     if anchor.is_some() && mode == CacheMode::Precache {
-        a + ((b - a + 1) / 2).min(FOCUS_CLAIM_SEGS)
+        // 保留 P61-D 焦点块上限：锚点存在时单块最多 24 片
+        let focus = a + ((len + 1) / 2).min(FOCUS_CLAIM_SEGS);
+        even.min(focus)
     } else {
-        half
+        even
     }
 }
 
@@ -1567,6 +1699,15 @@ fn load_prefetch_slots(store: &CacheStore) -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(PREFETCH_SLOTS_DEFAULT)
         .clamp(1, PREFETCH_SLOTS_MAX)
+}
+
+/// 设置读取：MP4 多进程下载子进程数（0 = 关闭）
+fn load_processes(store: &CacheStore) -> usize {
+    store
+        .setting_get("download.processes")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DOWNLOAD_PROCESSES_DEFAULT)
+        .min(DOWNLOAD_PROCESSES_MAX)
 }
 
 
@@ -2085,18 +2226,21 @@ impl TaskManager {
         Ok(self.net_config())
     }
 
-    /// P59 当前下载并发配置（settings 覆盖默认：4 路 / 让路 1 路）
-    pub fn download_config(&self) -> DownloadConfig {        DownloadConfig {
+    /// P59 当前下载并发配置（settings 覆盖默认：4 路 / 让路 1 路 / 多进程关闭）
+    pub fn download_config(&self) -> DownloadConfig {
+        DownloadConfig {
             connections: self.connections.load(Ordering::Relaxed).clamp(1, DOWNLOAD_CONNECTIONS_MAX) as u32,
             prefetch_slots: self.prefetch_slots.load(Ordering::Relaxed).clamp(1, PREFETCH_SLOTS_MAX) as u32,
+            processes: self.processes.load(Ordering::Relaxed).min(DOWNLOAD_PROCESSES_MAX) as u32,
         }
     }
 
-    /// P59 更新下载并发（只写传入字段）：并发数下一次起 job 生效，让路槽位下一轮取件生效
+    /// P59/P67 更新下载并发（只写传入字段）：并发数/多进程下一次起 job 生效，让路槽位下一轮取件生效
     pub fn set_download_config(
         &self,
         connections: Option<u32>,
         prefetch_slots: Option<u32>,
+        processes: Option<u32>,
     ) -> Result<DownloadConfig, String> {
         if let Some(c) = connections {
             if c == 0 || c as usize > DOWNLOAD_CONNECTIONS_MAX {
@@ -2111,6 +2255,13 @@ impl TaskManager {
             }
             self.store.setting_set("download.prefetch_slots", &s.to_string())?;
             self.prefetch_slots.store(s as usize, Ordering::Relaxed);
+        }
+        if let Some(p) = processes {
+            if p as usize > DOWNLOAD_PROCESSES_MAX {
+                return Err(format!("processes 需在 0..={DOWNLOAD_PROCESSES_MAX}"));
+            }
+            self.store.setting_set("download.processes", &p.to_string())?;
+            self.processes.store(p as usize, Ordering::Relaxed);
         }
         Ok(self.download_config())
     }
@@ -2138,12 +2289,17 @@ impl TaskManager {
         let (events, _) = broadcast::channel(256);
         let connections = AtomicUsize::new(load_connections(&store));
         let prefetch_slots = AtomicUsize::new(load_prefetch_slots(&store));
+        let processes = AtomicUsize::new(load_processes(&store));
         Self {
             store,
             tasks: TokioMutex::new(BTreeMap::new()),
             media: TokioMutex::new(BTreeMap::new()),
             healths: TokioMutex::new(BTreeMap::new()),
             playheads: TokioMutex::new(BTreeMap::new()),
+            seek_txs: TokioMutex::new(HashMap::new()),
+            flights: Mutex::new(HashMap::new()),
+            moov_prefetch: Mutex::new(HashMap::new()),
+            segment_locks: Mutex::new(HashMap::new()),
             keys_cache: TokioMutex::new(HashMap::new()),
             pstats: Mutex::new(HashMap::new()),
             proxy_push: Mutex::new(HashMap::new()),
@@ -2156,6 +2312,7 @@ impl TaskManager {
             seq: AtomicU64::new(0),
             connections,
             prefetch_slots,
+            processes,
             links: pf_netdisk::LinkCache::new(),
             prefetch_inflight: TokioMutex::new(HashSet::new()),
             prefetch_schedule: TokioMutex::new(()),
@@ -2707,9 +2864,43 @@ impl TaskManager {
         // P6：HLS 主源解析失败时走站点提取兜底（页面扫描 → yt-dlp）。
         let (primary, primary_probe) = if mp4 {
             let p = pf_parser::probe_mp4(self.http(), url).await?;
-            let ir = pf_parser::build_mp4_ir(url, p.content_length, pf_parser::MP4_CHUNK);
+            let chunk = pf_parser::mp4_chunk_for(p.content_length);
+            let ir = pf_parser::build_mp4_ir(url, p.content_length, chunk);
             if ir.tracks.first().map(|t| t.segments.is_empty()).unwrap_or(true) {
                 return Err("MP4 文件为空（Content-Length=0）".into());
+            }
+            match moov_prefetch_seq_range(p.faststart, p.moov_range, p.content_length, chunk) {
+                Some(range) => {
+                    self.moov_prefetch
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(id.clone(), range);
+                }
+                None => {
+                    self.moov_prefetch
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&id);
+                }
+            }
+            // P68 兼容：旧版 4MiB 切块留下的缓存按 seq 存文件，新分块几何下会读错字节。
+            // 检测到分块几何变化即清理旧缓存（索引 + 目录），按新分块重新下载。
+            if let Some(old) = self
+                .store
+                .cached_media_raw(&id)
+                .and_then(|raw| serde_json::from_str::<MediaIR>(&raw).ok())
+            {
+                if !mp4_geometry_matches(&old, &ir) {
+                    let freed = self.purge_task_cache(&id);
+                    self.log(
+                        "info",
+                        format!(
+                            "MP4 分块几何已更新（旧缓存与新分块不一致），已清理旧缓存 {:.2} MB",
+                            freed as f64 / 1048576.0
+                        ),
+                    )
+                    .await;
+                }
             }
             (ir, Some(p))
         } else {
@@ -2744,8 +2935,11 @@ impl TaskManager {
                 let (murl, res) = f.await.unwrap_or((String::new(), Err("join 失败".into())));
                 match res {
                     Ok(p) if Some(&p) == primary_probe.as_ref() => {
-                        ok_mirrors
-                            .push(pf_parser::build_mp4_ir(&murl, p.content_length, pf_parser::MP4_CHUNK));
+                        ok_mirrors.push(pf_parser::build_mp4_ir(
+                            &murl,
+                            p.content_length,
+                            pf_parser::mp4_chunk_for(p.content_length),
+                        ));
                         ok_urls.push(murl);
                     }
                     Ok(p) => {
@@ -2957,14 +3151,93 @@ impl TaskManager {
         let bytes_delta = Arc::new(AtomicU64::new(0));
         let prefetch = self.prefetch_inflight.lock().await.contains(&task_id)
             && self.prefetch_config().mode != series::PrefetchMode::Off;
-        // P59：worker 数 = 设置项（默认 4，上限 16）；自适应上限在 job 内按分片成败收放
+        // P59：单任务每进程并发（默认 4，上限 16）；自适应上限在 job 内按分片成败收放
         let connections = self
             .connections
             .load(Ordering::Relaxed)
             .clamp(1, DOWNLOAD_CONNECTIONS_MAX);
-        let adaptive = Arc::new(AdaptiveSlots::new(connections));
+        // P67：MP4 任务启用多进程时启动 N 个下载子进程，每进程按 connections 路并发，
+        // 总并发 = min(connections × processes, 64)；启动失败自动回退单进程。
+        let protocol = self.tasks.lock().await.get(&task_id).map(|t| t.protocol);
+        let mut mp_pool: Option<Arc<WorkerPool>> = None;
+        let mut total_connections = connections;
+        if protocol == Some(Protocol::Mp4) && !cfg!(target_os = "android") {
+            let processes = self
+                .processes
+                .load(Ordering::Relaxed)
+                .min(DOWNLOAD_PROCESSES_MAX);
+            if processes > 0 {
+                let proxy_mode = proxy_mode_str(parse_proxy_mode(
+                    self.store.setting_get(NET_PROXY_KEY).as_deref(),
+                ));
+                match WorkerPool::spawn(processes, connections, proxy_mode) {
+                    Ok(pool) => {
+                        total_connections =
+                            (connections * processes).min(DOWNLOAD_TOTAL_CONNECTIONS_MAX);
+                        self.log(
+                            "info",
+                            format!(
+                                "MP4 多进程下载已启用：{} 个子进程 × 每进程 {} 路（总并发上限 {} 路）",
+                                pool.processes(),
+                                pool.per_process(),
+                                total_connections
+                            ),
+                        )
+                        .await;
+                        mp_pool = Some(Arc::new(pool));
+                    }
+                    Err(e) => {
+                        self.log("warn", format!("MP4 多进程下载启动失败，回退单进程：{e}"))
+                            .await;
+                    }
+                }
+            }
+        }
+        let adaptive = Arc::new(AdaptiveSlots::new(total_connections));
+        // P68：seek 抢占信号（本 job 起播时复用/创建任务级 epoch watch；note_playhead 跳变时递增）
+        let seek_rx = {
+            let mut txs = self.seek_txs.lock().await;
+            let tx = txs
+                .entry(task_id.clone())
+                .or_insert_with(|| watch::channel(0u64).0);
+            tx.subscribe()
+        };
+        // P68：moov 位于文件尾部的 MP4：起播即后台预取覆盖 moov 的分块（与调度共享单飞，不重复回源）
+        let moov_seqs = self
+            .moov_prefetch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&task_id)
+            .copied();
+        if protocol == Some(Protocol::Mp4) {
+            if let Some((first_seq, last_seq)) = moov_seqs {
+                let this = self.clone();
+                let tid = task_id.clone();
+                let stop_moov = stop.clone();
+                let pool_moov = mp_pool.clone();
+                let segs_moov = segs_map.clone();
+                tokio::spawn(async move {
+                    for seq in first_seq..=last_seq {
+                        let Some(seg) = segs_moov.get(&seq).cloned() else {
+                            continue;
+                        };
+                        let fut =
+                            this.fetch_segment_shared(&tid, &seg, "moov", pool_moov.clone(), 3000);
+                        tokio::select! {
+                            _ = stop_moov.cancelled() => break,
+                            res = fut => {
+                                if let Err(e) = res {
+                                    eprintln!("[pf-engine] moov 预取失败 seq={seq}: {e}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
         let mut workers = Vec::new();
-        for _ in 0..connections {
+        for _ in 0..total_connections {
             let this = self.clone();
             let task_id = task_id.clone();
             let sched = sched.clone();
@@ -2972,16 +3245,20 @@ impl TaskManager {
             let bytes_delta = bytes_delta.clone();
             let stop = stop.clone();
             let adaptive = adaptive.clone();
+            let mp_for_fetch = mp_pool.clone();
+            let mut seek_rx = seek_rx.clone();
             workers.push(tokio::spawn(async move {
                 let mode_for_job = |mode| match mode {
                     CacheMode::Stream if prefetch => CacheMode::Precache,
                     mode => mode,
                 };
-                let fetch = async |segment: &Segment| {
-                    tokio::select! {
-                        biased;
-                        _ = stop.cancelled() => None,
-                        result = this.fetch_on_sources(&task_id, segment, "eng") => Some(result),
+                // 归还认领块 [from, to) 的未完成片到 todo，并清理 inflight
+                let requeue = |from: u64, to: u64| {
+                    let mut todo = sched.todo.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut inflight = sched.inflight.lock().unwrap_or_else(|p| p.into_inner());
+                    for s in from..to {
+                        todo.insert(s);
+                        inflight.remove(&s);
                     }
                 };
                 loop {
@@ -3029,37 +3306,30 @@ impl TaskManager {
                         };
                         let mut todo = sched.todo.lock().unwrap_or_else(|p| p.into_inner());
                         let mut inflight = sched.inflight.lock().unwrap_or_else(|p| p.into_inner());
-                        // P59 IDM 动态分段：空闲 worker 把最大剩余连续 run 对半分认领
-                        // 前半段，逐片走既有换源/重试管线；todo 无可认领时窃取最大在途
-                        // 块的剩余段（对半分接管）。HLS 与 MP4 共用同一套区间认领。
+                        // 与 todo/inflight 同序持有 claims 锁：保证「空闲槽位数」与认领/窃取
+                        // 原子衔接，避免多个 worker 同时看到 claims.len()=0 而切分失衡。
+                        let mut claims = sched.claims.lock().unwrap_or_else(|p| p.into_inner());
+                        let claims_len = claims.len();
+                        // P59 IDM 动态分段：空闲 worker 按空闲槽位均分最大剩余连续 run，
+                        // 逐片走既有换源/重试管线；todo 无可认领时窃取最大在途块的剩余段。
                         let drained = todo.is_empty() && inflight.is_empty();
-                        let at_cap = !drained && {
-                            let claims = sched.claims.lock().unwrap_or_else(|p| p.into_inner());
-                            claims.len() >= limit
-                        };
+                        let at_cap = !drained && claims_len >= limit;
                         if at_cap {
                             Pick::Wait
                         } else if let Some((a, b)) = claim_range(&todo, anchor, mode, live) {
-                            let mid = claim_split_mid(a, b, anchor, mode);
+                            let slots_left = limit.saturating_sub(claims_len).max(1);
+                            let mid = claim_split_mid(a, b, anchor, mode, slots_left);
                             for s in a..mid {
                                 todo.remove(&s);
                                 inflight.insert(s);
                             }
                             let c = Claim::new(a, mid, gen);
-                            sched
-                                .claims
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .push(c.clone());
+                            claims.push(c.clone());
                             Pick::Claim(c)
                         } else if drained {
                             Pick::Done
                         } else if todo.is_empty() {
-                            match try_steal_claim(
-                                &sched.claims.lock().unwrap_or_else(|p| p.into_inner()),
-                                IDM_STEAL_MIN,
-                                gen,
-                            ) {
+                            match try_steal_claim(&claims, IDM_STEAL_MIN, gen) {
                                 Some(c) => Pick::Claim(c),
                                 None => Pick::Wait,
                             }
@@ -3088,28 +3358,59 @@ impl TaskManager {
                                     && c.gen != gen;
                                 if stale || !in_schedule_window(seq, anchor, mode, live) {
                                     // 出窗 / 播放头跳变：本块剩余片（含当前）归还 todo，随锚点重排再认领
-                                    let stop_at = c.stop_at.load(Ordering::Relaxed);
-                                    let mut todo =
-                                        sched.todo.lock().unwrap_or_else(|p| p.into_inner());
-                                    let mut inflight =
-                                        sched.inflight.lock().unwrap_or_else(|p| p.into_inner());
-                                    for s in seq..stop_at {
-                                        todo.insert(s);
-                                        inflight.remove(&s);
-                                    }
+                                    requeue(seq, c.stop_at.load(Ordering::Relaxed));
                                     break;
                                 }
                                 if let Some(seg) = segs_map.get(&seq) {
-                                    match fetch(seg).await {
-                                        Some(Ok(n)) => {
-                                            bytes_delta.fetch_add(n as u64, Ordering::Relaxed);
+                                    // P68：seek 抢占 —— 播放头大幅跳变时取消远离新播放头的在途回源
+                                    let _ = *seek_rx.borrow_and_update();
+                                    let outcome = {
+                                        let fut = this.fetch_segment_shared(
+                                            &task_id,
+                                            seg,
+                                            "eng",
+                                            mp_for_fetch.clone(),
+                                            3000,
+                                        );
+                                        tokio::pin!(fut);
+                                        loop {
+                                            tokio::select! {
+                                                biased;
+                                                _ = stop.cancelled() => break WorkerFetch::Stopped,
+                                                res = &mut fut => break WorkerFetch::Done(res),
+                                                _ = seek_rx.changed() => {
+                                                    let _ = seek_rx.borrow_and_update();
+                                                    let a = this
+                                                        .playheads
+                                                        .lock()
+                                                        .await
+                                                        .get(&task_id)
+                                                        .copied();
+                                                    let m = mode_for_job(this.cache_mode_of(&task_id).await);
+                                                    if in_seek_keep_window(seq, a, m, live) {
+                                                        continue;
+                                                    }
+                                                    break WorkerFetch::Preempted;
+                                                }
+                                            }
+                                        }
+                                    };
+                                    match outcome {
+                                        WorkerFetch::Done(Ok(bytes)) => {
+                                            bytes_delta.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                                             adaptive.on_success();
                                         }
-                                        Some(Err(e)) => {
+                                        WorkerFetch::Done(Err(e)) => {
                                             adaptive.on_failure();
                                             this.log("warn", format!("分片 {seq} 失败：{e}")).await;
                                         }
-                                        None => break,
+                                        WorkerFetch::Preempted => {
+                                            this.bump_pstat(&task_id, |s| s.seek_preempts += 1);
+                                            this.push_proxy_stats_throttled(&task_id);
+                                            requeue(seq, c.stop_at.load(Ordering::Relaxed));
+                                            break;
+                                        }
+                                        WorkerFetch::Stopped => break,
                                     }
                                 }
                                 sched
@@ -3125,7 +3426,11 @@ impl TaskManager {
                                 .retain(|x| !Arc::ptr_eq(x, &c));
                         }
                         Pick::Wait => {
-                            tokio::time::sleep(Duration::from_millis(WINDOW_WAIT_MS)).await;
+                            tokio::select! {
+                                _ = stop.cancelled() => break,
+                                _ = seek_rx.changed() => { let _ = seek_rx.borrow_and_update(); }
+                                _ = tokio::time::sleep(Duration::from_millis(WINDOW_WAIT_MS)) => {}
+                            }
                         }
                         Pick::Done => break,
                     }
@@ -3159,6 +3464,7 @@ impl TaskManager {
         for w in workers {
             let _ = w.await;
         }
+        drop(mp_pool);
         ticker.abort();
         self.finish_job(&task_id, job_start, stop.clone()).await;
     }
@@ -3647,6 +3953,19 @@ impl TaskManager {
         self.media.lock().await.remove(task_id);
         self.healths.lock().await.remove(task_id);
         self.playheads.lock().await.remove(task_id);
+        self.seek_txs.lock().await.remove(task_id);
+        self.flights
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(tid, _), _| tid != task_id);
+        self.moov_prefetch
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(task_id);
+        self.segment_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(tid, _), _| tid != task_id);
         self.job_stops.lock().await.remove(task_id);
         self.prefetch_inflight.lock().await.remove(task_id);
         self.probe_errors.lock().await.remove(task_id);
@@ -3917,14 +4236,109 @@ impl TaskManager {
         report
     }
 
-    /// 单分片下载（P2 逐片换源）：健康度择优 → 失败同源重试 → 换次优源；
-    /// 成功后 AES-128 解密再落盘。返回明文字节数。
-    async fn fetch_on_sources(
-        &self,
+    /// P68：统一分片回源入口（下载 worker 与 proxy 共用）：
+    /// 已落盘直接命中；否则同 (task, seq) 单飞共享一次在途回源，
+    /// 非 online 档位由单飞任务统一落盘，等待方全部断开时取消回源。
+    async fn fetch_segment_shared(
+        self: &Arc<Self>,
         task_id: &str,
         seg: &Segment,
         tag: &str,
-    ) -> Result<u64, String> {
+        mp_pool: Option<Arc<WorkerPool>>,
+        peer_wait_ms: u64,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(bytes) = self.read_segment(task_id, seg.seq) {
+            return Ok(bytes);
+        }
+        // P68：非 online 档位持有分片锁完成整次回源 —— 与 /file 流式回源互斥：
+        // 流式在写同一分片时先等流结束；整片回源在途时流式请求等落盘后直接命中，
+        // 避免同一块被源站重复拉取、避免双写最终分片文件。
+        let online = self.cache_mode_of(task_id).await == CacheMode::Online;
+        let stream_lock = if online {
+            None
+        } else {
+            Some(self.segment_lock(&(task_id.to_string(), seg.seq)))
+        };
+        let _seg_guard = match &stream_lock {
+            Some(lock) => Some(lock.clone().lock_owned().await),
+            None => None,
+        };
+        if let Some(bytes) = self.read_segment(task_id, seg.seq) {
+            return Ok(bytes);
+        }
+        let key = (task_id.to_string(), seg.seq);
+        let (flight, leader) = {
+            let mut map = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+            match map.get(&key) {
+                Some(f) => (f.clone(), false),
+                None => {
+                    let f = Arc::new(FetchFlight::new());
+                    map.insert(key.clone(), f.clone());
+                    (f, true)
+                }
+            }
+        };
+        if !leader {
+            // P68：命中已有单飞回源（没有重复向源站拉同一分片）
+            self.bump_pstat(task_id, |s| s.single_flight_hits += 1);
+        }
+        flight.waiters.fetch_add(1, Ordering::AcqRel);
+        let _guard = FlightWaitGuard {
+            flight: flight.clone(),
+            flights: &self.flights,
+            key: key.clone(),
+        };
+        if leader {
+            let this = self.clone();
+            let tid = task_id.to_string();
+            let seg = seg.clone();
+            let tag = tag.to_string();
+            let f = flight.clone();
+            let key2 = key.clone();
+            let handle = tokio::spawn(async move {
+                let res = this
+                    .fetch_segment_origin(&tid, &seg, mp_pool.as_deref(), peer_wait_ms)
+                    .await;
+                let result = match res {
+                    Ok(bytes) => {
+                        if this.cache_mode_of(&tid).await != CacheMode::Online {
+                            if let Err(e) = this.store_segment(&tid, seg.seq, &bytes, &tag) {
+                                eprintln!("[pf-engine] 分片落盘失败 seq={}: {e}", seg.seq);
+                            }
+                        }
+                        Ok(bytes)
+                    }
+                    Err(e) => Err(e),
+                };
+                f.complete(result);
+                let mut map = this.flights.lock().unwrap_or_else(|p| p.into_inner());
+                if map.get(&key2).is_some_and(|x| Arc::ptr_eq(x, &f)) {
+                    map.remove(&key2);
+                }
+            });
+            *flight.abort.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle.abort_handle());
+        }
+        let mut done_rx = flight.done.subscribe();
+        loop {
+            if let Some(res) = flight.result() {
+                return res;
+            }
+            if done_rx.changed().await.is_err() {
+                return flight.result().unwrap_or_else(|| Err("回源被取消".into()));
+            }
+        }
+    }
+
+    /// 单分片回源核心（P2 逐片换源）：健康度择优 → 失败同源重试 → 换次优源；
+    /// 成功后 AES-128 解密返回明文（落盘由调用方统一处理）。
+    /// P67：MP4 任务传入多进程池时，Range 拉取交给子进程写临时文件，主进程校验并读回。
+    async fn fetch_segment_origin(
+        &self,
+        task_id: &str,
+        seg: &Segment,
+        mp_pool: Option<&WorkerPool>,
+        peer_wait_ms: u64,
+    ) -> Result<Vec<u8>, String> {
         let mut exclude: Vec<usize> = Vec::new();
         let mut same_tried = 0usize;
         let mut last_idx = usize::MAX;
@@ -3939,10 +4353,17 @@ impl TaskManager {
             .get(task_id)
             .map(|t| t.protocol == pf_parser::Protocol::Mp4)
             .unwrap_or(false);
-        // P61：局域网 Peer 优先（后台预取可多等一会），命中即视为明文落盘，不走源站/二次解密
-        if let Some(plain) = self.peer_fetch_segment(task_id, seg, 3000).await {
-            self.store_segment(task_id, seg.seq, &plain, tag)?;
-            return Ok(plain.len() as u64);
+        // 多进程只接管 MP4 的明文 Range 分片；HLS/AES 与子进程失效时自动回退进程内下载
+        let mp_pool =
+            mp_pool.filter(|p| spread && seg.key.is_none() && seg.byterange.is_some() && p.healthy());
+        enum Fetched {
+            Bytes(Vec<u8>),
+            /// 子进程已写入临时分片：字节数 + 临时文件路径
+            File(u64, PathBuf),
+        }
+        // P61：局域网 Peer 优先，命中即视为明文落盘，不走源站/二次解密
+        if let Some(plain) = self.peer_fetch_segment(task_id, seg, peer_wait_ms).await {
+            return Ok(plain);
         }
         loop {
             let idx = {
@@ -3976,12 +4397,45 @@ impl TaskManager {
             }
             let uri = self.segment_uri_at(task_id, idx, seg.seq).await;
             let t0 = Instant::now();
-            let res = match uri {
-                Some(u) => fetch_range(self.http(), &u, seg.byterange).await,
+            let res: Result<Fetched, String> = match uri {
+                Some(u) => {
+                    let worker = mp_pool.filter(|p| p.healthy());
+                    match (worker, seg.byterange) {
+                        (Some(pool), Some(range)) => {
+                            let dir = self.store.cache_dir().join(task_id);
+                            pool.fetch(&u, range, &dir, seg.seq)
+                                .await
+                                .map(|(bytes, part)| Fetched::File(bytes, part))
+                        }
+                        _ => fetch_range(self.http(), &u, seg.byterange)
+                            .await
+                            .map(Fetched::Bytes),
+                    }
+                }
                 None => Err(format!("源{idx} 无 seq={} 分片（镜像不对齐）", seg.seq)),
             };
             match res {
-                Ok(bytes) => {
+                Ok(Fetched::File(bytes, part)) => {
+                    let lat = t0.elapsed().as_secs_f64();
+                    self.health_record(task_id, idx, true, lat, bytes).await;
+                    let data = std::fs::read(&part);
+                    let _ = std::fs::remove_file(&part);
+                    match data {
+                        Ok(data) if data.len() as u64 == bytes => return Ok(data),
+                        Ok(data) => {
+                            let msg = format!("源{idx} 分片长度不符: 期望 {bytes} 实际 {}", data.len());
+                            self.store
+                                .mark_segment(task_id, seg.seq, "failed", None, None, tries + 1);
+                            return Err(msg);
+                        }
+                        Err(e) => {
+                            self.store
+                                .mark_segment(task_id, seg.seq, "failed", None, None, tries + 1);
+                            return Err(format!("源{idx} 临时分片不可读: {e}"));
+                        }
+                    }
+                }
+                Ok(Fetched::Bytes(bytes)) => {
                     let lat = t0.elapsed().as_secs_f64();
                     self.health_record(task_id, idx, true, lat, bytes.len() as u64)
                         .await;
@@ -3989,12 +4443,12 @@ impl TaskManager {
                     let plain = match self.decrypt_for(task_id, seg, &bytes).await {
                         Ok(p) => p,
                         Err(e) => {
-                            self.store.mark_segment(task_id, seg.seq, "failed", None, None, tries + 1);
+                            self.store
+                                .mark_segment(task_id, seg.seq, "failed", None, None, tries + 1);
                             return Err(format!("源{idx} 解密失败: {e}"));
                         }
                     };
-                    self.store_segment(task_id, seg.seq, &plain, tag)?;
-                    return Ok(plain.len() as u64);
+                    return Ok(plain);
                 }
                 Err(e) => {
                     let lat = t0.elapsed().as_secs_f64();
@@ -4016,8 +4470,8 @@ impl TaskManager {
         Err(last_err)
     }
 
-    /// proxy 未命中回源：与健康度调度同一套择优 + 解密逻辑（返回明文，不落盘）
-    pub async fn proxy_fetch_segment(&self, task_id: &str, seq: u64) -> Result<Vec<u8>, String> {
+    /// proxy 未命中回源（P68）：走统一单飞管线（与下载 worker 共享在途回源、非 online 统一落盘）
+    pub async fn proxy_fetch_segment(self: &Arc<Self>, task_id: &str, seq: u64) -> Result<Vec<u8>, String> {
         let seg = {
             let media = self.media.lock().await;
             let ss = media.get(task_id).ok_or("任务不存在")?;
@@ -4028,81 +4482,378 @@ impl TaskManager {
                 .cloned()
                 .ok_or("segment not found")?
         };
-        // P61：局域网 Peer 优先（当前播放片最长等 600ms），未命中回退现有源站链路
-        if let Some(plain) = self.peer_fetch_segment(task_id, &seg, 600).await {
-            return Ok(plain);
-        }
-        let mut exclude: Vec<usize> = Vec::new();
-        let mut same_tried = 0usize;
-        let mut last_idx = usize::MAX;
-        let mut last_err = String::from("无可用源");
-        let mut tries = 0i64;
-        let mut round = 1usize;
-        let spread = self
-            .tasks
+        self.fetch_segment_shared(task_id, &seg, "prx", None, 600).await
+    }
+
+    /// P68：分片级互斥锁（同 task+seq 的流式回源与整片回源串行化）
+    fn segment_lock(&self, key: &(String, u64)) -> Arc<TokioMutex<()>> {
+        let mut map = self
+            .segment_locks
             .lock()
-            .await
-            .get(task_id)
-            .map(|t| t.protocol == pf_parser::Protocol::Mp4)
-            .unwrap_or(false);
-        loop {
-            let idx = {
-                let hs = self.healths.lock().await;
-                health::pick_source(
-                    hs.get(task_id).map(|v| v.as_slice()).unwrap_or(&[]),
-                    &exclude,
-                    Instant::now(),
-                    seq,
-                    spread,
-                )
-            };
-            let Some(idx) = idx else {
-                // 一轮里所有源都被排除：解冻再来一轮（源站整体抖动时不必换集）
-                if round < SOURCE_ROUNDS && tries < PROXY_SEGMENT_TRIES {
-                    round += 1;
-                    exclude.clear();
-                    same_tried = 0;
-                    last_idx = usize::MAX;
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    continue;
+            .unwrap_or_else(|p| p.into_inner());
+        if map.len() > 4096 {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        map.entry(key.clone())
+            .or_insert_with(|| Arc::new(TokioMutex::new(())))
+            .clone()
+    }
+
+    /// P68：字节级流式回源（MP4 /file 虚拟文件用）——只拉分片内 `need_lo..need_hi` 区间，
+    /// 收到多少推多少（首字节延迟 ≈ 源站首包而非整块）；非 online 档位 tee 到
+    /// `{seq}.stream.part`（`.stream.start` 记录起始偏移），断连/seek 后可从已收字节续传；
+    /// 整片收齐（start=0 且到片尾）原子落盘为 done。客户端断开（tx 关闭）立即取消回源。
+    pub async fn stream_segment_to(
+        self: &Arc<Self>,
+        task_id: &str,
+        seq: u64,
+        need_lo: u64,
+        need_hi: u64,
+        tx: mpsc::Sender<bytes::Bytes>,
+    ) -> Result<StreamReport, String> {
+        let seg = {
+            let media = self.media.lock().await;
+            let ss = media.get(task_id).ok_or("任务不存在")?;
+            ss.primary
+                .tracks
+                .first()
+                .and_then(|t| t.segments.iter().find(|s| s.seq == seq))
+                .cloned()
+                .ok_or("segment not found")?
+        };
+        if seg.key.is_some() {
+            return Err("流式回源仅支持明文分片".into());
+        }
+        let Some((off, len)) = seg.byterange else {
+            return Err("流式回源需要 byterange 分片".into());
+        };
+        let need_hi = need_hi.min(len);
+        if need_lo >= need_hi {
+            return Ok(StreamReport::default());
+        }
+        let mut report = StreamReport::default();
+        let stream_t0 = Instant::now();
+        let online = self.cache_mode_of(task_id).await == CacheMode::Online;
+
+        // 完整命中：直接切片推送（不再回源）
+        if let Some(bytes) = self.read_segment(task_id, seq) {
+            report.sent = send_cached_slice(&tx, &bytes, need_lo, need_hi).await;
+            return Ok(report);
+        }
+
+        // 同分片串行：避免与下载 worker / 并发请求重复回源、重复写同一部分文件
+        let lock = self.segment_lock(&(task_id.to_string(), seq));
+        let _guard = lock.lock_owned().await;
+        if let Some(bytes) = self.read_segment(task_id, seq) {
+            report.sent = send_cached_slice(&tx, &bytes, need_lo, need_hi).await;
+            return Ok(report);
+        }
+
+        let dir = self.store.cache_dir().join(task_id);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建任务目录失败: {e}"))?;
+        let part_path = dir.join(format!("{seq:08}.stream.part"));
+        let start_path = dir.join(format!("{seq:08}.stream.start"));
+
+        // 部分缓存：确定已连续覆盖的 [start_off, stored_end)
+        let mut start_off = need_lo;
+        let mut stored_end = need_lo;
+        let mut reusable = false;
+        if !online {
+            let saved_start = std::fs::read_to_string(&start_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let saved_len = std::fs::metadata(&part_path).ok().map(|m| m.len());
+            if let (Some(s), Some(n)) = (saved_start, saved_len) {
+                let end = s.saturating_add(n);
+                if s <= need_lo && need_lo <= end {
+                    start_off = s;
+                    stored_end = end;
+                    reusable = true;
                 }
-                break;
-            };
-            if idx == last_idx {
-                same_tried += 1;
-            } else {
-                same_tried = 0;
-                last_idx = idx;
             }
-            let uri = self.segment_uri_at(task_id, idx, seq).await;
-            let t0 = Instant::now();
-            let res = match uri {
-                Some(u) => fetch_range(self.http(), &u, seg.byterange).await,
-                None => Err(format!("源{idx} 无 seq={seq} 分片")),
-            };
-            match res {
-                Ok(bytes) => {
-                    let lat = t0.elapsed().as_secs_f64();
-                    self.health_record(task_id, idx, true, lat, bytes.len() as u64)
-                        .await;
-                    return self.decrypt_for(task_id, &seg, &bytes).await;
+            if !reusable {
+                let _ = std::fs::remove_file(&part_path);
+                let _ = std::fs::remove_file(&start_path);
+            }
+        }
+        let mut origin_pos = need_lo;
+        if reusable && stored_end > need_lo {
+            // 先推送部分缓存中已覆盖的字节
+            let serve_to = stored_end.min(need_hi);
+            let mut f = std::fs::File::open(&part_path)
+                .map_err(|e| format!("打开部分缓存失败: {e}"))?;
+            let offset = need_lo - start_off;
+            if offset > 0 {
+                f.seek(SeekFrom::Start(offset))
+                    .map_err(|e| format!("定位部分缓存失败: {e}"))?;
+            }
+            let mut remain = serve_to - need_lo;
+            let mut buf = vec![0u8; STREAM_PUSH_BYTES];
+            while remain > 0 {
+                let want = (remain as usize).min(buf.len());
+                let n = f
+                    .read(&mut buf[..want])
+                    .map_err(|e| format!("读取部分缓存失败: {e}"))?;
+                if n == 0 {
+                    break;
                 }
-                Err(e) => {
-                    let lat = t0.elapsed().as_secs_f64();
-                    self.health_record(task_id, idx, false, lat, 0).await;
-                    last_err = format!("源{idx}: {e}");
-                    if same_tried + 1 >= PROXY_SAME_SOURCE_TRIES {
+                if tx
+                    .send(bytes::Bytes::copy_from_slice(&buf[..n]))
+                    .await
+                    .is_err()
+                {
+                    return Ok(report); // 客户端断开：保留部分缓存供下次续传
+                }
+                report.sent += n as u64;
+                self.bump_pstat(task_id, |s| s.stream_resume_bytes += n as u64);
+                remain -= n as u64;
+            }
+            let served_end = serve_to - remain;
+            stored_end = served_end;
+            origin_pos = served_end;
+        }
+
+        // tee 部分缓存（online 不落盘）
+        let mut tee: Option<std::fs::File> = None;
+        if !online {
+            if !reusable {
+                std::fs::write(&start_path, start_off.to_string())
+                    .map_err(|e| format!("写部分缓存元信息失败: {e}"))?;
+                tee = Some(
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&part_path)
+                        .map_err(|e| format!("创建部分缓存失败: {e}"))?,
+                );
+            } else {
+                tee = Some(
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&part_path)
+                        .map_err(|e| format!("打开部分缓存失败: {e}"))?,
+                );
+            }
+        }
+
+        // 多源流式回源：失败/提前断流从已收位置续传（部分缓存已 tee 落盘）
+        if origin_pos < need_hi {
+            let spread = self
+                .tasks
+                .lock()
+                .await
+                .get(task_id)
+                .map(|t| t.protocol == pf_parser::Protocol::Mp4)
+                .unwrap_or(false);
+            let mut exclude: Vec<usize> = Vec::new();
+            let mut same_tried = 0usize;
+            let mut last_idx = usize::MAX;
+            let mut last_err = String::from("无可用源");
+            let mut tries = 0i64;
+            let mut round = 1usize;
+            while origin_pos < need_hi {
+                let idx = {
+                    let hs = self.healths.lock().await;
+                    health::pick_source(
+                        hs.get(task_id).map(|v| v.as_slice()).unwrap_or(&[]),
+                        &exclude,
+                        Instant::now(),
+                        seq,
+                        spread,
+                    )
+                };
+                let Some(idx) = idx else {
+                    if round < SOURCE_ROUNDS && tries < RETRY_PER_SEGMENT as i64 {
+                        round += 1;
+                        exclude.clear();
+                        same_tried = 0;
+                        last_idx = usize::MAX;
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        continue;
+                    }
+                    break;
+                };
+                if idx == last_idx {
+                    same_tried += 1;
+                } else {
+                    same_tried = 0;
+                    last_idx = idx;
+                }
+                let uri = self.segment_uri_at(task_id, idx, seq).await;
+                let t0 = Instant::now();
+                let attempt_start = origin_pos;
+                let Some(u) = uri else {
+                    self.health_record(task_id, idx, false, t0.elapsed().as_secs_f64(), 0)
+                        .await;
+                    last_err = format!("源{idx} 无 seq={seq} 分片");
+                    exclude.push(idx);
+                    tries += 1;
+                    if tries >= RETRY_PER_SEGMENT as i64 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(RETRY_BACKOFF_MS << tries.min(4)))
+                        .await;
+                    continue;
+                };
+                // P68：首段限长 256KiB，后续再按需续拉，缩短 seek 首帧等待
+                let fetch_end = if need_hi - origin_pos > STREAM_FIRST_SPAN {
+                    origin_pos + STREAM_FIRST_SPAN
+                } else {
+                    need_hi
+                };
+                let req = self
+                    .http()
+                    .get(&u)
+                    .header("Range", format!("bytes={}-{}", off + origin_pos, off + fetch_end - 1));
+                let resp = match req.send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.health_record(task_id, idx, false, t0.elapsed().as_secs_f64(), 0)
+                            .await;
+                        last_err = format!("源{idx}: {e}");
+                        if same_tried + 1 >= SAME_SOURCE_TRIES {
+                            exclude.push(idx);
+                        }
+                        tries += 1;
+                        if tries >= RETRY_PER_SEGMENT as i64 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(RETRY_BACKOFF_MS << tries.min(4)))
+                            .await;
+                        continue;
+                    }
+                };
+                let status = resp.status();
+                let accept = status == reqwest::StatusCode::PARTIAL_CONTENT
+                    || (status.is_success() && off + origin_pos == 0 && fetch_end == len);
+                if !accept {
+                    self.health_record(task_id, idx, false, t0.elapsed().as_secs_f64(), 0)
+                        .await;
+                    last_err = format!("源{idx}: HTTP {status}");
+                    if same_tried + 1 >= SAME_SOURCE_TRIES {
                         exclude.push(idx);
                     }
+                    tries += 1;
+                    if tries >= RETRY_PER_SEGMENT as i64 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(RETRY_BACKOFF_MS << tries.min(4)))
+                        .await;
+                    continue;
                 }
-            }
-            tries += 1;
-            if tries >= PROXY_SEGMENT_TRIES {
+                let mut stream = resp.bytes_stream();
+                let mut fail: Option<String> = None;
+                let mut client_gone = false;
+                while origin_pos < fetch_end {
+                    let next = tokio::select! {
+                        _ = tx.closed() => { client_gone = true; break; }
+                        item = stream.next() => item,
+                    };
+                    let Some(item) = next else { break };
+                    match item {
+                        Ok(chunk) => {
+                            let remaining = (fetch_end - origin_pos) as usize;
+                            let data = if chunk.len() > remaining {
+                                &chunk[..remaining]
+                            } else {
+                                &chunk[..]
+                            };
+                            if data.is_empty() {
+                                continue;
+                            }
+                            if report.origin_bytes == 0 {
+                                let ms = stream_t0.elapsed().as_millis() as u64;
+                                self.bump_pstat(task_id, |s| s.stream_first_byte_ms = ms);
+                            }
+                            if let Some(f) = tee.as_mut() {
+                                if let Err(e) = f.write_all(data) {
+                                    fail = Some(format!("写部分缓存失败: {e}"));
+                                    break;
+                                }
+                            }
+                            if tx.send(bytes::Bytes::copy_from_slice(data)).await.is_err() {
+                                client_gone = true;
+                                break;
+                            }
+                            report.sent += data.len() as u64;
+                            report.origin_bytes += data.len() as u64;
+                            origin_pos += data.len() as u64;
+                            stored_end = origin_pos;
+                        }
+                        Err(e) => {
+                            fail = Some(format!("读取响应失败: {e}"));
+                            break;
+                        }
+                    }
+                }
+                if client_gone {
+                    self.health_record(
+                        task_id,
+                        idx,
+                        true,
+                        t0.elapsed().as_secs_f64(),
+                        report.origin_bytes,
+                    )
+                    .await;
+                    return Ok(report);
+                }
+                if fail.is_none() && origin_pos < fetch_end {
+                    fail = Some("源响应提前结束".into());
+                }
+                if let Some(e) = fail {
+                    self.health_record(task_id, idx, false, t0.elapsed().as_secs_f64(), 0)
+                        .await;
+                    last_err = format!("源{idx}: {e}");
+                    if same_tried + 1 >= SAME_SOURCE_TRIES {
+                        exclude.push(idx);
+                    }
+                    tries += 1;
+                    if tries >= RETRY_PER_SEGMENT as i64 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(RETRY_BACKOFF_MS << tries.min(4)))
+                        .await;
+                    continue;
+                }
+                self.health_record(
+                    task_id,
+                    idx,
+                    true,
+                    t0.elapsed().as_secs_f64(),
+                    origin_pos - attempt_start,
+                )
+                .await;
+                if origin_pos < need_hi {
+                    continue; // 首段切片完成，续拉剩余区间
+                }
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(PROXY_RETRY_BACKOFF_MS << tries.min(3))).await;
+            if origin_pos < need_hi {
+                drop(tee);
+                return Err(last_err);
+            }
         }
-        Err(last_err)
+
+        // 整片收齐（起始偏移 0 且覆盖到片尾）→ 原子落盘 done
+        drop(tee);
+        if !online && start_off == 0 && stored_end >= len {
+            let final_path = self.store.segment_path(task_id, seq);
+            let _ = std::fs::remove_file(&final_path);
+            if std::fs::rename(&part_path, &final_path).is_ok() {
+                let _ = std::fs::remove_file(&start_path);
+                self.store.mark_segment(
+                    task_id,
+                    seq,
+                    "done",
+                    Some(len),
+                    Some(final_path.to_string_lossy().as_ref()),
+                    0,
+                );
+            }
+        }
+        Ok(report)
     }
 
     /// 源 idx 上 seq 分片的绝对 URL（镜像独立 MediaIR，按 seq 对齐）
@@ -4189,10 +4940,20 @@ impl TaskManager {
     /// 播放头锚点更新（proxy /seg 请求驱动）：跳跃 >2 片视为 seek；
     /// 同时节流落库 last_played_at（清理器「正在播放/最久未播放」依据）
     pub async fn note_playhead(&self, task_id: &str, seq: u64) {
-        let mut ph = self.playheads.lock().await;
-        let seek = matches!(ph.get(task_id), Some(&old) if old.abs_diff(seq) > 2);
-        ph.insert(task_id.to_string(), seq);
-        drop(ph);
+        let protocol = self.tasks.lock().await.get(task_id).map(|t| t.protocol);
+        let (seek, first_anchor) = {
+            let mut ph = self.playheads.lock().await;
+            let prev = ph.get(task_id).copied();
+            let seek = prev.is_some_and(|old| is_playhead_seek(protocol, old, seq));
+            ph.insert(task_id.to_string(), seq);
+            (seek, prev.is_none())
+        };
+        // P68：seek/首次锚点递增抢占代际，唤醒下载 worker 取消远离新播放头的在途回源
+        if seek || first_anchor {
+            if let Some(tx) = self.seek_txs.lock().await.get(task_id) {
+                tx.send_modify(|e| *e = e.wrapping_add(1));
+            }
+        }
         if seek {
             self.log("info", format!("检测到 seek：播放头跳至分片 {seq}，调度重排"))
                 .await;
@@ -4233,6 +4994,13 @@ impl TaskManager {
                 }
             }
         }
+    }
+
+    /// P68：更新代理/调度扩展统计（不存在则创建默认项）
+    fn bump_pstat(&self, task_id: &str, f: impl FnOnce(&mut ProxyStat)) {
+        let mut m = self.pstats.lock().unwrap_or_else(|p| p.into_inner());
+        let s = m.entry(task_id.to_string()).or_default();
+        f(s);
     }
 
     pub fn stat_proxy_hit(&self, task_id: &str, bytes: usize) {
@@ -4348,6 +5116,9 @@ impl TaskManager {
             Some(final_path.to_string_lossy().as_ref()),
             0,
         );
+        // P68：整片落盘后清理同片流式部分缓存（避免残留）
+        let _ = std::fs::remove_file(dir.join(format!("{seq:08}.stream.part")));
+        let _ = std::fs::remove_file(dir.join(format!("{seq:08}.stream.start")));
         Ok(())
     }
 
@@ -4414,6 +5185,45 @@ impl TaskManager {
     }
 }
 
+/// P68：moov 预取上限（避免异常布局把整文件当 moov 预取，16 块 = 16MiB）
+const MOOV_PREFETCH_MAX_CHUNKS: u64 = 16;
+
+/// P68：计算起播需要预取的 moov 分片闭区间。
+/// faststart → None；已知尾部 moov 区间 → 覆盖该区间的全部分块（含 64 位 mdat 布局）；
+/// 未知尾部布局 → 保底末块。
+fn moov_prefetch_seq_range(
+    faststart: bool,
+    moov_range: Option<(u64, u64)>,
+    content_length: u64,
+    chunk: u64,
+) -> Option<(u64, u64)> {
+    if faststart || chunk == 0 || content_length == 0 {
+        return None;
+    }
+    let last = (content_length - 1) / chunk;
+    match moov_range {
+        Some((start, len)) if len > 0 => {
+            let first = (start / chunk).min(last);
+            let last_moov = ((start.saturating_add(len).saturating_sub(1)) / chunk)
+                .min(last)
+                .min(first.saturating_add(MOOV_PREFETCH_MAX_CHUNKS - 1));
+            Some((first, last_moov))
+        }
+        _ => Some((last, last)),
+    }
+}
+
+/// P68：MP4 分块几何是否一致（旧缓存兼容校验：分块数与每块 byterange 完全相同）
+fn mp4_geometry_matches(old: &MediaIR, new: &MediaIR) -> bool {
+    let old_segs = old.tracks.first().map(|t| t.segments.as_slice()).unwrap_or(&[]);
+    let new_segs = new.tracks.first().map(|t| t.segments.as_slice()).unwrap_or(&[]);
+    old_segs.len() == new_segs.len()
+        && old_segs
+            .iter()
+            .zip(new_segs)
+            .all(|(a, b)| a.byterange == b.byterange)
+}
+
 /// 镜像对齐校验：分片数一致且时长差 ≤ max(10%, 1s)（HLS 禁止跨源混拼的前提）
 fn aligns(a: &MediaIR, b: &MediaIR) -> bool {
     let sa = a.tracks.first().map(|t| t.segments.len()).unwrap_or(0);
@@ -4426,8 +5236,25 @@ fn aligns(a: &MediaIR, b: &MediaIR) -> bool {
     (da - db).abs() <= (da * ALIGN_TOLERANCE).max(1.0)
 }
 
+/// P68：把已缓存字节的 [lo, hi) 切片推给流式响应体（客户端断开即停止）
+async fn send_cached_slice(tx: &mpsc::Sender<bytes::Bytes>, bytes: &[u8], lo: u64, hi: u64) -> u64 {
+    let lo = (lo as usize).min(bytes.len());
+    let hi = (hi as usize).min(bytes.len());
+    if lo >= hi {
+        return 0;
+    }
+    let mut sent = 0u64;
+    for part in bytes[lo..hi].chunks(STREAM_PUSH_BYTES) {
+        if tx.send(bytes::Bytes::copy_from_slice(part)).await.is_err() {
+            break;
+        }
+        sent += part.len() as u64;
+    }
+    sent
+}
+
 /// 带 Range 的 GET（BYTERANGE 单文件变体必须带 Range，否则整文件下载）
-async fn fetch_range(
+pub(crate) async fn fetch_range(
     client: &reqwest::Client,
     url: &str,
     byterange: Option<(u64, u64)>,
@@ -4556,6 +5383,33 @@ fn retain_ms(days: f64) -> Option<i64> {
         None
     } else {
         Some((days * 86_400_000.0) as i64)
+    }
+}
+
+/// P68：MP4 分块下播放器可能按大 Range 顺序前进（向前跳过若干块属正常消费），
+/// 仅回退 >2 块或向前跳超过该块数才视为 seek，避免误伤顺序读
+const MP4_SEEK_FORWARD_CHUNKS: u64 = 16;
+
+/// P68：播放头跳变是否视为 seek（需要抢占在途旧回源）
+fn is_playhead_seek(protocol: Option<Protocol>, old: u64, seq: u64) -> bool {
+    match protocol {
+        Some(Protocol::Mp4) => seq + 2 < old || seq > old + MP4_SEEK_FORWARD_CHUNKS,
+        _ => old.abs_diff(seq) > 2,
+    }
+}
+
+/// P68：seek 抢占时保留仍在「新播放头近邻窗口」内的在途分片（避免顺序读/起播误取消）
+fn in_seek_keep_window(seq: u64, anchor: Option<u64>, mode: CacheMode, live: bool) -> bool {
+    if live && mode == CacheMode::Precache {
+        return in_schedule_window(seq, anchor, CacheMode::Stream, live);
+    }
+    match mode {
+        CacheMode::Online => false,
+        CacheMode::Stream => in_schedule_window(seq, anchor, mode, live),
+        CacheMode::Precache => match anchor {
+            Some(a) => seq + 4 >= a && seq <= a + 16,
+            None => true,
+        },
     }
 }
 
@@ -4761,12 +5615,22 @@ mod tests {
         let tm = TaskManager::new(store);
         let mut rx = tm.subscribe();
         tm.stat_proxy_hit("t1", 100);
+        tm.bump_pstat("t1", |s| {
+            s.seek_preempts += 1;
+            s.single_flight_hits += 2;
+            s.stream_first_byte_ms = 35;
+            s.stream_resume_bytes += 64;
+        });
         tm.push_proxy_stats_throttled("t1");
         match rx.try_recv() {
             Ok(EngineEvent::ProxyStats { task_id, stats }) => {
                 assert_eq!(task_id, "t1");
                 assert_eq!(stats.cache_hits, 1);
                 assert_eq!(stats.bytes_served, 100);
+                assert_eq!(stats.seek_preempts, 1);
+                assert_eq!(stats.single_flight_hits, 2);
+                assert_eq!(stats.stream_first_byte_ms, 35);
+                assert_eq!(stats.stream_resume_bytes, 64);
             }
             other => panic!("应收到 ProxyStats 事件，实际: {}", matches!(other, Ok(_))),
         }
@@ -4869,6 +5733,72 @@ mod tests {
         assert!(!in_schedule_window(0, None, CacheMode::Online, true));
     }
 
+    /// P68：moov 预取分片区间（精确尾部区间 → 覆盖全部分块；未知 → 保底末块；faststart → 不预取）
+    #[test]
+    fn moov_prefetch_range_calc() {
+        let chunk = 1024 * 1024;
+        let len = 100 * 1024 * 1024;
+        // faststart：不预取
+        assert_eq!(moov_prefetch_seq_range(true, None, len, chunk), None);
+        // 尾部 moov 跨 3 块：start=97.5MiB, len=3MiB → 分片 97..=100? 100MiB=100 块 0..99
+        let start = 97 * chunk + chunk / 2;
+        let moov_len = 3 * chunk;
+        let (a, b) = moov_prefetch_seq_range(false, Some((start, moov_len)), len, chunk).unwrap();
+        assert_eq!(a, 97);
+        assert_eq!(b, 99); // 被总块数夹住
+        // 小 moov 只占末块
+        let (a, b) =
+            moov_prefetch_seq_range(false, Some((99 * chunk + 100, 500)), len, chunk).unwrap();
+        assert_eq!((a, b), (99, 99));
+        // 未知尾部布局：保底末块
+        assert_eq!(
+            moov_prefetch_seq_range(false, None, len, chunk),
+            Some((99, 99))
+        );
+        // 超长区间被上限截断
+        let (a, b) =
+            moov_prefetch_seq_range(false, Some((10 * chunk, 40 * chunk)), len, chunk).unwrap();
+        assert_eq!((a, b), (10, 25));
+    }
+
+    /// P68：MP4 分块几何兼容判定（4MiB 旧缓存 vs 1MiB/512KiB 新分块必须判定不一致以清理）
+    #[test]
+    fn mp4_geometry_change_detected() {
+        let url = "https://cdn.example.com/v.mp4";
+        let old = pf_parser::build_mp4_ir(url, 10 * 1024 * 1024, 4 * 1024 * 1024);
+        let new = pf_parser::build_mp4_ir(url, 10 * 1024 * 1024, 1024 * 1024);
+        let small = pf_parser::build_mp4_ir(url, 10 * 1024 * 1024, 512 * 1024);
+        assert!(!mp4_geometry_matches(&old, &new));
+        assert!(!mp4_geometry_matches(&new, &small));
+        assert!(mp4_geometry_matches(&new, &new.clone()));
+    }
+
+    /// P68：seek 判定与抢占保留窗口（HLS 严格 / MP4 容忍大 Range 顺序前进）
+    #[test]
+    fn seek_detection_and_keep_window() {
+        // HLS：顺序推进不触发，跳 >2 触发
+        assert!(!is_playhead_seek(Some(Protocol::Hls), 10, 11));
+        assert!(!is_playhead_seek(Some(Protocol::Hls), 10, 12));
+        assert!(is_playhead_seek(Some(Protocol::Hls), 10, 13));
+        assert!(!is_playhead_seek(Some(Protocol::Hls), 10, 8));
+        assert!(is_playhead_seek(Some(Protocol::Hls), 10, 7));
+        // MP4：向前跳 16 块内（大 Range 顺序读）不触发；回退 >2 或前进 >16 触发
+        assert!(!is_playhead_seek(Some(Protocol::Mp4), 10, 26));
+        assert!(is_playhead_seek(Some(Protocol::Mp4), 10, 27));
+        assert!(!is_playhead_seek(Some(Protocol::Mp4), 10, 8));
+        assert!(is_playhead_seek(Some(Protocol::Mp4), 10, 7));
+        // 保留窗口：新锚点附近 [-4, +16] 内的在途片继续下；远离的被抢占
+        assert!(in_seek_keep_window(100, Some(100), CacheMode::Precache, false));
+        assert!(in_seek_keep_window(96, Some(100), CacheMode::Precache, false));
+        assert!(in_seek_keep_window(116, Some(100), CacheMode::Precache, false));
+        assert!(!in_seek_keep_window(95, Some(100), CacheMode::Precache, false));
+        assert!(!in_seek_keep_window(117, Some(100), CacheMode::Precache, false));
+        // stream 沿用窗口谓词；precache 无锚点（尚未起播）不抢占
+        assert!(in_seek_keep_window(110, Some(100), CacheMode::Stream, false));
+        assert!(!in_seek_keep_window(120, Some(100), CacheMode::Stream, false));
+        assert!(in_seek_keep_window(999, None, CacheMode::Precache, false));
+    }
+
     #[test]
     fn prefetch_yields_only_to_another_playing_task() {
         // 播放任务还在出网 + 本 job 是另一集的预取 → 让路
@@ -4942,16 +5872,22 @@ mod tests {
     /// 无锚点/stream 保持 P59 对半分。
     #[test]
     fn focus_claim_split_and_anchor_generation() {
-        // 无锚点：沿用对半分
-        assert_eq!(claim_split_mid(70, 1053, None, CacheMode::Precache), 70 + (983 + 1) / 2);
+        // 无锚点 + 2 个空闲槽：对半分
+        assert_eq!(claim_split_mid(70, 1053, None, CacheMode::Precache, 2), 70 + (983 + 1) / 2);
         // 有锚点 + precache：限制首块 24 片
-        assert_eq!(claim_split_mid(70, 1053, Some(70), CacheMode::Precache), 94);
-        // 剩余不足 24 片：仍按对半分（切分点不超过块长度）
-        assert_eq!(claim_split_mid(70, 80, Some(70), CacheMode::Precache), 75);
+        assert_eq!(claim_split_mid(70, 1053, Some(70), CacheMode::Precache, 2), 94);
+        // 剩余不足 24 片：按槽位均分（切分点不超过块长度）
+        assert_eq!(claim_split_mid(70, 80, Some(70), CacheMode::Precache, 2), 75);
         // 单片
-        assert_eq!(claim_split_mid(70, 71, Some(70), CacheMode::Precache), 71);
-        // stream 模式仍对半分
-        assert_eq!(claim_split_mid(93, 115, Some(100), CacheMode::Stream), 93 + 23 / 2);
+        assert_eq!(claim_split_mid(70, 71, Some(70), CacheMode::Precache, 2), 71);
+        // stream 模式 + 2 个空闲槽：对半分
+        assert_eq!(claim_split_mid(93, 115, Some(100), CacheMode::Stream, 2), 93 + 23 / 2);
+        // P67：8 片 / 4 个空闲槽 → 每块 2 片，不再切成 4/2/1/1
+        assert_eq!(claim_split_mid(0, 8, None, CacheMode::Precache, 4), 2);
+        // P67：8 片 / 8 个空闲槽 → 每块 1 片，多进程可瞬间铺满全部连接
+        assert_eq!(claim_split_mid(0, 8, None, CacheMode::Precache, 8), 1);
+        // P67：256 片 / 4 个空闲槽 → 每块 64 片，四路均衡
+        assert_eq!(claim_split_mid(0, 256, None, CacheMode::Precache, 4), 64);
 
         // 代际：首锚点触发一次；平滑推进不触发；seek 跳变触发
         let mut st = AnchorState::default();

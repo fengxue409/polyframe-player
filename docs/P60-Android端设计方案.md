@@ -277,6 +277,8 @@ export NDK_HOME="D:/MyWorks/2024/Android/SDK/ndk/27.2.12479018"
 export PATH="$HOME/.cargo/bin:$PATH"
 ```
 
+**推荐入口（P64 起）**：`apps/desktop/scripts/android.mjs` 会自动定位 NDK（`NDK_HOME` / `ANDROID_NDK_HOME` / `ANDROID_HOME/ndk/<最新>` / 系统默认 SDK 路径），为 `aarch64-linux-android` 注入 `CC/CXX/AR/RANLIB/linker`（优先 API 26 clang wrapper，与 minSdk 26 对齐），补齐 `~/.cargo/bin` 到 `PATH`，并在编译前清理 `tauri-plugin-*` 残留的 `android/.tauri`（避免重复构建报 `os error 183`）。因此直接跑 `pnpm android:check` / `pnpm android:build` 不再需要手动导出 NDK 工具链变量（`ANDROID_HOME` 或 `NDK_HOME` 至少能定位到 NDK 即可）。
+
 ### 9.2 P0 实测结果
 
 - **内核库化**：`pf-core` 已拆为 `lib.rs`（`CoreConfig` / `CoreHandle` / `start()` / `default_data_root()`）+ 桌面薄 `main.rs`；数据目录支持 `PF_DATA_DIR` 覆盖；`pf-mpv` 改为 `[target.'cfg(windows)'.dependencies]`，非 Windows 的 `mpv.*` RPC 返回 -32001。
@@ -305,11 +307,11 @@ cargo check -p pf-core
 cargo test --workspace
 pnpm smoke
 
-# Android 目标检查（需 9.1 的环境变量 + NDK linker/CC/AR）
-cargo check --target aarch64-linux-android -p pf-core
+# Android 目标检查（自动注入 NDK clang/linker 与清理插件残留，根目录执行）
+pnpm android:check
 
-# 构建 debug APK（在 apps/desktop；首次会先 build 前端）
-pnpm exec tauri android build --debug --apk --target aarch64 --ci
+# 构建 debug APK（自动注入 NDK 环境；首次会先 build 前端）
+pnpm android:build
 ```
 
 ## 10. 后续待记录

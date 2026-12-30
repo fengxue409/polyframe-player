@@ -35,6 +35,7 @@ http-body-util = "0.1"
 # Rustls 使用内置公开信任根与系统信任根，HTTPS 无需依赖 Windows Schannel 凭据。
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "charset", "http2", "system-proxy", "gzip", "stream", "json"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+bytes = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rand = "0.8"
 url = "2"

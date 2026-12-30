@@ -106,6 +106,9 @@ const playStateLabel = computed(() => {
   return videoEl.value?.paused ? '已暂停' : '播放中'
 })
 
+/** 有东西在播或还留着播放上下文时才允许「结束播放」 */
+const canEndPlayback = computed(() => store.playing || store.miniActive || !!playCtx.value)
+
 /** 采集站简介常带 HTML（<p>、&nbsp;）：剥标签 + 还原实体 + 压缩空白（与详情弹层同款） */
 function cleanRichText(raw: string): string {
   if (!raw) return ''
@@ -306,6 +309,38 @@ watch(
 )
 
 /**
+ * 起播打点（历史记录）：补上下文 + 落一条历史记录（内核按「片」去重）。
+ * 私密模式下 history.record 自己会静默跳过；关闭私密时也复用这里补记当前播放。
+ */
+function recordPlaybackHistory(): void {
+  const lp = store.lastPlay
+  if (!lp) return
+  const t = store.tasks.find((x) => x.id === lp.taskId)
+  const cur = catalog.currentEpisode
+  // 起播方没给上下文（媒体库/任务页/网盘）→ 兜一个只有标题的散片上下文
+  if (cur?.url !== lp.url && (catalog.playCtx?.historyKey || catalog.playCtx?.title !== (t?.title || lp.title))) {
+    catalog.setLooseContext(t?.title || lp.title || '', '本地任务')
+  }
+  const ctx = catalog.playCtx
+  const resumedFromUrl = ctx?.resumedFromUrl
+  if (ctx && resumedFromUrl) ctx.resumedFromUrl = undefined
+  void history.record({
+    title: ctx?.title || t?.title || lp.title || '未命名',
+    episodeName: ctx?.subtitle ?? '',
+    // 存原始 URL 而非代理地址：代理 token 每次启动轮换，存了也没法复用
+    episodeUrl: lp.url,
+    siteName: ctx?.siteName ?? '',
+    api: ctx?.api,
+    vodId: ctx?.vodId,
+    historyKey: ctx?.historyKey,
+    resumedFromUrl,
+    poster: ctx?.poster,
+    groups: ctx?.groups?.length ? ctx.groups : undefined,
+    groupIndex: ctx?.groupIndex ?? 0
+  })
+}
+
+/**
  * P27 起播收口：每次「真的开始播」都会自增 `store.playSeq`，
  * 这里做两件事（顺序固定：先补上下文，再打点）：
  *   1) 任务起播（媒体库/任务页/网盘/解析）没有同名上下文时补一个「散片」上下文；
@@ -319,31 +354,7 @@ watch(
   () => {
     // 新一轮起播：自动重试额度重置（每轮只救一次）
     autoRetried = false
-    const lp = store.lastPlay
-    if (!lp) return
-    const t = store.tasks.find((x) => x.id === lp.taskId)
-    const cur = catalog.currentEpisode
-    // 起播方没给上下文（媒体库/任务页/网盘）→ 兜一个只有标题的散片上下文
-    if (cur?.url !== lp.url && (catalog.playCtx?.historyKey || catalog.playCtx?.title !== (t?.title || lp.title))) {
-      catalog.setLooseContext(t?.title || lp.title || '', '本地任务')
-    }
-    const ctx = catalog.playCtx
-    const resumedFromUrl = ctx?.resumedFromUrl
-    if (ctx && resumedFromUrl) ctx.resumedFromUrl = undefined
-    void history.record({
-      title: ctx?.title || t?.title || lp.title || '未命名',
-      episodeName: ctx?.subtitle ?? '',
-      // 存原始 URL 而非代理地址：代理 token 每次启动轮换，存了也没法复用
-      episodeUrl: lp.url,
-      siteName: ctx?.siteName ?? '',
-      api: ctx?.api,
-      vodId: ctx?.vodId,
-      historyKey: ctx?.historyKey,
-      resumedFromUrl,
-      poster: ctx?.poster,
-      groups: ctx?.groups?.length ? ctx.groups : undefined,
-      groupIndex: ctx?.groupIndex ?? 0
-    })
+    recordPlaybackHistory()
     // 起播后补一次片源列表：收藏/历史/本地任务起播时上下文里往往只有 1 个片源
     void catalog.syncPlaySources()
     // 播放源自动检测：可播性 + 最高支持分辨率，不可用的源自动剔除
@@ -352,6 +363,14 @@ watch(
     void catalog.syncPlaySeasons()
   },
   { flush: 'post' }
+)
+
+// 播放中关闭私密模式：补记当前这一条，后续进度才能落到新行上
+watch(
+  () => store.privateMode,
+  (on, was) => {
+    if (!on && was && (store.playing || store.miniActive)) recordPlaybackHistory()
+  }
 )
 
 // 回到播放页时再补一次（上次同步失败 / 站点刚增减），已同步过则直接跳过
@@ -2543,7 +2562,33 @@ async function onPlay(): Promise<void> {
   }
 }
 function onStop(): void {
+  flushProgress()
   if (videoEl.value) store.stop(videoEl.value)
+}
+
+/**
+ * 结束播放：落进度 → 停播（含小窗/双内核）→ 清空播放上下文 → 返回进入播放页前的页面。
+ * 与「停止」的区别：停止只停媒体并保留侧栏上下文；结束播放是收尾离场。
+ */
+async function onEndPlayback(): Promise<void> {
+  flushProgress()
+  if (document.fullscreenElement) {
+    await document.exitFullscreen().catch(() => {})
+  }
+  store.stop(videoEl.value ?? undefined)
+  catalog.clearQueue()
+  store.playerError = ''
+  store.sourceTaskId = ''
+  store.lastPlay = null
+  store.url = ''
+  store.miniTitle = ''
+  playPos.value = 0
+  playDur.value = 0
+  videoDuration.value = 0
+  stallHint.value = ''
+  stallStuck.value = false
+  const back = store.returnRoute
+  store.go(back && back !== 'player' ? back : 'home')
 }
 
 /** 独立小窗开关：开着就返回大屏，否则把当前画面交棒给小窗 */
@@ -3019,6 +3064,17 @@ function pct(x: number): string {
                   />
                 </svg>
               </button>
+              <button
+                class="fs-icon tip-end"
+                :disabled="!canEndPlayback"
+                data-tip="结束播放"
+                aria-label="结束播放"
+                @click="onEndPlayback"
+              >
+                <svg class="ico-stop" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+                  <rect x="3.2" y="3.2" width="9.6" height="9.6" rx="1.6" fill="currentColor" />
+                </svg>
+              </button>
             </div>
           </div>
 
@@ -3068,6 +3124,20 @@ function pct(x: number): string {
           >
             弹幕源
           </button>
+          <!-- 私密播放模式：开启后不记录观看历史、播放进度、续播位置与解析记录 -->
+          <button
+            class="engine-btn private-toggle"
+            :class="{ active: store.privateMode }"
+            :title="
+              store.privateMode
+                ? '私密播放中：不记录历史、播放进度与续播位置（点击关闭）'
+                : '开启私密播放：不记录历史、播放进度与续播位置'
+            "
+            :aria-pressed="store.privateMode"
+            @click="store.togglePrivateMode()"
+          >
+            私密播放{{ store.privateMode ? ' · 开' : '' }}
+          </button>
           <!-- P9 连播：已由画面右下角悬浮条的「下一集」接管，这里不再重复入口 -->
           <template v-if="store.engine === 'mpv'">
             <button class="engine-btn" :disabled="!mpvHasMedia" @click="store.mpvTogglePause()">
@@ -3075,6 +3145,14 @@ function pct(x: number): string {
             </button>
             <span class="mono time-label">{{ mpvTimeLabel }}</span>
           </template>
+          <button
+            class="engine-btn end-play-btn"
+            :disabled="!canEndPlayback"
+            title="结束播放并返回上一页（停止媒体、清空当前播放上下文）"
+            @click="onEndPlayback"
+          >
+            结束播放
+          </button>
         </div>
         <!-- P31 弹幕状态行：配置/空态/加载提示放这里，不叠在画面上 -->
         <div v-if="dmStatus" class="dm-status" :class="dmStatus.kind">
@@ -3356,6 +3434,7 @@ function pct(x: number): string {
             <div class="progress"><i :style="{ width: `${progressPct}%` }"></i></div>
             <div class="row">
               <span class="state" :class="{ live: playStateLabel === '播放中' }">{{ playStateLabel }}</span>
+              <span v-if="store.privateMode" class="private-badge">私密播放中</span>
               <span class="mono">{{ fmtDur(playPos) }} / {{ playDur > 0 ? fmtDur(playDur) : '--:--' }}</span>
             </div>
           </div>
@@ -3495,6 +3574,29 @@ function pct(x: number): string {
                   {{ store.proxyStats.peerHits }} 次 · {{ fmtTraffic(store.proxyStats.peerBytes) }}
                   <template v-if="store.proxyStats.peerAvgLatencyMs">
                     · 平均 {{ store.proxyStats.peerAvgLatencyMs }} ms
+                  </template>
+                </span>
+              </div>
+              <div
+                v-if="
+                  store.proxyStats?.seekPreempts ||
+                  store.proxyStats?.singleFlightHits ||
+                  store.proxyStats?.streamFirstByteMs ||
+                  store.proxyStats?.streamResumeBytes
+                "
+                class="kv pstat"
+              >
+                <span class="k">seek 优化</span>
+                <span class="mono">
+                  <template v-if="store.proxyStats.seekPreempts">抢占 {{ store.proxyStats.seekPreempts }} 次</template>
+                  <template v-if="store.proxyStats.singleFlightHits">
+                    · 单飞命中 {{ store.proxyStats.singleFlightHits }}
+                  </template>
+                  <template v-if="store.proxyStats.streamFirstByteMs">
+                    · 首字节 {{ store.proxyStats.streamFirstByteMs }} ms
+                  </template>
+                  <template v-if="store.proxyStats.streamResumeBytes">
+                    · 续传 {{ fmtTraffic(store.proxyStats.streamResumeBytes) }}
                   </template>
                 </span>
               </div>
@@ -3958,6 +4060,27 @@ video {
 .engine-btn:disabled {
   opacity: 0.4;
   cursor: default;
+}
+.end-play-btn {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--line-2));
+  color: var(--danger);
+}
+.end-play-btn:hover:not(:disabled) {
+  background: var(--danger-bg);
+  border-color: var(--danger-line);
+  color: var(--danger);
+}
+.private-toggle.active {
+  border-color: var(--accent-line);
+}
+.private-badge {
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 10px;
+  line-height: 16px;
+  white-space: nowrap;
 }
 /* P15 倍速选择器（窄选项，与内核按钮同排） */
 .rate-select {

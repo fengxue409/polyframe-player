@@ -17,6 +17,8 @@ import { formatVersion, useUpdateStore } from '../stores/update'
 import { useLanStore } from '../stores/lan'
 import type { LanDiscoveredHost, LanPeer } from '@polyframe/shared'
 import type { UpdatePhase } from '../types'
+import ReleaseNotes from './ReleaseNotes.vue'
+import VersionHistory from './VersionHistory.vue'
 
 const props = defineProps<{ initialSection?: string }>()
 const isAndroid = __PLATFORM__ === 'android'
@@ -152,6 +154,7 @@ const PHASE_TEXT: Record<UpdatePhase, string> = {
   uptodate: '已是最新版本',
   available: '发现新版本',
   downloading: '正在下载升级包…',
+  paused: '下载已暂停',
   downloaded: '升级包已就绪',
   applying: '正在应用升级…',
   'restart-required': '等待重启',
@@ -167,15 +170,8 @@ function fmtDate(iso: string): string {
   return iso ? iso.slice(0, 10) : '—'
 }
 
-async function onOpenHistory(): Promise<void> {
+function onOpenHistory(): void {
   historyOpen.value = !historyOpen.value
-  if (historyOpen.value && !upd.st.history.length) {
-    try {
-      await upd.loadHistory()
-    } catch (e) {
-      notify((e as Error).message)
-    }
-  }
 }
 
 async function onTestChannels(): Promise<void> {
@@ -415,7 +411,7 @@ const prefetchHint = computed(() => {
 })
 
 // ---- P59 下载并发（多连接分段预缓存：区间认领，类似 IDM） ----
-type DownloadCfg = { connections: number; prefetchSlots: number }
+type DownloadCfg = { connections: number; prefetchSlots: number; processes: number }
 const downloadCfg = ref<DownloadCfg | null>(null)
 const downloadLoaded = ref(false)
 
@@ -434,9 +430,11 @@ async function onSaveDownload(): Promise<void> {
   try {
     downloadCfg.value = (await store.rpc('config.set_download', {
       connections: Math.min(16, Math.max(1, Math.round(downloadCfg.value.connections || 4))),
-      prefetchSlots: Math.min(4, Math.max(1, Math.round(downloadCfg.value.prefetchSlots || 1)))
+      prefetchSlots: Math.min(4, Math.max(1, Math.round(downloadCfg.value.prefetchSlots || 1))),
+      processes: Math.min(8, Math.max(0, Math.round(downloadCfg.value.processes || 0)))
     })) as DownloadCfg
-    store.pushLog('info', `下载并发已保存：${downloadCfg.value.connections} 路（下一次起下载生效）`)
+    const mp = downloadCfg.value.processes > 0 ? ` / MP4 多进程 ${downloadCfg.value.processes} 个` : ''
+    store.pushLog('info', `下载并发已保存：${downloadCfg.value.connections} 路${mp}（下一次起下载生效）`)
   } catch (e) {
     store.pushLog('error', `保存下载并发失败：${(e as Error).message}`)
   }
@@ -1171,6 +1169,27 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
                     <span class="unit">路</span>
                   </div>
                 </div>
+                <div v-if="downloadCfg" class="row">
+                  <div class="row-main">
+                    <p class="row-label">MP4 多进程下载</p>
+                    <p class="row-desc">
+                      0 = 关闭（单进程内多连接）；开启后 MP4 任务启动 N 个独立下载子进程，每进程按上方「下载并发」路数并发（总并发上限 64 路），适合单进程多连接跑不满的源站。改完下一次起下载生效。
+                    </p>
+                  </div>
+                  <div class="row-control">
+                    <input
+                      v-model.number="downloadCfg.processes"
+                      class="cap-input"
+                      type="number"
+                      min="0"
+                      max="8"
+                      step="1"
+                      :disabled="!store.online"
+                      @change="onSaveDownload"
+                    />
+                    <span class="unit">个</span>
+                  </div>
+                </div>
               </div>
             </section>
 
@@ -1404,25 +1423,29 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
               </div>
 
               <!-- 下载进度条 -->
-              <div v-if="upd.st.phase === 'downloading' && upd.st.progress" class="upd-progress">
+              <div v-if="['downloading', 'paused'].includes(upd.st.phase) && upd.st.progress" class="upd-progress">
                 <AProgress :percent="Math.max(0, upd.pct)" :show-text="false" :color="'var(--accent)'" />
                 <span class="mono small">
                   {{ upd.pct >= 0 ? `${(upd.pct * 100).toFixed(0)}%` : '' }}
                   {{ (upd.st.progress.received / 1048576).toFixed(1) }}/{{ upd.st.progress.total ? (upd.st.progress.total / 1048576).toFixed(1) + ' MB' : '—' }}
-                  · {{ fmtSpeed(upd.st.progress.speed) }}
+                  <template v-if="upd.st.phase === 'downloading'"> · {{ fmtSpeed(upd.st.progress.speed) }}</template>
                 </span>
               </div>
 
-              <details v-if="upd.st.latest && ['available', 'downloaded', 'restart-required'].includes(upd.st.phase) && upd.st.latest.notes" class="upd-notes">
+              <details v-if="upd.st.latest && ['available', 'paused', 'downloaded', 'restart-required'].includes(upd.st.phase) && upd.st.latest.notes" class="upd-notes">
                 <summary>查看更新说明</summary>
-                <pre class="notes-body">{{ upd.st.latest.notes }}</pre>
+                <div class="notes-body">
+                  <ReleaseNotes :notes="upd.st.latest.notes" />
+                </div>
               </details>
 
               <div class="btn-row">
-                <AButton size="small" :disabled="['checking', 'applying', 'restart-required'].includes(upd.st.phase) || upd.downloading" @click="upd.check()">
+                <AButton size="small" :disabled="['checking', 'applying', 'restart-required', 'paused'].includes(upd.st.phase) || upd.downloading" @click="upd.check()">
                   {{ upd.st.phase === 'checking' ? '检查中…' : '检查更新' }}
                 </AButton>
                 <AButton v-if="upd.st.phase === 'available'" size="small" @click="upd.download()">下载升级包</AButton>
+                <AButton v-if="upd.st.phase === 'downloading'" size="small" @click="upd.pause()">暂停下载</AButton>
+                <AButton v-if="upd.st.phase === 'paused'" type="primary" size="small" @click="upd.download()">继续下载</AButton>
                 <button
                   v-if="upd.st.phase === 'downloaded'"
                   class="mini primary"
@@ -1525,34 +1548,15 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
                 </table>
               </div>
 
-              <h4 class="sub-title">历史版本（回退）</h4>
+              <h4 class="sub-title">版本记录（近 5 期）</h4>
+              <p class="note">查看最近 5 个版本的调整内容；也可下载旧版本回退。</p>
               <div class="btn-row tight-top">
                 <button class="mini" :disabled="upd.historyLoading" @click="onOpenHistory">
-                  {{ upd.historyLoading ? '加载中…' : historyOpen ? '收起' : '展开历史版本' }}
+                  {{ upd.historyLoading ? '加载中…' : historyOpen ? '收起版本记录' : '查看近 5 期版本' }}
                 </button>
               </div>
-              <div v-if="historyOpen" class="table-wrap mt-3">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>版本</th>
-                      <th>发布时间</th>
-                      <th class="col-ops">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="r in upd.st.history" :key="r.tag">
-                      <td class="mono">{{ formatVersion(r.tag) }}<span v-if="formatVersion(r.tag) === formatVersion(upd.st.currentVersion)" class="badge builtin-tag">当前</span></td>
-                      <td class="mono">{{ fmtDate(r.publishedAt) }}</td>
-                      <td class="col-ops">
-                        <button class="mini danger" :disabled="['applying', 'restart-required'].includes(upd.st.phase) || upd.downloading" @click="upd.installVersion(r.tag)">下载此版本</button>
-                      </td>
-                    </tr>
-                    <tr v-if="!upd.st.history.length">
-                      <td colspan="3" class="dim small">没有可回退的版本（或加载失败）</td>
-                    </tr>
-                  </tbody>
-                </table>
+              <div v-if="historyOpen" class="ver-history-wrap mt-3">
+                <VersionHistory allow-install />
               </div>
               <p class="note foot">
                 回退会把所选历史版本的{{ upd.formLabel === '便携版' ? '便携包替换当前程序' : '安装包静默重装' }}，用户数据不受影响。

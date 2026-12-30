@@ -3486,8 +3486,10 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "async-trait",
+ "bytes",
  "cbc",
  "chrono",
+ "futures-util",
  "pf-danmaku",
  "pf-netdisk",
  "pf-parser",
@@ -3683,7 +3685,7 @@ dependencies = [
 
 [[package]]
 name = "polyframe-player"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "chrono",
  "futures-util",

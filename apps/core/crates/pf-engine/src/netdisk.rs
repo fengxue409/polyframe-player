@@ -107,9 +107,15 @@ impl<'a> NetdiskService<'a> {
         if cred.access_token.is_none() && cred.refresh_token.is_some() {
             cred = p.refresh(&cred).await.map_err(|e| format!("获取登录态失败：{e}"))?;
         }
-        // 派生字段（阿里云盘 drive_id 等）——失败不阻断，后续 list 会再报
-        if let Ok(true) = p.prepare(&mut cred).await {
-            eprintln!("[pf-engine] netdisk prepare 补齐派生字段：{provider_kind}");
+        // 派生字段（阿里云盘 drive_id 等）——失败不阻断，后续 list 会再报；
+        // Seafile 的 prepare 承担账号密码换 token，失败必须直接返回登录错误
+        match p.prepare(&mut cred).await {
+            Ok(true) => eprintln!("[pf-engine] netdisk prepare 补齐派生字段：{provider_kind}"),
+            Ok(false) => {}
+            Err(e) if kind == ProviderKind::Seafile => {
+                return Err(format!("{} 账号初始化失败：{e}", p.name()));
+            }
+            Err(_) => {}
         }
 
         let t0 = Instant::now();

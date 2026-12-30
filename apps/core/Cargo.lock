@@ -2251,8 +2251,10 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "async-trait",
+ "bytes",
  "cbc",
  "chrono",
+ "futures-util",
  "pf-danmaku",
  "pf-netdisk",
  "pf-parser",

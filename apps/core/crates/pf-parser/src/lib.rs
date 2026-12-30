@@ -153,8 +153,20 @@ pub fn parse(url: &str) -> ParseResult {    ParseResult {
 
 /// MP4 探测：首块 Range 请求字节数（同时验证 206 能力 + 产出 hash 指纹）
 pub const MP4_PROBE_BYTES: u64 = 16 * 1024;
-/// MP4 P2SP 分块大小（min_split_size 2MiB 的 2 倍，4MiB 平衡请求数与回源延迟）
-pub const MP4_CHUNK: u64 = 4 * 1024 * 1024;
+/// MP4 P2SP 分块大小（P68：由 4MiB 降到 1MiB，seek 只需等更小首块，回源延迟显著下降）
+pub const MP4_CHUNK: u64 = 1024 * 1024;
+/// 小文件（≤ MP4_SMALL_FILE_MAX）用 512KiB 更细粒度切块，seek 首块更小、并发更易铺满
+pub const MP4_CHUNK_SMALL: u64 = 512 * 1024;
+pub const MP4_SMALL_FILE_MAX: u64 = 64 * 1024 * 1024;
+
+/// P68：按文件大小选择 MP4 分块大小（≤64MiB → 512KiB，否则 1MiB）
+pub fn mp4_chunk_for(content_length: u64) -> u64 {
+    if content_length <= MP4_SMALL_FILE_MAX {
+        MP4_CHUNK_SMALL
+    } else {
+        MP4_CHUNK
+    }
+}
 
 /// MP4 直链探测结果
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +176,65 @@ pub struct Mp4Probe {
     /// 首块（≤16KB）SHA-256 指纹（hex 前 16 字符）：多镜像字节一致性预检，
     /// 不一致 = 不是同一文件，禁止跨源混拼
     pub first_sha: String,
+    /// P68：moov 是否位于 mdat 之前（faststart）。false = moov 大概率在文件尾部，
+    /// 起播需预取尾块（否则播放器读索引要等一次尾块回源）
+    pub faststart: bool,
+    /// P68：非 faststart 时由首个 mdat 的 box 长度推算出的 moov 字节区间 `(offset, len)`；
+    /// None = 首段 16KB 内无法判定（回退预取末块）
+    pub moov_range: Option<(u64, u64)>,
+}
+
+/// P68：扫描首段 MP4 box 头：返回 (是否 faststart, 尾部 moov 字节区间)。
+/// 常见非 faststart 布局 `ftyp → mdat → moov`：由 mdat 头部的 size 即可精确算出
+/// moov 起点（mdat 末尾），据此预取覆盖 moov 的全部分块，而不是只预取末块。
+fn mp4_layout(bytes: &[u8], file_len: u64) -> (bool, Option<(u64, u64)>) {
+    let mut off = 0usize;
+    while off + 8 <= bytes.len() {
+        let size =
+            u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as u64;
+        let kind = &bytes[off + 4..off + 8];
+        if kind == b"moov" {
+            return (true, None);
+        }
+        let (box_size, header) = if size == 1 {
+            if off + 16 > bytes.len() {
+                break;
+            }
+            let large = u64::from_be_bytes([
+                bytes[off + 8],
+                bytes[off + 9],
+                bytes[off + 10],
+                bytes[off + 11],
+                bytes[off + 12],
+                bytes[off + 13],
+                bytes[off + 14],
+                bytes[off + 15],
+            ]);
+            (large, 16usize)
+        } else if size == 0 {
+            // 延伸到文件尾：mdat 到末尾说明没有尾部 moov；其他 box 无法判定
+            return (false, None);
+        } else {
+            (size, 8usize)
+        };
+        if box_size < header as u64 {
+            break;
+        }
+        if kind == b"mdat" {
+            let start = off as u64;
+            let end = start.saturating_add(box_size);
+            if end < file_len {
+                return (false, Some((end, file_len - end)));
+            }
+            return (false, None);
+        }
+        let step = usize::try_from(box_size).unwrap_or(usize::MAX);
+        if step > bytes.len().saturating_sub(off) {
+            break;
+        }
+        off += step;
+    }
+    (false, None)
 }
 
 /// Range 请求探测 MP4 直链：HTTP 206 + Content-Range 总长 + 首块 hash。
@@ -191,9 +262,12 @@ pub async fn probe_mp4(client: &reqwest::Client, url: &str) -> Result<Mp4Probe, 
         .and_then(|s| s.trim().parse().ok())
         .ok_or_else(|| format!("Content-Range 解析失败: {cr}"))?;
     let bytes = resp.bytes().await.map_err(|e| format!("读取失败: {e}"))?;
+    let (faststart, moov_range) = mp4_layout(&bytes, total);
     Ok(Mp4Probe {
         content_length: total,
         first_sha: sha256_hex16(&bytes),
+        faststart,
+        moov_range,
     })
 }
 
@@ -706,17 +780,63 @@ mod tests {
     #[test]
     fn builds_mp4_ir_chunks() {
         let url = "https://cdn.example.com/v/BigBuckBunny.mp4";
-        // 10MiB / 4MiB → 3 块（4+4+2）
+        // P68：10MiB / 1MiB → 10 块；非整除 11.5MiB → 12 块（尾块 0.5MiB）
         let ir = build_mp4_ir(url, 10 * 1024 * 1024, MP4_CHUNK);
         let segs = &ir.tracks[0].segments;
-        assert_eq!(segs.len(), 3);
+        assert_eq!(segs.len(), 10);
         assert!(!ir.live);
         assert_eq!(ir.total_duration, None);
         assert_eq!(segs[0].byterange, Some((0, MP4_CHUNK)));
-        assert_eq!(segs[2].byterange, Some((2 * MP4_CHUNK, 2 * 1024 * 1024))); // 尾块 2MiB
+        assert_eq!(segs[9].byterange, Some((9 * MP4_CHUNK, MP4_CHUNK)));
+        let odd = build_mp4_ir(url, 10 * 1024 * 1024 + 512 * 1024, MP4_CHUNK);
+        let osegs = &odd.tracks[0].segments;
+        assert_eq!(osegs.len(), 11);
+        assert_eq!(osegs[10].byterange, Some((10 * MP4_CHUNK, 512 * 1024))); // 尾块 512KiB
         // 尾块与全量校验
         let total: u64 = segs.iter().map(|s| s.byterange.unwrap().1).sum();
         assert_eq!(total, 10 * 1024 * 1024);
+        // P68：小文件 512KiB、大文件 1MiB
+        assert_eq!(mp4_chunk_for(10 * 1024 * 1024), MP4_CHUNK_SMALL);
+        assert_eq!(mp4_chunk_for(MP4_SMALL_FILE_MAX), MP4_CHUNK_SMALL);
+        assert_eq!(mp4_chunk_for(MP4_SMALL_FILE_MAX + 1), MP4_CHUNK);
+        // faststart 判定：ftyp + moov → true；ftyp + mdat → false
+        let mut ftyp = vec![0u8, 0, 0, 16];
+        ftyp.extend_from_slice(b"ftyp");
+        ftyp.extend_from_slice(&[0u8; 8]);
+        let mut moov = vec![0u8, 0, 0, 8];
+        moov.extend_from_slice(b"moov");
+        let mut mdat = vec![0u8, 0, 0, 8];
+        mdat.extend_from_slice(b"mdat");
+        let mut head = ftyp.clone();
+        head.extend_from_slice(&moov);
+        head.extend_from_slice(&mdat);
+        let (fs_head, range_head) = mp4_layout(&head, head.len() as u64);
+        assert!(fs_head);
+        assert_eq!(range_head, None);
+        let mut tail = ftyp.clone();
+        tail.extend_from_slice(&mdat);
+        tail.extend_from_slice(&moov);
+        let (fs_tail, range_tail) = mp4_layout(&tail, tail.len() as u64);
+        assert!(!fs_tail);
+        // ftyp(16) + mdat(8) → moov 从 24 开始、长 8
+        assert_eq!(range_tail, Some((24, 8)));
+        // 64 位 mdat size 也能精确算出 moov 起点
+        let mut large_mdat = vec![0u8, 0, 0, 1];
+        large_mdat.extend_from_slice(b"mdat");
+        large_mdat.extend_from_slice(&100u64.to_be_bytes()); // 头 16 + body 84 → end=100
+        let mut tail64 = ftyp.clone();
+        tail64.extend_from_slice(&large_mdat);
+        let total64 = 4096u64;
+        let (fs64, range64) = mp4_layout(&tail64, total64);
+        assert!(!fs64);
+        assert_eq!(range64, Some((116, total64 - 116)));
+        // 首段无法判定（mdat 超出已读字节）→ 回退 None
+        let mut unknown = ftyp.clone();
+        unknown.extend_from_slice(&[0, 0, 0x10, 0]);
+        unknown.extend_from_slice(b"free");
+        let (fs_unknown, range_unknown) = mp4_layout(&unknown, 10_000_000);
+        assert!(!fs_unknown);
+        assert_eq!(range_unknown, None);
         // 非 chunk 倍数的极小文件 → 单块
         let small = build_mp4_ir(url, 1024, MP4_CHUNK);
         assert_eq!(small.tracks[0].segments.len(), 1);

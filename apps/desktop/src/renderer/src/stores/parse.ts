@@ -232,12 +232,13 @@ export const useParseStore = defineStore('parse', {
       } catch {
         player.url = url
         player.pendingPlay = true
-        player.route = 'player'
+        player.go('player')
       }
       this.pushHistory(url, title)
     },
 
     pushHistory(_playUrl: string, _title?: string) {
+      if (usePlayerStore().privateMode) return
       const r = this.result
       if (!r) return
       const item: ParseHistoryItem = {

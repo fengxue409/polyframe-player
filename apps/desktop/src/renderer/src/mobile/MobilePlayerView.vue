@@ -570,6 +570,18 @@ async function onNext(): Promise<void> {
   }
 }
 
+/** 结束播放：落进度 → 停播 → 清空播放上下文 → 返回来源页 */
+function onEndPlayback(): void {
+  flushProgress()
+  store.stop()
+  catalog.clearQueue()
+  store.playerError = ''
+  store.sourceTaskId = ''
+  store.lastPlay = null
+  store.url = ''
+  emit('back')
+}
+
 async function pickEpisode(i: number): Promise<void> {
   if (switching.value || i < 0 || i >= episodes.value.length) return
   flushProgress()
@@ -894,12 +906,16 @@ onBeforeUnmount(() => {
             <button class="m-chip-btn" :class="{ on: dmActive() }" @click="toggleDanmaku">
               弹幕{{ dmActive() ? '开' : '关' }}
             </button>
+            <button class="m-chip-btn" :class="{ on: store.privateMode }" @click="store.togglePrivateMode()">
+              私密{{ store.privateMode ? '开' : '关' }}
+            </button>
             <button class="m-chip-btn" @click="sheet = 'episodes'">选集</button>
             <button class="m-chip-btn" @click="sheet = 'sources'">片源/线路</button>
             <button class="m-chip-btn" @click="sheet = 'quality'">{{ qualityLabel }}</button>
             <button class="m-chip-btn" @click="sheet = 'speed'">{{ rateLabel }}</button>
             <button class="m-chip-btn" @click="sheet = 'danmaku'">弹幕设置</button>
             <button class="m-chip-btn" @click="toggleOrientation">{{ landscape ? '竖屏' : '全屏' }}</button>
+            <button class="m-chip-btn" @click="onEndPlayback">结束播放</button>
           </div>
         </div>
       </div>
@@ -935,6 +951,10 @@ onBeforeUnmount(() => {
         <button class="btn sm ghost" @click="sheet = 'quality'">{{ qualityLabel }}</button>
         <button class="btn sm ghost" @click="sheet = 'speed'">{{ rateLabel }}</button>
         <button class="btn sm ghost" @click="sheet = 'danmaku'">弹幕</button>
+        <button class="btn sm ghost" :class="{ active: store.privateMode }" @click="store.togglePrivateMode()">
+          私密{{ store.privateMode ? '·开' : '播放' }}
+        </button>
+        <button class="btn sm ghost" @click="onEndPlayback">结束播放</button>
       </div>
 
       <div v-if="dmStatus" class="m-dm-status" :class="dmStatus.kind">

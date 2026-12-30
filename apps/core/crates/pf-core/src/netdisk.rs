@@ -190,6 +190,8 @@ pub async fn handle(
                 cookie: str_param(params, "cookie").map(str::to_string),
                 base_url: str_param(params, "baseUrl").map(str::to_string),
                 client_id: str_param(params, "clientId").map(str::to_string),
+                username: str_param(params, "username").map(str::to_string),
+                password: params.get("password").and_then(Value::as_str).map(str::to_string),
                 ..Default::default()
             };
             // HTTP 目录网关：baseUrl 必填，token 兼作 access_token
@@ -201,7 +203,34 @@ pub async fn handle(
                     cred.access_token = cred.refresh_token.clone();
                 }
             }
-            if cred.cookie.is_none() && cred.access_token.is_none() && cred.refresh_token.is_none() {
+            // Seafile：baseUrl 必填；账号密码登录，或直接粘贴 API Token
+            if ProviderKind::parse(&kind) == Some(ProviderKind::Seafile) {
+                if cred.base_url.is_none() {
+                    return Some(error_response(id, -32602, "invalid params: baseUrl required（Seafile 服务器地址）"));
+                }
+                if cred.access_token.is_none() {
+                    cred.access_token = cred.refresh_token.clone();
+                }
+                let has_password = cred
+                    .username
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+                    && cred.password.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+                if cred.access_token.is_none() && !has_password {
+                    return Some(error_response(
+                        id,
+                        -32602,
+                        "invalid params: 需要 username + password，或 accessToken（API Token）",
+                    ));
+                }
+            }
+            let is_seafile = ProviderKind::parse(&kind) == Some(ProviderKind::Seafile);
+            if !is_seafile
+                && cred.cookie.is_none()
+                && cred.access_token.is_none()
+                && cred.refresh_token.is_none()
+            {
                 return Some(error_response(
                     id,
                     -32602,

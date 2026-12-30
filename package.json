@@ -1,7 +1,7 @@
 {
   "name": "polyframe-player",
   "private": true,
-  "version": "0.2.11",
+  "version": "0.2.12",
   "description": "PolyFrame Player —— 多源镜像聚合 + 自动分片 + 多线程加载 + 边下边播的桌面播放器",
   "scripts": {
     "dev": "pnpm --filter @polyframe/desktop dev",
@@ -10,11 +10,18 @@
     "typecheck": "pnpm -r typecheck",
     "dist": "pnpm --filter @polyframe/desktop dist",
     "dist:dry": "pnpm --filter @polyframe/desktop dist:dry",
+    "android:check": "pnpm --filter @polyframe/desktop android:check",
+    "android:build": "pnpm --filter @polyframe/desktop android:build",
     "core:build": "cargo build --release --manifest-path apps/core/Cargo.toml",
     "smoke": "node apps/core/scripts/smoke.mjs",
     "smoke:lan": "node apps/core/scripts/smoke-lan.mjs",
     "smoke:lan:pc": "node apps/core/scripts/smoke-lan-pc.mjs",
-    "smoke:verify3": "node apps/core/scripts/smoke-verify3.mjs"
+    "smoke:verify3": "node apps/core/scripts/smoke-verify3.mjs",
+    "smoke:p4": "node apps/core/scripts/smoke-p4.mjs",
+    "smoke:mp4mp": "node apps/core/scripts/smoke-mp4-multiproc.mjs",
+    "smoke:p68": "node apps/core/scripts/smoke-p68.mjs",
+    "smoke:seafile": "node apps/core/scripts/smoke-seafile.mjs",
+    "smoke:core": "node apps/core/scripts/smoke-p68.mjs && node apps/core/scripts/smoke-p4.mjs && node apps/core/scripts/smoke-mp4-multiproc.mjs && node apps/core/scripts/smoke-seafile.mjs"
   },
   "engines": {
     "node": "^20.19.0 || >=22.12.0"

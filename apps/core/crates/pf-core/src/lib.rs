@@ -678,7 +678,11 @@ async fn dispatch(
             let c = engine.download_config();
             ok_response(
                 id,
-                json!({ "connections": c.connections, "prefetchSlots": c.prefetch_slots }),
+                json!({
+                    "connections": c.connections,
+                    "prefetchSlots": c.prefetch_slots,
+                    "processes": c.processes
+                }),
             )
         }
         "config.set_download" => {
@@ -690,10 +694,18 @@ async fn dispatch(
                 .get("prefetchSlots")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32);
-            match engine.set_download_config(connections, slots) {
+            let processes = params
+                .get("processes")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32);
+            match engine.set_download_config(connections, slots, processes) {
                 Ok(c) => ok_response(
                     id,
-                    json!({ "connections": c.connections, "prefetchSlots": c.prefetch_slots }),
+                    json!({
+                        "connections": c.connections,
+                        "prefetchSlots": c.prefetch_slots,
+                        "processes": c.processes
+                    }),
                 ),
                 Err(e) => error_response(id, -32000, &e),
             }

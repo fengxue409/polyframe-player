@@ -237,7 +237,8 @@ async fn segment(engine: &Arc<TaskManager>, task_id: &str, seq_str: &str) -> Res
         engine.push_proxy_stats_throttled(task_id);
         return bytes_response(200, &bytes, seg_content_type(engine, task_id, seq).await);
     }
-    // 未命中：回源（多源择优 + 健康度记账 + AES-128 解密，引擎统一处理）
+    // 未命中：回源（多源择优 + 健康度记账 + AES-128 解密，引擎统一处理；
+    // P68 单飞管线已负责非 online 档位落盘，避免重复写盘/重复回源）
     let bytes = match engine.proxy_fetch_segment(task_id, seq).await {
         Ok(b) => b,
         Err(e) => {
@@ -245,13 +246,6 @@ async fn segment(engine: &Arc<TaskManager>, task_id: &str, seq_str: &str) -> Res
             return text_response(502, &format!("origin fetch failed: {e}"));
         }
     };
-    // tee 落盘（引擎并发下载可能已写入同文件，store_segment 幂等处理）；
-    // P2.5 online 模式不落盘（纯实时回源，DESIGN §4.6）
-    if engine.cache_mode_of(task_id).await != pf_engine::CacheMode::Online {
-        if let Err(e) = engine.store_segment(task_id, seq, &bytes, "prx") {
-            eprintln!("[pf-proxy] 分片落盘失败 seq={seq}: {e}");
-        }
-    }
     engine.stat_proxy_fetch(task_id, bytes.len());
     engine.push_proxy_stats_throttled(task_id);
     bytes_response(200, &bytes, seg_content_type(engine, task_id, seq).await)
@@ -334,9 +328,8 @@ async fn file_virtual(
     {
         engine.note_playhead(task_id, first.seq).await;
     }
-    let online = engine.cache_mode_of(task_id).await == pf_engine::CacheMode::Online;
-
-    // 流式管线：后台任务逐块读取/回源，切片后推给响应体（不 accumulate）
+    // P68 流式管线：后台任务逐块交给引擎做字节级流式回源（命中缓存切片直推；
+    // 未命中边收边推 + tee 部分缓存，客户端断开立即取消回源并保留已收字节续传）
     let engine2 = engine.clone();
     let task_id2 = task_id.to_string();
     let chunks: Vec<(u64, u64, u64)> = segs
@@ -352,37 +345,31 @@ async fn file_virtual(
     let end2 = end;
     tokio::spawn(async move {
         for (seq, off, len) in chunks {
-            let bytes = match engine2.read_segment(&task_id2, seq) {
-                Some(b) => {
-                    engine2.stat_proxy_hit(&task_id2, b.len());
-                    engine2.push_proxy_stats_throttled(&task_id2);
-                    b
-                }
-                None => match engine2.proxy_fetch_segment(&task_id2, seq).await {
-                    Ok(b) => {
-                        if !online {
-                            if let Err(e) = engine2.store_segment(&task_id2, seq, &b, "prx") {
-                                eprintln!("[pf-proxy] 块落盘失败 seq={seq}: {e}");
-                            }
-                        }
-                        engine2.stat_proxy_fetch(&task_id2, b.len());
-                        engine2.push_proxy_stats_throttled(&task_id2);
-                        b
-                    }
-                    Err(e) => {
-                        // 响应头已发出，只能截断（播放器按 Range 重试）；
-                        // 语义等价于早期整段失败回 502，但不再全量占内存
-                        eprintln!("[pf-proxy] 块回源失败 seq={seq}: {e}");
-                        break;
-                    }
-                },
-            };
+            if tx.is_closed() {
+                break; // 客户端断开（seek / 停止）→ 停止后续块
+            }
             let b_end = off + len - 1;
-            let lo = (start2.max(off) - off) as usize;
-            let hi = (end2.min(b_end) - off + 1) as usize;
-            if lo < hi && hi <= bytes.len() {
-                if tx.send(Bytes::copy_from_slice(&bytes[lo..hi])).await.is_err() {
-                    break; // 客户端断开（seek / 停止）→ 停止回源
+            let lo = start2.max(off) - off;
+            let hi = end2.min(b_end) - off + 1; // 分片内 [lo, hi) 半开区间
+            if lo >= hi {
+                continue;
+            }
+            match engine2
+                .stream_segment_to(&task_id2, seq, lo, hi, tx.clone())
+                .await
+            {
+                Ok(report) => {
+                    if report.origin_bytes > 0 {
+                        engine2.stat_proxy_fetch(&task_id2, report.sent as usize);
+                    } else {
+                        engine2.stat_proxy_hit(&task_id2, report.sent as usize);
+                    }
+                    engine2.push_proxy_stats_throttled(&task_id2);
+                }
+                Err(e) => {
+                    // 响应头已发出，只能截断（播放器按 Range 重试）
+                    eprintln!("[pf-proxy] 块流式回源失败 seq={seq}: {e}");
+                    break;
                 }
             }
         }

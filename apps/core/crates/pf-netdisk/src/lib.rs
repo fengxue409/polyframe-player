@@ -18,6 +18,7 @@ mod aliyun;
 mod baidu;
 mod http;
 mod onedrive;
+mod seafile;
 pub mod link;
 pub mod share;
 
@@ -41,6 +42,8 @@ pub enum ProviderKind {
     OneDrive,
     /// 通用 HTTP 目录网关（alist/openlist/自建服务，端点契约见 http.rs）
     Http,
+    /// Seafile 私有云盘（Web API v2 / v2.1）
+    Seafile,
 }
 
 impl ProviderKind {
@@ -50,6 +53,7 @@ impl ProviderKind {
             ProviderKind::Aliyun => "aliyun",
             ProviderKind::OneDrive => "onedrive",
             ProviderKind::Http => "http",
+            ProviderKind::Seafile => "seafile",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -58,6 +62,7 @@ impl ProviderKind {
             "aliyun" | "alipan" => Some(ProviderKind::Aliyun),
             "onedrive" | "graph" => Some(ProviderKind::OneDrive),
             "http" | "httpdir" => Some(ProviderKind::Http),
+            "seafile" => Some(ProviderKind::Seafile),
             _ => None,
         }
     }
@@ -73,6 +78,8 @@ pub enum AuthMode {
     Token,
     /// 设备码流程（OneDrive）/ 授权码流程
     DeviceCode,
+    /// 账号密码登录（Seafile）
+    Password,
 }
 
 impl AuthMode {
@@ -81,6 +88,7 @@ impl AuthMode {
             AuthMode::Cookie => "cookie",
             AuthMode::Token => "token",
             AuthMode::DeviceCode => "deviceCode",
+            AuthMode::Password => "password",
         }
     }
 }
@@ -98,6 +106,9 @@ pub struct Credentials {
     /// OAuth 应用标识（OneDrive 设备码流程必填）
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
+    /// 账号密码登录（Seafile 等私有网盘）
+    pub username: Option<String>,
+    pub password: Option<String>,
     /// 阿里云盘 drive_id（首次 list 时自动派生并回写）
     pub drive_id: Option<String>,
     /// 账号唯一标识（阿里云盘 user_id / OneDrive 用户 id）
@@ -302,20 +313,28 @@ pub fn provider(kind: ProviderKind) -> &'static dyn Provider {
     static ALIYUN: OnceLock<aliyun::AliyunProvider> = OnceLock::new();
     static ONEDRIVE: OnceLock<onedrive::OneDriveProvider> = OnceLock::new();
     static HTTP: OnceLock<http::HttpDirProvider> = OnceLock::new();
+    static SEAFILE: OnceLock<seafile::SeafileProvider> = OnceLock::new();
     match kind {
         ProviderKind::Baidu => BAIDU.get_or_init(baidu::BaiduProvider::new),
         ProviderKind::Aliyun => ALIYUN.get_or_init(aliyun::AliyunProvider::new),
         ProviderKind::OneDrive => ONEDRIVE.get_or_init(onedrive::OneDriveProvider::new),
         ProviderKind::Http => HTTP.get_or_init(http::HttpDirProvider::new),
+        ProviderKind::Seafile => SEAFILE.get_or_init(seafile::SeafileProvider::new),
     }
 }
 
 /// 全部已注册适配器（RPC `netdisk.providers` 用）
 pub fn all_providers() -> Vec<&'static dyn Provider> {
-    [ProviderKind::Baidu, ProviderKind::Aliyun, ProviderKind::OneDrive, ProviderKind::Http]
-        .into_iter()
-        .map(provider)
-        .collect()
+    [
+        ProviderKind::Baidu,
+        ProviderKind::Aliyun,
+        ProviderKind::OneDrive,
+        ProviderKind::Http,
+        ProviderKind::Seafile,
+    ]
+    .into_iter()
+    .map(provider)
+    .collect()
 }
 
 /// provider 描述（UI 渲染授权表单用）
@@ -345,6 +364,7 @@ pub fn provider_infos() -> Vec<ProviderInfo> {
                     ProviderKind::Aliyun => "粘贴 refresh_token（阿里云盘开放平台 / 网页版登录后获取）",
                     ProviderKind::OneDrive => "设备码登录：填写 Azure 应用 client_id 后点「开始授权」",
                     ProviderKind::Http => "填写 HTTP 目录网关地址（如 http://127.0.0.1:8080）+ 访问 token",
+                    ProviderKind::Seafile => "填写 Seafile 服务器地址 + 账号密码（或粘贴 API Token）；加密资料库与分享链接暂不支持",
                 },
             }
         })

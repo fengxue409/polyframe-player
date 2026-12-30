@@ -12,8 +12,9 @@ const checking = computed(() => update.st.phase === 'checking')
 const applying = computed(() => update.st.phase === 'applying')
 const ready = computed(() => ['downloaded', 'restart-required'].includes(update.st.phase) ||
   (update.st.phase === 'error' && !!update.st.pkg))
-/** 有新版本（含下载中/待重启）时，用环形进度替代检查按钮 */
-const hasUpdate = computed(() => ready.value || applying.value || update.downloading || update.st.phase === 'available')
+/** 有新版本（含下载中/已暂停/待重启）时，用环形进度替代检查按钮 */
+const paused = computed(() => update.st.phase === 'paused')
+const hasUpdate = computed(() => ready.value || applying.value || update.downloading || paused.value || update.st.phase === 'available')
 const percent = computed(() => Math.round(update.pct * 100))
 /** 待重启显示满环，其余跟随下载进度 */
 const ringPercent = computed(() => (ready.value ? 1 : Math.max(0, update.pct)))
@@ -21,12 +22,14 @@ const ringPercent = computed(() => (ready.value ? 1 : Math.max(0, update.pct)))
 const indeterminate = computed(() => applying.value || (update.downloading && update.pct < 0))
 const ringLabel = computed(() => {
   if (update.downloading) return update.pct >= 0 ? `${percent.value}%` : ''
+  if (paused.value) return '继续'
   if (applying.value) return '重启中'
   if (ready.value) return '重启'
   return '可更新'
 })
 const ringTitle = computed(() => {
   if (update.downloading) return update.pct >= 0 ? `正在下载更新 ${percent.value}%` : '正在下载更新'
+  if (paused.value) return `下载已暂停${update.pct >= 0 ? `（${percent.value}%）` : ''}，点击继续下载`
   if (applying.value) return '正在重启并安装更新'
   if (ready.value) return update.st.error || `${formatVersion(update.st.pkg?.tag)} 已就绪，点击重启生效`
   return `${formatVersion(update.st.latest?.tag)} 可用，点击下载`
@@ -51,7 +54,7 @@ function onRingClick(): void {
     void update.install()
     return
   }
-  if (update.st.phase === 'available') void update.download()
+  if (paused.value || update.st.phase === 'available') void update.download()
 }
 </script>
 

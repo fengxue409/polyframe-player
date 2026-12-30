@@ -9,6 +9,7 @@ import {
   type NetdiskProviderInfo,
   type NetdiskProviderKind,
   type NetdiskShare,
+  type CacheMode,
   type Task
 } from '@polyframe/shared'
 import { useCatalogStore } from './catalog'
@@ -37,6 +38,8 @@ interface AuthForm {
   refreshToken: string
   baseUrl: string
   clientId: string
+  username: string
+  password: string
 }
 
 /** 设备码轮询定时器（非响应式） */
@@ -72,7 +75,9 @@ export const useNetdiskStore = defineStore('netdisk', {
       cookie: '',
       refreshToken: '',
       baseUrl: '',
-      clientId: ''
+      clientId: '',
+      username: '',
+      password: ''
     } as AuthForm,
     device: null as NetdiskDeviceCode | null,
     devicePending: false,
@@ -140,12 +145,19 @@ export const useNetdiskStore = defineStore('netdisk', {
           name: f.name.trim() || undefined
         }
         if (f.cookie.trim()) params.cookie = f.cookie.trim()
-        if (f.refreshToken.trim()) params.refreshToken = f.refreshToken.trim()
         if (f.baseUrl.trim()) params.baseUrl = f.baseUrl.trim()
         if (f.clientId.trim()) params.clientId = f.clientId.trim()
-        if (f.provider === 'http' && f.refreshToken.trim()) {
-          // HTTP 网关：token 兼作 access_token（后端亦兜底）
-          params.accessToken = f.refreshToken.trim()
+        if (f.provider === 'seafile') {
+          // Seafile：账号密码登录，或直接粘贴 API Token（兼作 accessToken）
+          if (f.username.trim()) params.username = f.username.trim()
+          if (f.password) params.password = f.password
+          if (f.refreshToken.trim()) params.accessToken = f.refreshToken.trim()
+        } else {
+          if (f.refreshToken.trim()) params.refreshToken = f.refreshToken.trim()
+          if (f.provider === 'http' && f.refreshToken.trim()) {
+            // HTTP 网关：token 兼作 access_token（后端亦兜底）
+            params.accessToken = f.refreshToken.trim()
+          }
         }
         const r = await this.rpc<{ account: NetdiskAccount; probe: { latencyMs?: number | null } }>(
           RpcMethod.NetdiskAccountAdd,
@@ -155,6 +167,8 @@ export const useNetdiskStore = defineStore('netdisk', {
         this.notice = `已添加「${r.account.name}」（${r.probe.latencyMs ?? '?'} ms）`
         f.cookie = ''
         f.refreshToken = ''
+        f.username = ''
+        f.password = ''
         f.name = ''
         await this.pickAccount(r.account)
       } catch (e) {
@@ -342,9 +356,20 @@ export const useNetdiskStore = defineStore('netdisk', {
 
     // ---------- 播放 ----------
 
-    /** 在线播放：直接用 shim URL 起播（不建任务、不落盘） */
+    /**
+     * P69 播放：按当前缓存档执行。
+     *  - online：直连 shim（不建任务、不落盘）
+     *  - stream / precache：走引擎任务管线（分块/单飞/流式/预缓存），Seafile 等网盘同样生效
+     */
     async playNow(item: NetdiskItem) {
       if (!this.target) return
+      this.error = ''
+      const player = usePlayerStore()
+      const mode = player.newTaskCacheMode
+      if (mode !== 'online') {
+        await this.playAsTask(item, mode)
+        return
+      }
       try {
         const info = await this.rpc<NetdiskPlayInfo>(RpcMethod.NetdiskResolve, {
           accountId: this.target.type === 'account' ? this.target.id : undefined,
@@ -352,34 +377,44 @@ export const useNetdiskStore = defineStore('netdisk', {
           fileId: item.id
         })
         this.lastPlay = info
-        const player = usePlayerStore()
         // P20：直链播放，播放页侧栏只带文件名（不冒充剧集信息）
         useCatalogStore().setLooseContext(item.name, '网盘')
         player.url = info.url
         player.sourceTaskId = ''
         player.pendingPlay = true
-        player.route = 'player'
+        player.go('player')
         this.notice = `播放链接已就绪（直链 ${fmtExpiry(info.expiresInSecs)}，到期自动续期）`
       } catch (e) {
         this.error = (e as Error).message
       }
     },
 
-    /** 加入任务：走引擎分块管线（可缓存/预取/断点续存） */
+    /** 加入任务：走引擎分块管线（可缓存/预取/断点续存），按当前缓存档 */
     async addAsTask(item: NetdiskItem) {
       if (!this.target) return
+      await this.playAsTask(item, usePlayerStore().newTaskCacheMode)
+    },
+
+    /** 按指定缓存档创建任务并起播（stream/precache 走引擎分块 + 预缓存管线） */
+    async playAsTask(item: NetdiskItem, cacheMode: CacheMode) {
+      if (!this.target) return
+      this.error = ''
       try {
         const r = await this.rpc<{ task: Task }>(RpcMethod.NetdiskPlay, {
           accountId: this.target.type === 'account' ? this.target.id : undefined,
           shareId: this.target.type === 'share' ? this.target.id : undefined,
           fileId: item.id,
           name: item.name,
-          cacheMode: usePlayerStore().newTaskCacheMode
+          cacheMode
         })
         const player = usePlayerStore()
+        useCatalogStore().setLooseContext(item.name, '网盘')
         await player.refreshTasks()
         player.playTask(r.task)
-        this.notice = `已加入任务：${item.name}`
+        this.notice =
+          cacheMode === 'precache'
+            ? `已加入任务并开始预缓存：${item.name}`
+            : `已加入任务：${item.name}`
       } catch (e) {
         this.error = (e as Error).message
       }

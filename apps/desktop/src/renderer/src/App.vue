@@ -15,6 +15,7 @@ import TasksView from './components/TasksView.vue'
 import HistoryView from './components/HistoryView.vue'
 import SettingsView from './components/SettingsView.vue'
 import TitleBar from './components/TitleBar.vue'
+import UpdateReadyModal from './components/UpdateReadyModal.vue'
 
 const store = usePlayerStore()
 const dm = useDanmakuStore()
@@ -72,6 +73,8 @@ function onDetailToast(msg: string) {
 
       <!-- 影视详情弹层（全局单例）：首页/发现页点卡片就地弹出，不切页面 -->
       <CatalogDetailModal @toast="onDetailToast" />
+      <!-- 新版本就绪提醒（全局单例）：升级包下载完成后弹出，展示本次更新内容 -->
+      <UpdateReadyModal />
       <Transition name="pf-toast">
         <div v-if="detailToast" class="toast" role="status">{{ detailToast }}</div>
       </Transition>

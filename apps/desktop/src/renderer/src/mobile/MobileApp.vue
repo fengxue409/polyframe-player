@@ -14,6 +14,7 @@ import { usePlayerStore, type AppRoute } from '../stores/player'
 import { useCatalogStore } from '../stores/catalog'
 import { useDanmakuStore } from '../stores/danmaku'
 import { useParseStore } from '../stores/parse'
+import { useUpdateStore } from '../stores/update'
 import HomeView from '../components/HomeView.vue'
 import HistoryView from '../components/HistoryView.vue'
 import TasksView from '../components/TasksView.vue'
@@ -22,6 +23,7 @@ import ParseView from '../components/ParseView.vue'
 import NetdiskView from '../components/NetdiskView.vue'
 import MagnetView from '../components/MagnetView.vue'
 import CatalogDetailModal from '../components/CatalogDetailModal.vue'
+import UpdateReadyModal from '../components/UpdateReadyModal.vue'
 import MobilePlayerView from './MobilePlayerView.vue'
 import MobileMeView from './MobileMeView.vue'
 
@@ -29,6 +31,8 @@ const store = usePlayerStore()
 const catalog = useCatalogStore()
 const dm = useDanmakuStore()
 const parse = useParseStore()
+const update = useUpdateStore()
+update.init()
 
 type Tab = 'home' | 'history' | 'tasks' | 'me'
 const meRoutes: AppRoute[] = ['settings', 'parse', 'netdisk', 'magnet']
@@ -287,6 +291,7 @@ onBeforeUnmount(() => {
       </nav>
 
       <CatalogDetailModal @toast="onDetailToast" />
+      <UpdateReadyModal />
       <Transition name="pf-toast">
         <div v-if="detailToast" class="toast" role="status">{{ detailToast }}</div>
       </Transition>

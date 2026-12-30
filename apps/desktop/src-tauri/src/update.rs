@@ -9,7 +9,10 @@ use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, MutexGuard,
+    },
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager};
@@ -95,6 +98,7 @@ pub struct Updater {
     data: Mutex<State>,
     operation: AsyncMutex<()>,
     reschedule: Notify,
+    cancel: AtomicBool,
     client: Client,
     version: Version,
     form: &'static str,
@@ -226,6 +230,7 @@ impl Updater {
             }),
             operation: AsyncMutex::new(()),
             reschedule: Notify::new(),
+            cancel: AtomicBool::new(false),
             client: Client::builder()
                 .user_agent("PolyFrame-Player")
                 .https_only(true)
@@ -256,6 +261,20 @@ impl Updater {
 
     pub fn snapshot(&self) -> Value {
         self.snapshot_of(&self.state())
+    }
+
+    /// 暂停下载：保留 .part 断点，状态切到 paused，可再次 download 续传
+    pub fn pause(&self, app: &AppHandle) -> Value {
+        let mut state = self.state();
+        if state.phase == "downloading" {
+            self.cancel.store(true, Ordering::SeqCst);
+            state.phase = "paused";
+            state.error.clear();
+        }
+        let result = self.snapshot_of(&state);
+        drop(state);
+        let _ = app.emit_to("main", "pf-update-state", &result);
+        result
     }
 
     #[cfg(windows)]
@@ -435,8 +454,13 @@ impl Updater {
                     .ok_or("未找到带官方 SHA256 摘要的适用安装包")?;
                 self.phase(app, "available", String::new());
                 if self.state().config.auto_download && self.form != "dev" {
+                    self.cancel.store(false, Ordering::SeqCst);
                     if let Err(err) = self.prepare(app, &config, &release).await {
-                        self.phase(app, "error", format!("下载更新失败：{err}"));
+                        if self.cancel.load(Ordering::SeqCst) {
+                            self.phase(app, "paused", String::new());
+                        } else {
+                            self.phase(app, "error", format!("下载更新失败：{err}"));
+                        }
                     }
                 }
             }
@@ -450,9 +474,18 @@ impl Updater {
     }
 
     pub async fn download(&self, app: &AppHandle, tag: Option<&str>) -> Value {
-        let Ok(_lock) = self.operation.try_lock() else {
-            return self.snapshot();
+        let _lock = match self.operation.try_lock() {
+            Ok(lock) => lock,
+            Err(_) => {
+                // 暂停后旧下载任务可能正在收尾：等待其释放后再续传
+                if self.state().phase == "paused" {
+                    self.operation.lock().await
+                } else {
+                    return self.snapshot();
+                }
+            }
         };
+        self.cancel.store(false, Ordering::SeqCst);
         let config = self.state().config.clone();
         let latest = self.state().latest.clone();
         let result = async {
@@ -469,11 +502,18 @@ impl Updater {
                 (None, Some(release)) => release,
                 _ => self.release(&config.repo, tag).await?,
             };
+            if self.state().latest.is_none() {
+                self.change(app, |state| state.latest = Some(release.clone()));
+            }
             self.prepare(app, &config, &release).await
         }
         .await;
         if let Err(err) = result {
-            self.phase(app, "error", format!("下载更新失败：{err}"));
+            if self.cancel.load(Ordering::SeqCst) {
+                self.phase(app, "paused", String::new());
+            } else {
+                self.phase(app, "error", format!("下载更新失败：{err}"));
+            }
         }
         self.snapshot()
     }
@@ -501,6 +541,9 @@ impl Updater {
             let mut downloaded = false;
             'attempts: for _ in 0..2 {
                 for (id, prefix) in Self::channels(config) {
+                    if self.cancel.load(Ordering::SeqCst) {
+                        return Err("已暂停下载".into());
+                    }
                     match self
                         .transfer(
                             app,
@@ -524,7 +567,12 @@ impl Updater {
                             fs::remove_file(&part).await.map_err(error)?;
                             last = "安装包 SHA256 校验失败".into();
                         }
-                        Err(err) => last = format!("{id}：{err}"),
+                        Err(err) => {
+                            if self.cancel.load(Ordering::SeqCst) {
+                                return Err("已暂停下载".into());
+                            }
+                            last = format!("{id}：{err}");
+                        }
                     }
                 }
             }
@@ -595,6 +643,10 @@ impl Updater {
         let mut last = Instant::now();
         let mut last_bytes = offset;
         while let Some(chunk) = resp.chunk().await.map_err(error)? {
+            if self.cancel.load(Ordering::SeqCst) {
+                let _ = output.flush().await;
+                return Err("已暂停下载".into());
+            }
             received += chunk.len() as u64;
             if received > total {
                 return Err("安装包大小超过发布清单中的值".into());
@@ -629,7 +681,7 @@ impl Updater {
         let history: Vec<_> = releases
             .iter()
             .filter(|r| r.asset(&config.repo, self.form == "portable").is_some())
-            .take(10)
+            .take(5)
             .map(Release::info)
             .collect();
         self.change(app, |state| {

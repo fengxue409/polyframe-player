@@ -764,7 +764,7 @@ export const useCatalogStore = defineStore('catalog', {
       if (!ep) return
       this.setPlaybackQueue(episodes, index, title, favoriteId, ctx)
       await this.playEpisode(ep.url, `${title} · ${ep.name}`)
-      if (favoriteId) {
+      if (favoriteId && !usePlayerStore().privateMode) {
         await this.rpc(RpcMethod.CatalogFavoriteTouch, { id: favoriteId }).catch(() => {})
         await this.refreshFavorites().catch(() => {})
       }
@@ -794,7 +794,7 @@ export const useCatalogStore = defineStore('catalog', {
         this.queueIndex = prev
         throw e
       }
-      if (this.queueFavoriteId) {
+      if (this.queueFavoriteId && !usePlayerStore().privateMode) {
         await this.rpc(RpcMethod.CatalogFavoriteTouch, { id: this.queueFavoriteId }).catch(() => {})
       }
       return true
@@ -933,6 +933,7 @@ export const useCatalogStore = defineStore('catalog', {
 
     /** 播放进度上报（PlayerView timeupdate 节流调用；无收藏上下文时忽略） */
     async reportProgress(position: number, duration: number) {
+      if (usePlayerStore().privateMode) return
       const ctx = this.nowPlaying
       if (!ctx || !Number.isFinite(duration) || duration <= 0) return
       await this.rpc(RpcMethod.CatalogFavoriteProgressSet, {

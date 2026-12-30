@@ -218,7 +218,7 @@ segments(task_id, seq, bytes, state, source_id, path, tries)        -- 分片索
 netdisk.* RPC (pf-core)  ──►  NetdiskService (pf-engine，编排/持久化/续期)
                                       │
                                       ├─► pf-netdisk::Provider（适配器，纯 HTTP + 纯逻辑）
-                                      │     baidu / aliyun / onedrive / http-gateway
+                                      │     baidu / aliyun / onedrive / http-gateway / seafile
                                       └─► LinkCache（直链 + 请求头 + 过期时刻，内存）
 
 播放路径：播放器 ──► http://127.0.0.1:{port}/nd/{nd_token}/{owner}/{fileId}/v.mp4
@@ -231,7 +231,7 @@ netdisk.* RPC (pf-core)  ──►  NetdiskService (pf-engine，编排/持久化
 trait Provider: Send + Sync {
   fn kind(&self) -> ProviderKind;
   fn name(&self) -> &'static str;
-  fn auth_modes(&self) -> Vec<AuthMode>;                 // cookie | token | deviceCode
+  fn auth_modes(&self) -> Vec<AuthMode>;                 // cookie | token | deviceCode | password
   fn supports_share(&self) -> bool;                      // 能否直接浏览分享链接
   fn prepare(&self, cred: &mut Credentials) -> BoxFut<Result<bool, String>>;   // 派生字段（drive_id）
   fn verify(&self, cred: &Credentials) -> BoxFut<Result<(), String>>;          // 连通性校验
@@ -245,9 +245,9 @@ trait Provider: Send + Sync {
 }
 ```
 
-核心类型：`Credentials`（access/refresh token、cookie、base_url、client_id、drive_id、expires_at，整段 JSON 落库——各家字段差异不做列迁移）、`NetdiskItem`（`kind` 由扩展名归类：video/audio/image/dir/other，视频判定同时驱动 UI 过滤与「加入任务」可用性）、`Page{items,next_cursor,total}`、`PlayTarget{url,headers,expires_at,ext}`。错误统一 `NetdiskError{kind: unauthorized|not_found|rate_limited|unsupported|network|other}`，`unauthorized` 即账号置 `expired` 并提示重新授权。
+核心类型：`Credentials`（access/refresh token、cookie、base_url、client_id、username/password、drive_id、expires_at，整段 JSON 落库——各家字段差异不做列迁移）、`NetdiskItem`（`kind` 由扩展名归类：video/audio/image/dir/other，视频判定同时驱动 UI 过滤与「加入任务」可用性）、`Page{items,next_cursor,total}`、`PlayTarget{url,headers,expires_at,ext}`。错误统一 `NetdiskError{kind: unauthorized|not_found|rate_limited|unsupported|network|other}`，`unauthorized` 即账号置 `expired` 并提示重新授权。
 
-**四家适配器差异**（同一契约下的现实差异，全部收敛在 crate 内）：
+**五家适配器差异**（同一契约下的现实差异，全部收敛在 crate 内）：
 
 | provider | 鉴权 | 分页游标 | 直链有效期 | 分享链接 |
 |---|---|---|---|---|
@@ -255,6 +255,7 @@ trait Provider: Send + Sync {
 | `aliyun` 阿里云盘 | refresh_token → access_token（`auth.aliyundrive.com`），首列派生 `drive_id`/`user_id` 回写 | `marker` | `expire_sec=900` | ✓ `get_share_token` + `get_share_link_download_url` |
 | `onedrive` OneDrive | OAuth 设备码 + refresh（`login.microsoftonline.com`） | `@odata.nextLink`（**只跟随 `graph.microsoft.com` 前缀**，防凭据外泄） | `@microsoft.graph.downloadUrl` 55min | ✓ `/shares/{id}/driveItem(/children)`，子项借 `parentReference.driveId` 走 `/drives/{d}/items/{id}` |
 | `http` 通用目录网关 | Bearer token | 服务端 `nextCursor` | 服务端 `expiresAt` | ✗（网关自行处理） |
+| `seafile` Seafile | 账号密码 `POST /api2/auth-token/` 换 Account-Token，或粘贴 API Token；`prepare` 自动探测 `Authorization: Token`（旧版）/ `Bearer`（11+）并回填 `user_id` | 偏移量（Seafile 原生一次返回整目录，上层切片） | `/api2/repos/{repo}/file/?p=&reuse=1`（1 小时可复用）按 55min 缓存 | ✗（需添加账号后浏览；加密资料库过滤） |
 
 **通用 HTTP 目录网关（v1 契约，既是可落地真实源也是契约基准/冒烟载体）**：
 
@@ -277,7 +278,7 @@ http://127.0.0.1:{proxyPort}/nd/{nd_token}/{owner}/{fileId}/v.mp4
                                               owner = a-{accountId} | s-{shareId}
 ```
 
-- 尾部恒为 `.mp4` → `pf_parser::detect` 判为 MP4 直链 → 直接进 `build_mp4_ir` 的 4MiB 分块 + `/file` 虚拟文件 + 缓存三档 + 水位调度，**引擎侧一行未改**。
+- 尾部恒为 `.mp4` → `pf_parser::detect` 判为 MP4 直链 → 直接进 `build_mp4_ir` 分块（P68 起 1MiB / 小文件 512KiB）+ `/file` 虚拟文件 + 缓存三档 + 水位调度，**引擎侧一行未改**。
 - `nd_token` 是**独立于 proxy `token`** 的长期密钥，落 `settings` 表：proxy `token` 每次启动轮换，而 shim URL 会被写进任务 URL 并跨重启复用，故必须稳定；`nd_token` 泄露只暴露「网盘读」，与 proxy 本身的会话隔离。
 - `fileId` 逐字节 percent-encode（仅放行 `A-Za-z0-9-_.~!$`），兼容阿里云盘 `!`、百度 `$` 类 id；owner 段非法（空/缺前缀）直接 403，且 `nd` 已在 proxy 的路径黑名单内防止越权访问。
 
@@ -684,7 +685,7 @@ pnpm typecheck      # tsc + vue-tsc
 | 模块 | 位置 | 说明 |
 |---|---|---|
 | MP4 探测 | pf-parser `probe_mp4` | `Range: bytes=0-16383` 预检：HTTP 206 + `Content-Range` 解析总长 + 首 16KB SHA-256 短指纹（hex 前 16 字符）；非 206（源不支持 Range）→ 报错拒绝建任务 |
-| MP4 块化 MediaIR | pf-parser `build_mp4_ir` | 按 `MP4_CHUNK = 4MiB` 切块，每块一个 `Segment { byterange: Some((off, len)) }`，duration=0 / total_duration=None（播放器自取 moov）；**完全复用 P1 下载管线**（自动 Range 头 / 幂等清单 / 水位调度 / 多源择优 / 缓存三档），零新增引擎下载代码 |
+| MP4 块化 MediaIR | pf-parser `build_mp4_ir` | 按 `MP4_CHUNK` 切块（P4 为 4MiB；P68 起 1MiB，≤64MiB 小文件 512KiB，见 P68），每块一个 `Segment { byterange: Some((off, len)) }`，duration=0 / total_duration=None（播放器自取 moov）；**完全复用 P1 下载管线**（自动 Range 头 / 幂等清单 / 水位调度 / 多源择优 / 缓存三档），零新增引擎下载代码 |
 | MP4 任务分支 | pf-engine `probe_and_start_inner` | `detect(url)` 分流：MP4 → 主源 `probe_mp4` + `build_mp4_ir`（空文件报错）；镜像 mp4 分支 `probe_mp4` 与主源比对（Content-Length + 首 16KB hash 一致才接受），不一致剔除并日志「禁止跨源混拼」；HLS 分支保持 load + 对齐校验；playUrl = `/file/{token}/{task}`（Protocol::Mp4） |
 | P2SP 分摊 | pf-engine `pick_source` 增 `spread` 参数 | `spread=true`（MP4 多镜像，字节一致性已预检）→ **纯 seq 轮转** `cands[seq % len]`，不受 health score 分化影响（score 分化会破坏同分轮转，见决策 2）；`spread=false`（HLS）→ score 择优 + 同分轮转；故障兜底不变（熔断 available + exclude 同源退避） |
 | /file 虚拟文件 | pf-proxy `file_virtual` | 按客户端 Range 跨块组装：已下载块 `read_segment` 读盘直回，未下载块 `proxy_fetch_segment` 回源 + tee 落盘（online 跳过）；Range 起点所在块触发 `note_playhead`（驱动水位调度）；206 + Content-Range 组装 + accept-ranges；`parse_http_range` 三形态（`bytes=a-b / a- / -n`，multipart → None） |
@@ -909,7 +910,7 @@ DESIGN §10 P4 表遗留三项全部落地，并产出可分发的 Windows 安�
 | `http.rs` | 通用 HTTP 目录网关适配器（契约基准）+ 共用原语（`client/get_json/post_json/opt_str/join_url/urlencode`），4 单测 |
 | `baidu.rs` / `aliyun.rs` / `onedrive.rs` | 三家真实网盘适配器（Cookie / refresh_token / 设备码） |
 
-**零改造复用**（本批最关键的设计）：shim URL `http://127.0.0.1:{port}/nd/{nd_token}/{owner}/{fileId}/v.mp4` 以 `.mp4` 结尾 → `pf_parser::detect` 判为 MP4 → 走既有 `build_mp4_ir` 4MiB 分块 + `/file` 虚拟文件 Range + 缓存三档 + 水位调度。**pf-engine 下载/缓存代码与播放器一行未改**，只新增网盘存储与服务门面。
+**零改造复用**（本批最关键的设计）：shim URL `http://127.0.0.1:{port}/nd/{nd_token}/{owner}/{fileId}/v.mp4` 以 `.mp4` 结尾 → `pf_parser::detect` 判为 MP4 → 走既有 `build_mp4_ir` 分块（P68 起 1MiB / 小文件 512KiB）+ `/file` 虚拟文件 Range + 缓存三档 + 水位调度。**pf-engine 下载/缓存代码与播放器一行未改**，只新增网盘存储与服务门面。
 
 **新增 RPC（15 个，`netdisk.` 前缀）**：
 
@@ -1134,3 +1135,47 @@ P9 的选集起播只把「某一集的 URL」送到播放页：弹层里的简�
 - **越屏保护**：`fitBounds()` 先收敛脏数据（`MIN`/`MAX_SIZE`），再找重叠 ≥80px 的那块屏；原副屏拔掉 → 回默认居中；找到则压尺寸进工作区并把左上角拉回可见区（标题栏必须露出来）。
 - **最小化只记录不还原**：`window-state.json` 里如实记 `minimized:true`，但下次启动按正常窗口显示 —— 启动即最小化会让用户以为应用没起来。
 - **验证**：`e2e-p23` **34/34**，7 次启动、Win32 取证（`GetWindowRect` / `GetWindowPlacement.showCmd` / `SetWindowPos` / `WM_CLOSE`）：默认 1280×800 → 移到 1000×700 未退出即落盘 → 重启精确还原 → 最大化落盘 `maximized:true` 且 normal bounds 未被污染 → 重启即最大化 → 最小化落盘但下次仍可见 → 损坏/不可写/不可读三种容错全部照常启动退出。
+
+### P66 结束播放与私密播放模式（✅ 2026-12-28 交付）
+
+- **结束播放**：播放页控制条新增停止图标、内核栏新增「结束播放」按钮（移动端同步）。流程：`flushProgress` 落最后进度 → 退出全屏 → `store.stop` 停掉 hls/mpv/exo/小窗并释放下载槽 → `catalog.clearQueue` 清空队列与侧栏上下文 → 清空 `sourceTaskId/lastPlay/url/playerError` → 返回进入播放页前的页面（`player.returnRoute`，由 `go('player')` 记录，兜底 `home`）。
+- **私密播放模式**：`player.privateMode`（localStorage `pf.privatePlayback` 持久化），播放页「私密播放」按钮切换，移动端同步入口；开启时侧栏显示「私密播放中」徽标。
+- **屏蔽的写入点**：`history.record / updateProgress / drainQueue`（play_history 与待写队列）、`catalog.reportProgress`（watch_progress 续播进度）、`player.flushWatchProgress`（task.playback_progress 观看区间与 `last_played_at`）、`catalog` 起播的 `favorite.touch`（收藏最近播放）、`parse.pushHistory`（最近解析）；开启瞬间清空当前历史归属与已累计观看区间，播放中关闭私密会补记当前一条。私密播放不触发上述 RPC，因此也不会经局域网同步出去。
+- **边界**：只屏蔽播放记录类写入；任务创建/分片缓存仍按缓存档位正常运行（播放结束 1.5s 后释放下载槽）。
+- **验证**：`pnpm typecheck`、`pnpm build` 全绿。
+
+### P67 MP4 多进程下载（✅ 2026-12-28 交付）
+
+- **配置**：`DownloadConfig.processes`（设置项 `download.processes`，默认 `0` 关闭，范围 `0..=8`）；设置页「播放与缓存 → MP4 多进程下载」；仅对 MP4 任务生效，下一次起下载 job 生效。
+- **并发模型**：`processes > 0` 时 `download_job` 启动 N 个 `pf-core --download-worker` 子进程；每进程按 `download.connections` 路并发，总并发 `min(connections × processes, 64)`；调度/IDM 认领/播放头水位/换源重试/健康度/自适应降级仍由主进程独占。
+- **子进程协议**：stdin/stdout JSON Lines；请求 `{id, cmd:"fetch", url, offset, len, out}`，子进程用同一 `fetch_range` 校验 206 与长度后写 `*.mp{idx}.{id}.part`，回复 `{id, ok, bytes, error}`；主进程校验文件长度后读回并走统一落盘（P68 起由单飞回源任务统一 `store_segment` 写 SQLite `segments`，避免多进程写同一 SQLite）。
+- **回退**：子进程启动失败（如 Android/可执行文件缺失）或运行中全部退出时自动回退进程内下载；单进程路径零改动（HLS/AES 任务不使用子进程）。
+- **调度均衡（实测修复）**：原 P59 固定对半分在 8 片小文件上切成 4/2/1/1，首个 worker 独扛 4 片导致多进程吃不满；`claim_split_mid` 改为按当前空闲槽位 `limit - claims.len()` 均分，并在同一临界区内原子持有 `claims` 锁完成「读槽位 → 切分 → 登记」，避免多 worker 同时看到空槽位竞态；precache 有播放头锚点时仍保留 24 片焦点块上限。
+- **实测（本地限速 origin 2 MiB/s/连接，32 MiB = 8×4 MiB，release 内核）**：
+  - 单进程 2 路：10.42s，均速 3.07 MiB/s
+  - 多进程 2×2（总 4 路）：5.40s，均速 5.92 MiB/s，加速 **1.93×**
+  - 多进程 4×2（总 8 路）：3.19s，均速 10.05 MiB/s，加速 **3.27×**
+  - 三组均 8/8 落盘、`/file` 全量字节与 origin 一致、失败 0。
+- **文件**：`apps/core/crates/pf-engine/src/worker.rs`、`apps/core/crates/pf-engine/src/lib.rs`、`apps/core/crates/pf-core/src/main.rs`、`apps/core/crates/pf-core/src/lib.rs`、`packages/shared/src/index.ts`、`SettingsView.vue`。
+- **验证**：`cargo test -p pf-engine --lib` 73/73；`smoke-mp4-multiproc.mjs` 9/9（配置/越界拒绝/子进程池启动/16MiB 全量落盘/字节一致/无残留 part）；`smoke-p4.mjs` 17/17；`pnpm typecheck`、`pnpm build` 全绿。
+
+### P68 MP4 快进不卡（seek 抢占 / 单飞回源 / 小块 + 流式回源，✅ 2026-12-28 交付）
+
+- **根因**：MP4 直链按 4MiB 分块，seek 必须等整块回源完才吐第一字节；旧在途回源（下载 worker / 代理请求）不随 seek 取消，占满连接与带宽；代理与下载 job 对同一块重复回源；moov 在文件尾时首播要等尾块。
+- **C · seek 抢占/取消**：`TaskManager.seek_txs`（task_id → epoch watch）；`note_playhead` 按协议判定 seek（HLS `|Δseq|>2`；MP4 回退 >2 块或前进 >16 块，容忍大 Range 顺序读）并递增 epoch。下载 worker 以 `select!` 监听 epoch，远离新播放头（`in_seek_keep_window`：stream 窗口 / precache `[-4,+16]`）的在途回源立即 drop（reqwest 连接关闭；多进程子进程请求取消后由 reader 清理临时 part），当前片与认领块剩余片归还 todo 并清 inflight，`Pick::Wait` 同时被 epoch 唤醒。首次播放头也触发一次抢占（起播落点优先）。
+- **C · 统一管线 + 单飞**：`fetch_segment_shared` 为 `(task_id, seq)` 单飞（`FetchFlight`：共享结果 + watch 通知 + 等待者计数），下载 worker 与 proxy `/seg`/`/file` 共用同一回源核心 `fetch_segment_origin`（健康度/换源重试/解密/Peer/多进程池）；等待者全部断开时 abort 回源。非 online 档位由单飞任务统一 `store_segment`（代理不再重复写盘）；online 保持不落盘。分片级 `segment_locks` 串行化「整片回源 vs 流式回源」，避免同块重复拉取与双写最终文件。
+- **B · 分块缩小 + 兼容 + moov 尾块**：`MP4_CHUNK = 1MiB`，`mp4_chunk_for(len)`：≤64MiB 小文件用 `512KiB`（更小 seek 首块、更易铺满并发）；`probe_mp4` 解析首段 box 判定 `faststart`（moov 在 mdat 前）并由 mdat box 长度精确推算尾部 moov 字节区间（`moov_range`，支持 64 位 largesize），`moov_prefetch_seq_range` 换算为覆盖 moov 的分片闭区间（上限 16 块，未知尾部布局回退末块），起播后台顺序预取（走单飞，不与调度重复）；旧任务探测时比对 `cached_media` 分块几何，不一致（4MiB → 1MiB/512KiB）清理旧缓存后按新分块重建。
+- **A · 字节级流式回源 + 部分命中/tee**：`stream_segment_to(task, seq, lo, hi, tx)` 只请求分片内 `lo..hi` 的 Range，收到多少推多少（首字节 ≈ 源站首包）；首段回源限长 `STREAM_FIRST_SPAN = 256KiB`，完成后自动续拉剩余区间（缩短源站/CDN 大 Range 缓冲导致的首帧等待）；非 online 档位 tee 到 `{seq:08}.stream.part` + `.stream.start`（起始偏移），断连/seek 后下次请求从已收字节续传（`Range` 起点跳过已缓存前缀），整片收齐（start=0 到片尾）原子改名 `.bin` + 标记 done；客户端断开（`tx.closed()`）立即取消回源并保留部分缓存；`/file` 虚拟文件改为逐块调用该接口。
+- **P68 可观测性 + 清理**：`ProxyStat` 新增 `seek_preempts`（seek 抢占取消的在途回源次数）、`single_flight_hits`（命中已有单飞回源次数）、`stream_first_byte_ms`（最近一次流式回源首字节耗时）、`stream_resume_bytes`（部分缓存续传字节累计），经 `proxy.stats` 推送并在播放页调试抽屉展示；`cleanup::sweep` 孤儿清扫对已删除任务目录一并清理残留 `.part/.start/.mp*` 临时文件（任务仍存在时保留 `.part` 供续传）。
+- **文件**：`apps/core/crates/pf-engine/src/lib.rs`、`apps/core/crates/pf-engine/src/worker.rs`、`apps/core/crates/pf-engine/src/cleanup.rs`、`apps/core/crates/pf-proxy/src/lib.rs`、`apps/core/crates/pf-parser/src/lib.rs`、`apps/core/scripts/smoke-p68.mjs`、`apps/core/scripts/smoke-p4.mjs`、`apps/core/scripts/smoke-mp4-multiproc.mjs`、`packages/shared/src/index.ts`、`apps/desktop/src/renderer/src/components/PlayerView.vue`、`package.json`。
+- **验证**：`cargo test -p pf-engine --lib` 76/76、`-p pf-parser --lib` 41/41（1 ignored）；`smoke-p68.mjs` 10/10（限速源 16KiB/40ms：流式首字节 ~40ms vs 整块 ~1.4s；断开取消源站连接；32MiB→64 块；同块并发仅拉 1 份字节；首段切片 256KiB；部分缓存从 +98KiB 续传后零回源命中；下载 job seek 取消旧块回源并按新锚点预取下一块）；`smoke-p4.mjs` 17/17、`smoke-mp4-multiproc.mjs` 9/9；`pnpm smoke:core` 一键串行回归。
+
+### P69 网盘（Seafile）预缓存播放（✅ 2026-12-28 交付）
+
+- **背景**：网盘后端 `netdisk.play` 早已支持 `cacheMode=stream/precache`（引擎分块/单飞/预缓存管线），但网盘页「播放」走 `playNow` 直连 shim（不建任务、不落盘），导致 Seafile 等网盘点击「播放」时没有预缓存；缓存档也只能在播放页/设置页改，入口不直观。
+- **播放模式入口**：网盘页工具栏新增缓存档下拉（在线（不落盘）/ 边下边播 / 预缓存（默认）），与全局 `player.newTaskCacheMode` 双向同步并持久化（`saveCacheModePref`）。
+- **播放语义**：`netdisk.playNow` 按当前缓存档分流：`online` 保持直连 shim（不建任务、不落盘）；`stream/precache` 调用 `netdisk.play` 创建任务后 `playTask`，Seafile 等网盘起播即走 MP4 分块 + 单飞 + 流式 + 预缓存管线（`precache` 默认全量后台预取，可断点续存、seek 复用 P68 优化）。`addAsTask` 统一复用 `playAsTask`，并补齐网盘播放的侧栏上下文（`setLooseContext`）。
+- **文件**：`apps/desktop/src/renderer/src/stores/netdisk.ts`、`apps/desktop/src/renderer/src/components/NetdiskView.vue`、`apps/core/scripts/smoke-seafile.mjs`、`package.json`。
+- **验证**：`smoke-seafile.mjs` 36/36（新增 G2：`netdisk.play cacheMode=precache` 创建任务、全部分片落盘 2/2、`/file` 播放字节一致且源站 fileHits 零增长）；`pnpm typecheck`、`pnpm build` 全绿；`smoke:core` 已纳入 Seafile 冒烟。
+
+- **P69 补充 · 冒烟脚本隔离**：`smoke-p68.mjs` / `smoke-p4.mjs` / `smoke-mp4-multiproc.mjs` 清理阶段原执行 `taskkill /IM pf-core.exe /F`，会误杀桌面端正在运行的内核（导致内核重启、代理端口变化、旧播放 URL 失效并报 `Format error`/`data source error`）。现改为只杀本次脚本启动的进程树 `taskkill /PID <pid> /T /F`；验证桌面端内核运行中跑完整 `smoke:core`，内核 PID 不变、应用日志无新增 `core-status error`。

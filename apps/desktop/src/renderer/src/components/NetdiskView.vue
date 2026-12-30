@@ -1,11 +1,18 @@
 <script setup lang="ts">
 import { computed, onMounted } from 'vue'
-import type { NetdiskItem } from '@polyframe/shared'
+import type { CacheMode, NetdiskItem } from '@polyframe/shared'
 import { useNetdiskStore, fmtExpiry, fmtSize, fmtWhen } from '../stores/netdisk'
 import { usePlayerStore } from '../stores/player'
 
 const nd = useNetdiskStore()
 const player = usePlayerStore()
+
+/** P69：网盘播放/任务缓存档（在线=直连 shim 不落盘；其余走引擎分块 + 预缓存管线） */
+const cacheModeOptions: { value: CacheMode; label: string }[] = [
+  { value: 'online', label: '在线（不落盘）' },
+  { value: 'stream', label: '边下边播' },
+  { value: 'precache', label: '预缓存（默认）' }
+]
 
 onMounted(() => {
   void nd.loadAll()
@@ -38,6 +45,19 @@ function itemIcon(it: NetdiskItem): string {
 const authModes = computed<string[]>(
   () => nd.providers.find((p) => p.kind === nd.form.provider)?.authModes ?? []
 )
+
+const isSeafile = computed(() => nd.form.provider === 'seafile')
+
+/** 添加按钮可用性：Seafile 需要服务器地址 +（账号密码 或 API Token） */
+const canSubmit = computed(() => {
+  const f = nd.form
+  if (isSeafile.value) {
+    const hasPwd = !!f.username.trim() && !!f.password
+    const hasToken = !!f.refreshToken.trim()
+    return !!f.baseUrl.trim() && (hasPwd || hasToken)
+  }
+  return !!f.cookie || !!f.refreshToken || authModes.value.includes('deviceCode')
+})
 
 function providerHint(kind: string): string {
   return nd.providers.find((p) => p.kind === kind)?.hint ?? ''
@@ -97,13 +117,33 @@ function providerHint(kind: string): string {
             <textarea v-model="nd.form.cookie" rows="3" placeholder="BDUSS=xxxx; STOKEN=yyyy; …" />
           </div>
         </template>
+        <template v-if="isSeafile">
+          <div class="field col">
+            <label>服务器地址</label>
+            <input v-model="nd.form.baseUrl" placeholder="https://seafile.example.com（Seafile 服务地址）" />
+          </div>
+          <div class="field">
+            <label>账号</label>
+            <input v-model="nd.form.username" autocomplete="username" placeholder="邮箱或用户名" />
+          </div>
+          <div class="field">
+            <label>密码</label>
+            <input v-model="nd.form.password" type="password" autocomplete="current-password" placeholder="Seafile 登录密码" />
+          </div>
+        </template>
         <template v-if="authModes.includes('token')">
           <div class="field col">
-            <label>{{ nd.form.provider === 'http' ? '访问 Token' : 'refresh_token' }}</label>
+            <label>{{ nd.form.provider === 'http' ? '访问 Token' : isSeafile ? 'API Token（可选）' : 'refresh_token' }}</label>
             <textarea
               v-model="nd.form.refreshToken"
               rows="3"
-              :placeholder="nd.form.provider === 'http' ? '网关访问 token（可空）' : '粘贴 refresh_token，自动换取 access_token'"
+              :placeholder="
+                nd.form.provider === 'http'
+                  ? '网关访问 token（可空）'
+                  : isSeafile
+                    ? '已有 API Token 可粘贴到此（填了账号密码则留空）'
+                    : '粘贴 refresh_token，自动换取 access_token'
+              "
             />
           </div>
         </template>
@@ -125,7 +165,7 @@ function providerHint(kind: string): string {
         <div class="btn-row">
           <button
             class="btn primary"
-            :disabled="nd.submitting || (!nd.form.cookie && !nd.form.refreshToken && !authModes.includes('deviceCode'))"
+            :disabled="nd.submitting || !canSubmit"
             @click="nd.addAccount()"
           >
             {{ nd.submitting ? '校验中…' : '添加并校验' }}
@@ -198,6 +238,15 @@ function providerHint(kind: string): string {
           <span v-else class="dim">未选择来源</span>
         </div>
         <div class="btn-group tight">
+          <span class="sel-box" title="播放/任务缓存档：在线直连不落盘；边下边播/预缓存走引擎分块与预取管线">
+            <select
+              v-model="player.newTaskCacheMode"
+              class="mode-select"
+              @change="player.saveCacheModePref()"
+            >
+              <option v-for="o in cacheModeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+            </select>
+          </span>
           <button class="btn sm ghost" :disabled="!nd.crumbs.length" @click="nd.goPath(nd.pathList.length - 2)">
             上级
           </button>
@@ -243,7 +292,17 @@ function providerHint(kind: string): string {
                   <button class="btn xs ghost" title="收藏为剧集：目录内视频自动成为剧集列表，支持连播/续播/追更" @click="nd.favorite(it)">收藏</button>
                 </div>
                 <div v-else-if="it.kind === 'video'" class="row-actions">
-                  <button class="btn xs" @click="nd.playNow(it)">播放</button>
+                  <button
+                    class="btn xs"
+                    :title="
+                      player.newTaskCacheMode === 'online'
+                        ? '在线直连播放（不落盘）'
+                        : '按当前缓存档创建任务并播放（支持预缓存/断点续存）'
+                    "
+                    @click="nd.playNow(it)"
+                  >
+                    播放
+                  </button>
                   <button class="btn xs ghost" @click="nd.addAsTask(it)">加入任务</button>
                   <button class="btn xs ghost" title="收藏为电影，支持继续观看" @click="nd.favorite(it)">收藏</button>
                 </div>
@@ -279,9 +338,9 @@ function providerHint(kind: string): string {
       </div>
 
       <p class="url-hint">
-        提示：「播放」直接用稳定 shim 地址起播（不落盘）；「加入任务」走既有分块/缓存管线，
-        可预缓存、断点续存、按播放头水位调度。当前新任务缓存档：
-        <span class="mono">{{ player.newTaskCacheMode }}</span>
+        提示：「播放」按当前缓存档执行——在线 = 直连稳定 shim 不落盘；边下边播 / 预缓存 =
+        走引擎分块/缓存管线并自动预取（Seafile 等网盘同样支持）。「加入任务」按当前档建任务并起播。
+        当前缓存档：<span class="mono">{{ player.newTaskCacheMode }}</span>
       </p>
     </section>
   </div>

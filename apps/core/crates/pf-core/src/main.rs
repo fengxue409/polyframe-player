@@ -5,6 +5,10 @@ use std::io::Write as _;
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
+    // P67：MP4 多进程下载子进程模式（由主进程以 `--download-worker` 拉起）
+    if std::env::args().any(|a| a == "--download-worker") {
+        return pf_engine::run_download_worker().await;
+    }
     let config = pf_core::CoreConfig::new(pf_core::default_data_root());
     let handle = pf_core::start(config).await.map_err(|e| {
         eprintln!("[pf-core] {e}");

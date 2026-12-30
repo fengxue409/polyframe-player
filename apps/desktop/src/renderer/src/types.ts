@@ -114,6 +114,7 @@ declare global {
       updateState?(): Promise<UpdateState>
       updateCheck?(): Promise<UpdateState>
       updateDownload?(): Promise<UpdateState>
+      updatePause?(): Promise<UpdateState>
       updateInstall?(): Promise<UpdateState>
       updateSetConfig?(patch: Partial<UpdateConfig>): Promise<UpdateState>
       updateHistory?(): Promise<ReleaseInfo[]>
@@ -163,6 +164,7 @@ export type UpdatePhase =
   | 'uptodate'
   | 'available'
   | 'downloading'
+  | 'paused'
   | 'downloaded'
   | 'applying'
   | 'restart-required'

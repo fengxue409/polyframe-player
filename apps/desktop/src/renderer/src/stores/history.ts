@@ -28,6 +28,11 @@ function loadDismissedContinue(): string[] {
 /** 正在进行的补写（模块级：不放进 state，避免被当成响应式数据） */
 let draining = false
 
+/** 私密播放期间所有历史写入都静默跳过 */
+function privatePlayback(): boolean {
+  return usePlayerStore().privateMode
+}
+
 /** 打点载荷规整：Proxy → 纯对象、空串 → undefined（内核按缺失处理） */
 function normalizePayload(p: HistoryRecordPayload): HistoryRecordPayload {
   return {
@@ -128,6 +133,7 @@ export const useHistoryStore = defineStore('history', {
      * 3) 失败留痕 —— 进队列等重放，别指望下一次起播能「顺便」补上一条不同的片。
      */
     async record(p: HistoryRecordPayload): Promise<void> {
+      if (privatePlayback()) return
       if (!p.title || !p.episodeUrl) return
       const payload = normalizePayload(p)
       const ok = await this.writeOnce(payload, false)
@@ -193,8 +199,14 @@ export const useHistoryStore = defineStore('history', {
       await this.drainQueue()
     },
 
+    /** 进入私密播放：摘掉当前进度归属与待写进度，避免误写到旧记录 */
+    pauseTracking(): void {
+      this.activeKey = ''
+      this.pendingProgress = null
+    },
+
     async drainQueue(): Promise<void> {
-      if (draining) return
+      if (draining || privatePlayback()) return
       if (!this.pendingQueue.length) return
       draining = true
       try {
@@ -215,6 +227,7 @@ export const useHistoryStore = defineStore('history', {
      * activeKey 尚未落地时先缓存 —— 否则「点开就关」的播放进度会整段丢掉。
      */
     async updateProgress(position: number, duration: number): Promise<void> {
+      if (privatePlayback()) return
       if (!Number.isFinite(position) || !Number.isFinite(duration) || duration <= 0) return
       const pos = Math.floor(position)
       const dur = Math.floor(duration)

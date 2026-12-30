@@ -126,7 +126,7 @@ export const useMagnetStore = defineStore('magnet', {
         // 磁力任务不是下载任务，没有 taskId；置空避免播放页去关联进度
         player.sourceTaskId = ''
         player.pendingPlay = true
-        player.route = 'player'
+        player.go('player')
       } catch (e) {
         this.error = cleanIpcError((e as Error).message)
       }

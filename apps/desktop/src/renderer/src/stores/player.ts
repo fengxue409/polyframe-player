@@ -210,6 +210,10 @@ export const usePlayerStore = defineStore('player', {
     playbackRate: 1,
     // ---- P5 产品化：视图路由 + 跨页播放调度 ----
     route: 'home' as AppRoute,
+    /** 进入播放页前所在的页面：结束播放后返回该页 */
+    returnRoute: 'home' as AppRoute,
+    /** 私密播放模式：不记录观看历史、播放进度、续播位置与解析记录 */
+    privateMode: localStorage.getItem('pf.privatePlayback') === '1',
     /** 媒体库/任务页点「播放」后置位，PlayerView 挂到 video 元素后消费 */
     pendingPlay: false,
     /**
@@ -310,6 +314,8 @@ export const usePlayerStore = defineStore('player', {
       if (Number.isFinite(savedRate) && savedRate >= 0.25 && savedRate <= 4) {
         this.playbackRate = savedRate
       }
+      // 私密播放模式跨启动保留
+      this.privateMode = localStorage.getItem('pf.privatePlayback') === '1'
       if (!api) return // 浏览器模式：仅本地直连播放可用
 
       // P60 Android：默认 ExoPlayer（硬解 + 原生表面），可手动切回 hls.js 兜底
@@ -448,7 +454,29 @@ export const usePlayerStore = defineStore('player', {
     // ---- P5 产品化：导航 / 任务管理 / 跨页播放 ----
 
     go(route: AppRoute) {
+      if (route === 'player' && this.route !== 'player') this.returnRoute = this.route
       this.route = route
+    },
+
+    /** 切换私密播放模式：开启期间不写入任何播放记录 */
+    setPrivateMode(on: boolean) {
+      this.privateMode = on
+      try {
+        localStorage.setItem('pf.privatePlayback', on ? '1' : '0')
+      } catch {
+        // 存储不可用：仅本次会话生效
+      }
+      if (!on) return
+      // 丢弃当前观看区间并摘掉历史归属：关闭私密后不会把这段进度补写回旧记录
+      if (watchSession) {
+        watchSession.ranges = []
+        watchSession.sentRanges = ''
+      }
+      void import('./history').then(({ useHistoryStore }) => useHistoryStore().pauseTracking())
+    },
+
+    togglePrivateMode() {
+      this.setPrivateMode(!this.privateMode)
     },
 
     saveUiPrefs() {
@@ -687,7 +715,7 @@ export const usePlayerStore = defineStore('player', {
       this.url = u
       this.sourceTaskId = t.id
       this.pendingPlay = true
-      this.route = 'player'
+      this.go('player')
       this.markPlayStart(t)
     },
 
@@ -1712,6 +1740,12 @@ export const usePlayerStore = defineStore('player', {
     flushWatchProgress(force = true): void {
       const session = watchSession
       if (!session || session.attempt !== mediaAttempt || !this.online) return
+      if (this.privateMode) {
+        // 私密播放：不写任务的观看区间/最后播放时间，累计区间直接丢弃
+        session.ranges = []
+        session.sentRanges = ''
+        return
+      }
       const at = performance.now()
       if (!force && at - session.sentAt < WATCH_REPORT_MS) return
       const video = session.video
