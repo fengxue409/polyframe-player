@@ -466,6 +466,8 @@ export interface PlayContext {
   /** 续播换源后仍更新用户点击的那条历史。 */
   historyKey?: string
   resumedFromUrl?: string
+  /** P75 TMDB 评分/海报/简介补充（详情弹层起播时带过来，供侧栏兜底） */
+  tmdb?: TmdbInfo
   /** 起播时刻（列表排序/调试用） */
   startedAt: number
 }
@@ -854,6 +856,7 @@ export const useCatalogStore = defineStore('catalog', {
         remarks: detail.remarks,
         actor: detail.actor,
         director: detail.director,
+        tmdb: detail.tmdb,
         // 源站名以聚合条目为准：内核反查不到源站时会退回 host:port，界面上很难看
         siteName: (si >= 0 ? list[si]?.siteName : '') || detail.siteName,
         api: detail.api,

@@ -13,6 +13,7 @@ import {
   type ProxyStat,
   type RpcNotification,
   type SourceStat,
+  type SubtitleCandidate,
   type Task
 } from '@polyframe/shared'
 import type { CoreStatusPayload, ExoState } from '@/types'
@@ -245,6 +246,12 @@ export const usePlayerStore = defineStore('player', {
     surfaceWanted: true,
     mpvState: null as MpvState | null,
     mpvTracks: [] as MpvTrack[],
+    // ---- P75 字幕自动下载 ----
+    /** OpenSubtitles API Key（设置 → 字幕；空 = 未配置） */
+    subtitleKey: '',
+    /** 字幕搜索候选（播放页字幕面板） */
+    subtitleCandidates: [] as SubtitleCandidate[],
+    subtitleSearching: false,
     // ---- P40 单一下载槽 ----
     /**
      * 用户手动「启动」的任务 id。
@@ -1074,6 +1081,57 @@ export const usePlayerStore = defineStore('player', {
     async mpvSelectTrack(kind: 'audio' | 'sub' | 'video', id: number) {
       const prop = kind === 'audio' ? 'aid' : kind === 'sub' ? 'sid' : 'vid'
       await this.rpc(RpcMethod.MpvSet, { name: prop, value: String(id) })
+    },
+
+    // ---- P75 字幕自动下载 ----
+
+    async loadSubtitleKey() {
+      const r = (await this.rpc(RpcMethod.SubtitleConfigGet)) as { key: string }
+      this.subtitleKey = r.key
+      return r.key
+    },
+
+    async saveSubtitleKey(key: string) {
+      const r = (await this.rpc(RpcMethod.SubtitleConfigSet, { key: key.trim() })) as { key: string }
+      this.subtitleKey = r.key
+    },
+
+    /** 按片名搜索字幕候选（无 Key / 失败抛错，调用方 toast） */
+    async searchSubtitles(name: string, opts?: { year?: string; season?: number; episode?: number }) {
+      this.subtitleSearching = true
+      try {
+        const r = (await this.rpc(RpcMethod.SubtitleSearch, {
+          name,
+          year: opts?.year || undefined,
+          season: opts?.season,
+          episode: opts?.episode
+        })) as { items: SubtitleCandidate[] }
+        this.subtitleCandidates = r.items ?? []
+        return this.subtitleCandidates
+      } finally {
+        this.subtitleSearching = false
+      }
+    },
+
+    /** 下载字幕，返回本地路径 + UTF-8 内容（libmpv 用 path 走 sub-add，hls.js 用 content 转 WebVTT） */
+    async downloadSubtitle(fileId: number) {
+      return (await this.rpc(RpcMethod.SubtitleDownload, { fileId })) as {
+        path: string
+        fileName: string
+        remaining?: number | null
+        content: string
+      }
+    },
+
+    async listSubtitles() {
+      const r = (await this.rpc(RpcMethod.SubtitleList)) as {
+        files: { path: string; file: string; bytes: number; createdAt: number }[]
+      }
+      return r.files ?? []
+    },
+
+    async removeSubtitle(path: string) {
+      await this.rpc(RpcMethod.SubtitleRemove, { path })
     },
 
     // ---- 独立小窗：把当前视频交棒给一个置顶的小窗口 ----

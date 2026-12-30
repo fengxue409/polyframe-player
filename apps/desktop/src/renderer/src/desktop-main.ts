@@ -10,6 +10,7 @@ import App from './App.vue'
 import { useCatalogStore } from './stores/catalog'
 import { useHistoryStore } from './stores/history'
 import { useMagnetStore } from './stores/magnet'
+import { useNetdiskStore } from './stores/netdisk'
 import { usePlayerStore } from './stores/player'
 
 connectDesktop()
@@ -24,6 +25,7 @@ if (import.meta.env.DEV && location.search.includes('uitest')) {
   w.__pfMagnet = useMagnetStore(pinia)
   w.__pfPlayer = usePlayerStore(pinia)
   w.__pfHistory = useHistoryStore(pinia)
+  w.__pfNetdisk = useNetdiskStore(pinia)
 }
 
 // ---- P37 诊断：把渲染层的异常与环境一次性落盘 ----

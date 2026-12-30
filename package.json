@@ -1,7 +1,7 @@
 {
   "name": "polyframe-player",
   "private": true,
-  "version": "0.2.12",
+  "version": "0.2.13",
   "description": "PolyFrame Player —— 多源镜像聚合 + 自动分片 + 多线程加载 + 边下边播的桌面播放器",
   "scripts": {
     "dev": "pnpm --filter @polyframe/desktop dev",
@@ -10,6 +10,7 @@
     "typecheck": "pnpm -r typecheck",
     "dist": "pnpm --filter @polyframe/desktop dist",
     "dist:dry": "pnpm --filter @polyframe/desktop dist:dry",
+    "release": "node scripts/release.mjs",
     "android:check": "pnpm --filter @polyframe/desktop android:check",
     "android:build": "pnpm --filter @polyframe/desktop android:build",
     "core:build": "cargo build --release --manifest-path apps/core/Cargo.toml",
@@ -20,8 +21,12 @@
     "smoke:p4": "node apps/core/scripts/smoke-p4.mjs",
     "smoke:mp4mp": "node apps/core/scripts/smoke-mp4-multiproc.mjs",
     "smoke:p68": "node apps/core/scripts/smoke-p68.mjs",
+    "smoke:p68-accept": "node apps/core/scripts/smoke-p68-accept.mjs",
     "smoke:seafile": "node apps/core/scripts/smoke-seafile.mjs",
-    "smoke:core": "node apps/core/scripts/smoke-p68.mjs && node apps/core/scripts/smoke-p4.mjs && node apps/core/scripts/smoke-mp4-multiproc.mjs && node apps/core/scripts/smoke-seafile.mjs"
+    "smoke:dash": "node apps/core/scripts/smoke-p70-dash.mjs",
+    "smoke:subtitle": "node apps/core/scripts/smoke-p75-subtitle.mjs",
+    "smoke:subtitle:live": "node apps/core/scripts/smoke-p75-subtitle-live.mjs",
+    "smoke:core": "node apps/core/scripts/smoke-p68.mjs && node apps/core/scripts/smoke-p68-accept.mjs && node apps/core/scripts/smoke-p4.mjs && node apps/core/scripts/smoke-mp4-multiproc.mjs && node apps/core/scripts/smoke-seafile.mjs && node apps/core/scripts/smoke-p70-dash.mjs && node apps/core/scripts/smoke-p75-subtitle.mjs"
   },
   "engines": {
     "node": "^20.19.0 || >=22.12.0"

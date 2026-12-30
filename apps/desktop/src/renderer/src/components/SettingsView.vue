@@ -4,6 +4,7 @@ import { Button as AButton, Progress as AProgress } from '@arco-design/web-vue'
 import type {
   CacheMode,
   DanmakuSettings,
+  ExtractConfig,
   NetConfig,
   NetProxyMode,
   SrcCachePolicy,
@@ -482,6 +483,41 @@ watch(
   { immediate: true }
 )
 
+// ---- P71 站点提取（yt-dlp 随包分发 + 开关） ----
+const extractCfg = ref<ExtractConfig | null>(null)
+
+async function loadExtract(): Promise<void> {
+  if (!store.online) return
+  try {
+    extractCfg.value = (await store.rpc('config.get_extract')) as ExtractConfig
+  } catch {
+    /* 内核未就绪时静默 */
+  }
+}
+
+async function onSaveExtract(): Promise<void> {
+  if (!extractCfg.value) return
+  try {
+    extractCfg.value = (await store.rpc('config.set_extract', {
+      ytdlpEnabled: extractCfg.value.ytdlpEnabled
+    })) as ExtractConfig
+    store.pushLog(
+      'info',
+      `站点提取 yt-dlp 已${extractCfg.value.ytdlpEnabled ? '开启' : '关闭'}（立即生效）`
+    )
+  } catch (e) {
+    store.pushLog('error', `保存站点提取设置失败：${(e as Error).message}`)
+  }
+}
+
+watch(
+  () => store.online,
+  (on) => {
+    if (on) void loadExtract()
+  },
+  { immediate: true }
+)
+
 // ---- P19 片源内容缓存（元数据 / 海报 / 直链） ----
 const srcStats = ref<SrcCacheStats | null>(null)
 const srcPolicy = ref<SrcCachePolicy | null>(null)
@@ -711,6 +747,25 @@ async function onSaveTmdbKey(): Promise<void> {
     notify((e as Error).message)
   } finally {
     tmdbSaving.value = false
+  }
+}
+
+// ---- P75 字幕自动下载（OpenSubtitles Key） ----
+const subtitleKeyInput = ref('')
+const subtitleSaving = ref(false)
+void store
+  .loadSubtitleKey()
+  .then((k) => (subtitleKeyInput.value = k))
+  .catch(() => {})
+async function onSaveSubtitleKey(): Promise<void> {
+  subtitleSaving.value = true
+  try {
+    await store.saveSubtitleKey(subtitleKeyInput.value)
+    notify(store.subtitleKey ? 'OpenSubtitles Key 已保存，播放页可搜索字幕' : 'OpenSubtitles Key 已清除')
+  } catch (e) {
+    notify((e as Error).message)
+  } finally {
+    subtitleSaving.value = false
   }
 }
 
@@ -1071,6 +1126,32 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
                       >
                         <option value="system">跟随系统代理</option>
                         <option value="direct">直连（忽略系统代理）</option>
+                      </select>
+                    </span>
+                  </div>
+                </div>
+                <div v-if="extractCfg" class="row">
+                  <div class="row-main">
+                    <p class="row-label">站点提取（yt-dlp）</p>
+                    <p class="row-desc">
+                      页面抓取不到 m3u8 / mpd / mp4 时的兜底提取。
+                      {{
+                        extractCfg.ytdlpAvailable
+                          ? `已检测到 yt-dlp${extractCfg.ytdlpVersion ? ' · ' + extractCfg.ytdlpVersion : ''}`
+                          : '未检测到 yt-dlp.exe（安装包随附、应用目录或 PATH）'
+                      }}。关闭后不再启动外部进程。
+                    </p>
+                  </div>
+                  <div class="row-control">
+                    <span class="sel-box">
+                      <select
+                        v-model="extractCfg.ytdlpEnabled"
+                        class="mode-select"
+                        :disabled="!store.online"
+                        @change="onSaveExtract"
+                      >
+                        <option :value="true">启用</option>
+                        <option :value="false">关闭</option>
                       </select>
                     </span>
                   </div>
@@ -2252,6 +2333,27 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
               />
               <button class="primary" :disabled="tmdbSaving" @click="onSaveTmdbKey">
                 {{ tmdbSaving ? '保存中…' : '保存' }}
+              </button>
+            </div>
+          </section>
+
+          <!-- P75 字幕自动下载：OpenSubtitles Key，未配置时播放页搜索入口置灰 -->
+          <section class="card mt-3">
+            <div class="card-head">
+              <h3>字幕</h3>
+            </div>
+            <p class="note">
+              可选。填 OpenSubtitles.com 的 API Key 后，播放页可按片名搜索并下载外挂字幕（免费档有每日下载配额）。
+            </p>
+            <div class="btn-row add-source">
+              <input
+                v-model="subtitleKeyInput"
+                class="w-api grow"
+                type="password"
+                placeholder="OpenSubtitles API Key"
+              />
+              <button class="primary" :disabled="subtitleSaving" @click="onSaveSubtitleKey">
+                {{ subtitleSaving ? '保存中…' : '保存' }}
               </button>
             </div>
           </section>
@@ -3703,10 +3805,12 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
   font-size: 11.5px;
   color: var(--text-faint);
 }
+/* 自适应换行布局：宽屏上端口与配对码并排，窄屏（<约 290px 内容宽度）自动折成两行，
+   避免手机端输入框被压缩到只剩两三个字符、端口与配对码占位符被截断。 */
 .m-lan-form {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
-  align-items: end;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
   gap: 10px;
 }
 .m-field {
@@ -3714,6 +3818,7 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
   flex-direction: column;
   gap: 5px;
   min-width: 0;
+  flex: 1 1 120px;
 }
 .m-field > span {
   padding-left: 2px;
@@ -3721,13 +3826,15 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
   color: var(--text-faint);
 }
 .m-field-host {
-  grid-column: 1 / -1;
+  flex-basis: 100%;
 }
 .m-field-port {
-  grid-column: 1 / 2;
+  flex: 1 1 104px;
+  min-width: 104px;
 }
 .m-field-code {
-  grid-column: 2 / 3;
+  flex: 1 1 156px;
+  min-width: 156px;
 }
 .m-lan-form .lan-input {
   flex: none; /* 覆盖全局 input { flex: 1 }，否则在纵向 label 里会被拉高/压扁 */
@@ -3742,8 +3849,18 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
 .m-lan-form .lan-input-code {
   letter-spacing: 0.22em;
 }
+/* 隐藏数字输入框的上下微调箭头：窄屏下它们会挤占输入区域，导致端口显示不全 */
+.m-lan-form .lan-input[type='number'] {
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+.m-lan-form .lan-input[type='number']::-webkit-outer-spin-button,
+.m-lan-form .lan-input[type='number']::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
 .m-pair-submit {
-  grid-column: 1 / -1;
+  flex: 1 1 100%;
   width: 100%;
   min-height: 44px !important;
   justify-content: center;

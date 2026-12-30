@@ -40,7 +40,8 @@ function entryResolution(e: { api: string; vodId: string }): string {
 
 /** 简介清洗：采集站 vod_content 常带 HTML（<p>、&nbsp; 等），剥标签 + 还原实体 + 压缩空白 */
 const detailContent = computed(() => {
-  const raw = store.detail?.content ?? ''
+  // P75：采集站简介缺失时回退 TMDB overview
+  const raw = store.detail?.content ?? store.detail?.tmdb?.overview ?? ''
   if (!raw) return ''
   const text = raw
     .replace(/<br\s*\/?>/gi, '\n')
@@ -241,7 +242,11 @@ async function selectCtxAction(key: string): Promise<void> {
       <template v-else-if="store.detail">
         <header class="detail-head">
           <div class="detail-poster" @contextmenu.prevent="onTitleContext">
-            <img v-if="store.detail.poster" :src="store.posterUrl(store.detail.poster)" alt="" />
+            <img
+              v-if="store.detail.poster || store.detail.tmdb?.poster"
+              :src="store.posterUrl(store.detail.poster || store.detail.tmdb?.poster)"
+              alt=""
+            />
             <div v-else class="poster-empty">无海报</div>
           </div>
 

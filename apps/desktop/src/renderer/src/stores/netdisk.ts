@@ -361,11 +361,11 @@ export const useNetdiskStore = defineStore('netdisk', {
      *  - online：直连 shim（不建任务、不落盘）
      *  - stream / precache：走引擎任务管线（分块/单飞/流式/预缓存），Seafile 等网盘同样生效
      */
-    async playNow(item: NetdiskItem) {
+    async playNow(item: NetdiskItem, modeOverride?: CacheMode) {
       if (!this.target) return
       this.error = ''
       const player = usePlayerStore()
-      const mode = player.newTaskCacheMode
+      const mode = modeOverride ?? player.newTaskCacheMode
       if (mode !== 'online') {
         await this.playAsTask(item, mode)
         return
@@ -389,10 +389,10 @@ export const useNetdiskStore = defineStore('netdisk', {
       }
     },
 
-    /** 加入任务：走引擎分块管线（可缓存/预取/断点续存），按当前缓存档 */
-    async addAsTask(item: NetdiskItem) {
+    /** 加入任务：走引擎分块管线（可缓存/预取/断点续存）；可传入行内临时档位覆盖全局默认 */
+    async addAsTask(item: NetdiskItem, modeOverride?: CacheMode) {
       if (!this.target) return
-      await this.playAsTask(item, usePlayerStore().newTaskCacheMode)
+      await this.playAsTask(item, modeOverride ?? usePlayerStore().newTaskCacheMode)
     },
 
     /** 按指定缓存档创建任务并起播（stream/precache 走引擎分块 + 预缓存管线） */

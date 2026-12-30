@@ -3,15 +3,19 @@
 //! P0：仅基于 URL 特征的同步判定（无网络）。
 //! P1：拉取 HLS master/media playlist，产出 MediaIR 统一中间表示（DESIGN.md §4.1）。
 //!     DASH(MPD) 归一化留待 P5；MP4 直链 Range 聚合留待 P4；AES-128 解密执行留待 P2。
+//! P70：DASH(MPD) 解析补齐（dash.rs），归一化为同一 MediaIR（视频轨 + 可选音频轨）。
 
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 pub mod cms;
 pub mod crypto;
+pub mod dash;
 pub mod parseurl;
 pub mod resolution;
 pub mod sourcelist;
+
+pub use dash::looks_like_mpd;
 
 /// 视频协议类型（与 packages/shared 的 Protocol 同构）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +82,12 @@ pub struct Track {
     /// 如 "avc1.64001f,mp4a.40.2"
     pub codecs: Option<String>,
     pub segments: Vec<Segment>,
+    /// P70：DASH 每轨独立的初始化段（fMP4 moov）绝对 URL；HLS/MP4 为 None
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_uri: Option<String>,
+    /// P70：DASH 初始化段字节范围（SegmentList 的 Initialization@range）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_range: Option<(u64, u64)>,
 }
 
 /// 统一中间表示
@@ -305,6 +315,8 @@ pub fn build_mp4_ir(url: &str, content_length: u64, chunk: u64) -> MediaIR {
             resolution: None,
             codecs: None,
             segments,
+            init_uri: None,
+            init_range: None,
         }],
         live: false,
         total_duration: None,
@@ -474,6 +486,8 @@ pub fn parse_media(text: &str, base_url: &str) -> Result<MediaIR, String> {
             resolution: None,
             codecs: None,
             segments,
+            init_uri: None,
+            init_range: None,
         }],
         live,
         total_duration: Some(total),
@@ -648,9 +662,13 @@ pub async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<String, S
     Err(last_err)
 }
 
-/// 加载入口：master → 最高码率 variant → MediaIR；直接给 media playlist 也兼容
+/// 加载入口：HLS master → 最高码率 variant；DASH(MPD) → dash::parse_mpd；直接给 media playlist 也兼容
 pub async fn load(client: &reqwest::Client, url: &str) -> Result<MediaIR, String> {
     let text = fetch_text(client, url).await?;
+    let head = text.trim_start_matches('\u{feff}').trim_start();
+    if !head.starts_with("#EXTM3U") && looks_like_mpd(&text, url) {
+        return dash::parse_mpd(&text, url);
+    }
     if text.contains("#EXT-X-STREAM-INF") {
         let variants = parse_master(&text, url)?;
         let best = variants

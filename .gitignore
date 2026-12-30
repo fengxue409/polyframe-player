@@ -35,6 +35,8 @@ apps/core/vendor/mpv/libmpv-2.dll
 apps/core/vendor/mpv/*.lib
 apps/core/vendor/mpv/*.a
 apps/core/vendor/mpv/libmpv.dll.a
+# P71：可选的 yt-dlp 随包二进制（由打包脚本按存在与否动态纳入）
+apps/core/vendor/ytdlp/
 
 # ==================== 安装包产物 ====================
 apps/desktop/release/

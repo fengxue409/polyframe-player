@@ -36,6 +36,7 @@ mod parse;
 mod parse_presets;
 mod presets;
 mod srccache;
+mod subtitle;
 mod title_search;
 
 /// P3：libmpv 托管句柄（全局唯一；None = 未 attach 或 DLL 不可用；仅 Windows 桌面端）
@@ -463,6 +464,12 @@ async fn dispatch(
         return resp.unwrap_or_else(|| error_response(id, -32601, &format!("method not found: {method}")));
     }
 
+    // P75 字幕：subtitle.* 委托 subtitle 模块
+    if let Some(rest) = method.strip_prefix("subtitle.") {
+        let resp = subtitle::handle(rest, &params, id.clone(), engine).await;
+        return resp.unwrap_or_else(|| error_response(id, -32601, &format!("method not found: {method}")));
+    }
+
     // P61 局域网互联：lan.* 委托 pf-lan 运行时（配对/名册/同步/加速状态）
     if let Some(rest) = method.strip_prefix("lan.") {
         return match lan.handle_rpc(rest, &params).await {
@@ -671,6 +678,18 @@ async fn dispatch(
             match engine.set_net_config(mode) {
                 Ok(c) => ok_response(id, c),
                 Err(e) => error_response(id, -32000, &e),
+            }
+        }
+        // ---------- P71 站点提取（yt-dlp 随包分发 + 开关） ----------
+        "config.get_extract" => ok_response(id, engine.extract_config().await),
+        "config.set_extract" => {
+            let enabled = params.get("ytdlpEnabled").and_then(|v| v.as_bool());
+            match enabled {
+                Some(b) => match engine.set_ytdlp_enabled(b) {
+                    Ok(()) => ok_response(id, engine.extract_config().await),
+                    Err(e) => error_response(id, -32000, &e),
+                },
+                None => error_response(id, -32602, "invalid params: ytdlpEnabled required"),
             }
         }
         // ---------- P59 多连接分段预缓存 ----------

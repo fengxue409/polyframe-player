@@ -67,6 +67,13 @@ pnpm install
 从 [mpv-player-windows](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/) 下载与
 `apps/core/vendor/mpv/include/mpv/` 头文件版本匹配的 x86_64 构建，放入该目录即可。
 
+### 2.1 可选：随包分发 yt-dlp
+
+站点提取兜底依赖 yt-dlp（页面抓不到 m3u8/mpd/mp4 时调用）。把 `yt-dlp.exe` 放到
+`apps/core/vendor/ytdlp/yt-dlp.exe`（不入库），`pnpm dist` 会自动打进 `resources/pf-core/yt-dlp.exe`；
+未放置时照常打包，运行时按 `PF_YTDLP` → 应用目录 → 开发态 vendor → PATH 顺序查找，找不到自动降级。
+设置页「播放与缓存 → 站点提取（yt-dlp）」可开关该功能并查看版本。
+
 ### 3. 编译
 
 ```bash

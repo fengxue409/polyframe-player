@@ -71,6 +71,9 @@ function startSeafileMock() {
     '/电影': [
       { type: 'file', id: 'o3', name: '第01集.mp4', size: FILE.length, mtime: 1_700_000_400 },
       { type: 'file', id: 'o4', name: '花絮.mkv', size: FILE.length, mtime: 1_700_000_500 }
+    ],
+    '/测试': [
+      { type: 'file', id: 'o5', name: '多进程.mp4', size: FILE.length, mtime: 1_700_000_600 }
     ]
   }
 
@@ -240,6 +243,7 @@ function connectRpc(port) {
   let buf = ''
   let nextId = 1
   const pending = new Map()
+  const notifications = []
   socket.setEncoding('utf8')
   socket.on('data', (chunk) => {
     buf += chunk
@@ -252,6 +256,10 @@ function connectRpc(port) {
       try {
         msg = JSON.parse(line)
       } catch {
+        continue
+      }
+      if (msg.method) {
+        notifications.push(msg)
         continue
       }
       if (msg.id !== undefined) {
@@ -274,7 +282,7 @@ function connectRpc(port) {
       pending.set(id, { resolve, reject, timer })
       socket.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
     })
-  return { socket, request }
+  return { socket, request, notifications }
 }
 
 async function httpGet(url, headers = {}) {
@@ -296,7 +304,7 @@ try {
   })
   proc = started.proc
   const { core: corePort, proxy: proxyPort } = await started.portsReady
-  const { request } = connectRpc(corePort)
+  const { request, notifications } = connectRpc(corePort)
   await request('core.hello')
 
   // ============ A 能力表 ============
@@ -482,6 +490,43 @@ try {
       preVia.buf.equals(FILE.subarray(0, 65536)) &&
       mock.state.fileHits === fileHitsBefore,
     `origin fileHits ${fileHitsBefore} → ${mock.state.fileHits}`
+  )
+
+  // ============ G3 P70 Seafile 多进程下载（processes=2 + precache） ============
+  console.log(`\n${DIM}—— G3 多进程下载 ——${RESET}`)
+  const dl = await request('config.set_download', { connections: 2, prefetchSlots: 1, processes: 2 })
+  check('config.set_download processes=2', dl?.processes === 2, JSON.stringify(dl))
+  const mpRes = await request('netdisk.play', {
+    accountId: accId,
+    fileId: `${REPO}|/测试/多进程.mp4`,
+    name: '多进程.mp4',
+    cacheMode: 'precache'
+  })
+  const mpTask = mpRes.task
+  let mpDone = 0
+  let mpTotal = 0
+  for (let i = 0; i < 100; i++) {
+    const list = await request('task.list')
+    const t = list.tasks.find((x) => x.id === mpTask.id)
+    mpDone = t?.segDone ?? 0
+    mpTotal = t?.segTotal ?? 0
+    if (mpTotal > 0 && mpDone >= mpTotal) break
+    await new Promise((r) => setTimeout(r, 200))
+  }
+  check('多进程 Seafile 任务全部分片落盘', mpTotal >= 2 && mpDone === mpTotal, `segDone=${mpDone}/${mpTotal}`)
+  const enabled = notifications.some(
+    (n) => n.method === 'core.log' && String(n.params?.message ?? '').includes('MP4 多进程下载已启用')
+  )
+  check('日志确认多进程子进程池启动', enabled)
+  const mpHitsBefore = mock.state.fileHits
+  const mpVia = await httpGet(mpTask.playUrl, { Range: 'bytes=0-65535' })
+  check(
+    '多进程完成后 /file 播放字节一致且零源站回源',
+    mpVia.status === 206 &&
+      mpVia.buf.length === 65536 &&
+      mpVia.buf.equals(FILE.subarray(0, 65536)) &&
+      mock.state.fileHits === mpHitsBefore,
+    `origin fileHits ${mpHitsBefore} → ${mock.state.fileHits}`
   )
 
   // ============ H 账号续期 ============

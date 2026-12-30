@@ -21,6 +21,7 @@ pf-netdisk = { workspace = true }
 pf-danmaku = { workspace = true }
 pf-magnet = { workspace = true }
 pf-lan = { workspace = true }
+pf-subtitle = { workspace = true }
 sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

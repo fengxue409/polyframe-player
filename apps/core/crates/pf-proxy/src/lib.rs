@@ -174,6 +174,10 @@ async fn route(
         }
         // P3：任意 playlist 透传重写（音轨/字幕 rendition 的 media playlist，不经下载引擎）
         ["m3u8", t, task_id, "raw", hex] if *t == token => raw_playlist(engine, token, task_id, hex).await,
+        // P70：DASH 归一化后的分轨 media playlist（0.m3u8 / 1.m3u8 …）
+        ["m3u8", t, task_id, "track", file] if *t == token => {
+            dash_track_playlist(engine, token, task_id, file).await
+        }
         // P3：任意分片/key 透传（音轨/字幕分片）；keyraw 为透传解密 key
         ["segraw" | "keyraw", t, task_id, hex] if *t == token => match hex_decode(hex) {
             Some(url) => match guard_outbound_target(&url) {
@@ -210,19 +214,40 @@ async fn route(
     }
 }
 
-/// 重写后的 media playlist
+/// 重写后的 media playlist（DASH IR 走 HLS 归一化：单轨直出 media playlist，多轨出 master + audio rendition）
 async fn playlist(engine: &Arc<TaskManager>, token: &str, task_id: &str) -> Response<BoxBody> {
     let Some(ir) = engine.media_ir(task_id).await else {
         return text_response(404, "task not found");
     };
-    let keys = engine.keys(task_id).await;
-    let body = build_playlist(&ir, &keys, task_id, token);
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/vnd.apple.mpegurl")
-        .header("cache-control", "no-store")
-        .body(boxed_full(Bytes::from(body)))
-        .unwrap()
+    let body = if is_dash_ir(&ir) {
+        build_dash_playlist(&ir, task_id, token)
+    } else {
+        let keys = engine.keys(task_id).await;
+        build_playlist(&ir, &keys, task_id, token)
+    };
+    if body.is_empty() {
+        return text_response(404, "no track");
+    }
+    playlist_response(body)
+}
+
+/// P70：DASH 分轨 playlist（master 中的 video/audio rendition 指向这里）
+async fn dash_track_playlist(
+    engine: &Arc<TaskManager>,
+    token: &str,
+    task_id: &str,
+    file: &str,
+) -> Response<BoxBody> {
+    let Ok(idx) = file.trim_end_matches(".m3u8").parse::<usize>() else {
+        return text_response(400, "invalid track index");
+    };
+    let Some(ir) = engine.media_ir(task_id).await else {
+        return text_response(404, "task not found");
+    };
+    let Some(track) = ir.tracks.get(idx) else {
+        return text_response(404, "track not found");
+    };
+    playlist_response(build_track_playlist(track, ir.live, task_id, token))
 }
 
 /// 分片：命中缓存读文件直回；未命中走引擎多源择优回源 + 解密 + 落盘（tee）
@@ -1412,6 +1437,86 @@ pub fn build_playlist(ir: &MediaIR, keys: &[pf_parser::KeyInfo], task_id: &str, 
     out
 }
 
+/// P70：DASH 归一化 IR 判定（多轨或每轨带独立 init 段）
+fn is_dash_ir(ir: &MediaIR) -> bool {
+    ir.tracks.len() > 1 || ir.tracks.iter().any(|t| t.init_uri.is_some())
+}
+
+/// P70：单轨 fMP4 media playlist（DASH 分轨 / 单轨 DASH 共用）
+fn build_track_playlist(track: &pf_parser::Track, live: bool, task_id: &str, token: &str) -> String {
+    const LIVE_WINDOW: usize = 8;
+    let segs: Vec<&pf_parser::Segment> = if live && track.segments.len() > LIVE_WINDOW {
+        track.segments[track.segments.len() - LIVE_WINDOW..].iter().collect()
+    } else {
+        track.segments.iter().collect()
+    };
+    if segs.is_empty() {
+        return String::new();
+    }
+    let target = segs
+        .iter()
+        .map(|s| s.duration)
+        .fold(0.0f64, f64::max)
+        .ceil()
+        .max(1.0) as u64;
+    let first = segs.first().map(|s| s.seq).unwrap_or(0);
+    let mut out = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:{first}\n"
+    );
+    if let Some(init) = &track.init_uri {
+        let hex = hex_encode(init);
+        let query = track
+            .init_range
+            .map(|(off, len)| format!("?r={off}-{len}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "#EXT-X-MAP:URI=\"/segraw/{token}/{task_id}/{hex}{query}\"\n"
+        ));
+    }
+    for seg in &segs {
+        out.push_str(&format!("#EXTINF:{:.6},\n", seg.duration));
+        out.push_str(&format!("/seg/{token}/{task_id}/{}.m4s\n", seg.seq));
+    }
+    if !live {
+        out.push_str("#EXT-X-ENDLIST\n");
+    }
+    out
+}
+
+/// P70：DASH → HLS 归一化。无独立音轨时直接返回 video 的 media playlist；
+/// 有独立音轨时返回 master playlist（EXT-X-MEDIA audio rendition + video variant）。
+pub fn build_dash_playlist(ir: &MediaIR, task_id: &str, token: &str) -> String {
+    let Some((video_idx, video)) = ir
+        .tracks
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.kind == pf_parser::TrackKind::Video)
+        .or_else(|| ir.tracks.iter().enumerate().next())
+    else {
+        return String::new();
+    };
+    let audio_idx = ir
+        .tracks
+        .iter()
+        .enumerate()
+        .find(|(i, t)| *i != video_idx && t.kind == pf_parser::TrackKind::Audio)
+        .map(|(i, _)| i);
+    let Some(audio_idx) = audio_idx else {
+        return build_track_playlist(video, ir.live, task_id, token);
+    };
+    let mut stream_attrs = format!("BANDWIDTH={}", video.bandwidth.unwrap_or(1_000_000));
+    if let Some(res) = &video.resolution {
+        stream_attrs.push_str(&format!(",RESOLUTION={res}"));
+    }
+    if let Some(codecs) = &video.codecs {
+        stream_attrs.push_str(&format!(",CODECS=\"{codecs}\""));
+    }
+    stream_attrs.push_str(",AUDIO=\"aud\"");
+    format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"音频\",DEFAULT=YES,AUTOSELECT=YES,URI=\"/m3u8/{token}/{task_id}/track/{audio_idx}.m3u8\"\n#EXT-X-STREAM-INF:{stream_attrs}\n/m3u8/{token}/{task_id}/track/{video_idx}.m3u8\n"
+    )
+}
+
 fn bytes_response(status: u16, bytes: &[u8], content_type: &str) -> Response<BoxBody> {
     Response::builder()
         .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
@@ -1477,6 +1582,8 @@ mod tests {
                         key: None,
                     },
                 ],
+                init_uri: None,
+                init_range: None,
             }],
             live: false,
             total_duration: Some(26.509),
@@ -1577,6 +1684,68 @@ mod tests {
         let out2 = build_playlist(&fixture_ir(), &[], "k", "t");
         assert!(out2.contains("#EXT-X-MEDIA-SEQUENCE:0"));
         assert!(out2.contains("/seg/t/k/2"));
+    }
+
+    /// P70：DASH 多轨归一化为 HLS（master + audio rendition + 每轨 EXT-X-MAP）
+    #[test]
+    fn dash_multi_track_normalized_to_hls_master() {
+        let mk = |kind: TrackKind, init: &str, seqs: &[u64], range: Option<(u64, u64)>| Track {
+            kind,
+            bandwidth: Some(1_500_000),
+            resolution: (kind == TrackKind::Video).then(|| "1280x720".into()),
+            codecs: Some("avc1.4d401f".into()),
+            segments: seqs
+                .iter()
+                .map(|&seq| Segment {
+                    seq,
+                    duration: 2.0,
+                    uri: format!("https://cdn.example.com/{seq}.m4s"),
+                    byterange: None,
+                    key: None,
+                })
+                .collect(),
+            init_uri: Some(init.into()),
+            init_range: range,
+        };
+        let ir = MediaIR {
+            tracks: vec![
+                mk(TrackKind::Video, "https://cdn.example.com/v/init.mp4", &[0, 1], None),
+                mk(TrackKind::Audio, "https://cdn.example.com/a/init.mp4", &[2, 3], Some((0, 512))),
+            ],
+            live: false,
+            total_duration: Some(4.0),
+            map_uri: Some("https://cdn.example.com/v/init.mp4".into()),
+            map_range: None,
+        };
+        assert!(is_dash_ir(&ir));
+        let out = build_dash_playlist(&ir, "k", "t");
+        assert!(out.contains("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\""));
+        assert!(out.contains("URI=\"/m3u8/t/k/track/1.m3u8\""));
+        assert!(out.contains(
+            "#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,CODECS=\"avc1.4d401f\",AUDIO=\"aud\""
+        ));
+        assert!(out.contains("/m3u8/t/k/track/0.m3u8"));
+        let audio = build_track_playlist(&ir.tracks[1], false, "k", "t");
+        assert!(audio.contains("#EXT-X-VERSION:7"));
+        assert!(audio.contains("?r=0-512"));
+        assert!(audio.contains("/seg/t/k/2.m4s"));
+        assert!(audio.contains("/seg/t/k/3.m4s"));
+        assert!(audio.contains("#EXT-X-ENDLIST"));
+        // 单轨 DASH：直接输出 media playlist，无 master 包裹
+        let single = MediaIR {
+            tracks: vec![ir.tracks[0].clone()],
+            live: false,
+            total_duration: Some(4.0),
+            map_uri: ir.map_uri.clone(),
+            map_range: None,
+        };
+        let out2 = build_dash_playlist(&single, "k", "t");
+        assert!(out2.starts_with("#EXTM3U\n#EXT-X-VERSION:7"));
+        assert!(!out2.contains("#EXT-X-STREAM-INF"));
+        assert!(out2.contains("#EXT-X-MAP:URI=\"/segraw/t/k/"));
+        assert!(out2.contains("/seg/t/k/0.m4s"));
+        // 普通 HLS IR 不受影响
+        assert!(!is_dash_ir(&fixture_ir()));
     }
 
     /// P4 BYTERANGE 续算与 Range 收紧

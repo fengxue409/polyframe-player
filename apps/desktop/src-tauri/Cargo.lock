@@ -3460,6 +3460,7 @@ dependencies = [
  "pf-netdisk",
  "pf-parser",
  "pf-proxy",
+ "pf-subtitle",
  "pinyin",
  "rand 0.8.8",
  "reqwest 0.12.28",
@@ -3587,6 +3588,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pf-subtitle"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "phf"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3685,7 +3696,7 @@ dependencies = [
 
 [[package]]
 name = "polyframe-player"
-version = "0.2.12"
+version = "0.2.13"
 dependencies = [
  "chrono",
  "futures-util",

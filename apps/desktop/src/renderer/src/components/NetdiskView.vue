@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
+import { computed, onMounted, reactive } from 'vue'
 import type { CacheMode, NetdiskItem } from '@polyframe/shared'
 import { useNetdiskStore, fmtExpiry, fmtSize, fmtWhen } from '../stores/netdisk'
 import { usePlayerStore } from '../stores/player'
@@ -13,6 +13,22 @@ const cacheModeOptions: { value: CacheMode; label: string }[] = [
   { value: 'stream', label: '边下边播' },
   { value: 'precache', label: '预缓存（默认）' }
 ]
+
+/** P69 可选增强：行内缓存档快捷切换（仅覆盖该文件，不改全局默认档） */
+const rowModes = reactive<Record<string, CacheMode>>({})
+const rowModeOptions: { value: CacheMode; label: string }[] = [
+  { value: 'online', label: '在线' },
+  { value: 'stream', label: '边下边播' },
+  { value: 'precache', label: '预缓存' }
+]
+
+function effectiveMode(it: NetdiskItem): CacheMode {
+  return rowModes[it.id] ?? player.newTaskCacheMode
+}
+
+function onRowModeChange(it: NetdiskItem, event: Event) {
+  rowModes[it.id] = (event.target as HTMLSelectElement).value as CacheMode
+}
 
 onMounted(() => {
   void nd.loadAll()
@@ -292,18 +308,27 @@ function providerHint(kind: string): string {
                   <button class="btn xs ghost" title="收藏为剧集：目录内视频自动成为剧集列表，支持连播/续播/追更" @click="nd.favorite(it)">收藏</button>
                 </div>
                 <div v-else-if="it.kind === 'video'" class="row-actions">
+                  <select
+                    class="mode-select row-mode-select"
+                    :value="effectiveMode(it)"
+                    :title="'该文件的缓存档（仅对本行生效，不改全局默认）'"
+                    aria-label="该文件的缓存档"
+                    @change="onRowModeChange(it, $event)"
+                  >
+                    <option v-for="o in rowModeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+                  </select>
                   <button
                     class="btn xs"
                     :title="
-                      player.newTaskCacheMode === 'online'
+                      effectiveMode(it) === 'online'
                         ? '在线直连播放（不落盘）'
-                        : '按当前缓存档创建任务并播放（支持预缓存/断点续存）'
+                        : '按所选缓存档创建任务并播放（支持预缓存/断点续存）'
                     "
-                    @click="nd.playNow(it)"
+                    @click="nd.playNow(it, effectiveMode(it))"
                   >
                     播放
                   </button>
-                  <button class="btn xs ghost" @click="nd.addAsTask(it)">加入任务</button>
+                  <button class="btn xs ghost" :title="'按所选缓存档加入任务'" @click="nd.addAsTask(it, effectiveMode(it))">加入任务</button>
                   <button class="btn xs ghost" title="收藏为电影，支持继续观看" @click="nd.favorite(it)">收藏</button>
                 </div>
                 <span v-else class="dim small">—</span>
@@ -612,7 +637,15 @@ tr.dir .name-cell > svg {
 .row-actions {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 5px;
+}
+.row-mode-select {
+  height: 24px;
+  padding: 0 4px;
+  font-size: 11px;
+  border-radius: 6px;
 }
 .more-row {
   display: flex;

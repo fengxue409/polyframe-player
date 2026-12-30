@@ -1179,3 +1179,20 @@ P9 的选集起播只把「某一集的 URL」送到播放页：弹层里的简�
 - **验证**：`smoke-seafile.mjs` 36/36（新增 G2：`netdisk.play cacheMode=precache` 创建任务、全部分片落盘 2/2、`/file` 播放字节一致且源站 fileHits 零增长）；`pnpm typecheck`、`pnpm build` 全绿；`smoke:core` 已纳入 Seafile 冒烟。
 
 - **P69 补充 · 冒烟脚本隔离**：`smoke-p68.mjs` / `smoke-p4.mjs` / `smoke-mp4-multiproc.mjs` 清理阶段原执行 `taskkill /IM pf-core.exe /F`，会误杀桌面端正在运行的内核（导致内核重启、代理端口变化、旧播放 URL 失效并报 `Format error`/`data source error`）。现改为只杀本次脚本启动的进程树 `taskkill /PID <pid> /T /F`；验证桌面端内核运行中跑完整 `smoke:core`，内核 PID 不变、应用日志无新增 `core-status error`。
+
+- **P70 DASH 支持**：`pf-parser` 新增 `dash.rs`（MPD → MediaIR：SegmentTemplate@duration / SegmentTimeline / SegmentList / BaseURL 逐层继承 / 模板变量与 printf 格式；SegmentBase 明确报错）；多轨全局唯一 seq（视频 0..N-1、音频顺延），`Track` 新增 `init_uri/init_range`；`pf-engine` 多轨分片统一登记/调度（附加轨不受主轨播放头窗口限制）/单飞/落盘/镜像对齐/播放头隔离（音频分片不触发 seek）；`pf-proxy` 将 DASH 归一化为 HLS（多轨输出 master + `EXT-X-MEDIA` audio rendition，每轨 `EXT-X-MAP` 走 `/segraw` 透传），hls.js / mpv / ExoPlayer 统一走既有播放链路；`smoke-p70-dash.mjs` 13 项冒烟。
+- **P71 yt-dlp 随包分发**：`find_ytdlp` 查找顺序 `PF_YTDLP` → 应用目录（安装包 `resources/pf-core/yt-dlp.exe`）→ 开发态 `vendor/ytdlp` → PATH；新增设置 `extract.ytdlp_enabled` 与 RPC `config.get_extract/set_extract`（含 3s 超时版本探测）；`dist.mjs` 仅在 `apps/core/vendor/ytdlp/yt-dlp.exe` 存在时动态写入 bundle resources，未放置时自动降级不影响打包。
+
+### 10.x 阶段文档索引（P0–P70）
+
+§10 仅保留关键阶段摘要；P21 之后的多数阶段以 `docs/` 单篇交付/复盘记录为准，对应关系如下：
+
+| 阶段 | 文档 |
+| --- | --- |
+| P0–P20 基础与平台化 | 本文件 §10 对应小节；`docs/P5-交付总结.md`、`docs/P6-交付总结.md`、`docs/P7-交付总结.md`、`docs/P8-交付总结.md`、`docs/P9-交付总结.md`、`docs/P9b-网盘视频源-交付总结.md`、`docs/P10-交付总结.md`、`docs/P11-交付总结.md`、`docs/P12-交付总结.md`、`docs/P13-交付总结.md`、`docs/P14-弹幕-实现与审查报告.md`、`docs/P14b-弹幕收尾-交付总结.md`、`docs/P15-交付总结.md`、`docs/P16-网盘收藏打通-交付总结.md`、`docs/P17-弹幕高级特效-交付总结.md`、`docs/P18-切页隐藏画面-交付总结.md`、`docs/P19-片源缓存-交付总结.md`、`docs/P20-播放页信息侧栏-交付总结.md` |
+| P21–P35 播放链路打磨与界面重设计 | `docs/P21-播放链路测试报告.md`、`docs/P22-hlsjs-CORS缺陷-修复报告.md`、`docs/P23-窗口状态持久化-交付总结.md`、`docs/P24-播放页布局-单滚动容器.md`、`docs/P25-播放页布局-高度预算修正.md`、`docs/P26-播放区全黑-残留mpv子窗口.md`、`docs/P27-播放历史与起播体验.md`、`docs/P28-界面重设计-交付总结.md`、`docs/P29-预缓存作为默认播放策略.md`、`docs/P30-播放页调试抽屉.md`、`docs/P31-弹幕提示移出视频画面.md`、`docs/P32-媒体库界面优化.md`、`docs/P33-视频缩略图与视频维度聚合.md`、`docs/P34-皮肤切换.md`、`docs/P35-媒体库与任务清理.md` |
+| P36–P48 稳定性 / 首页 / 任务 / 键盘 | `docs/P36-起播静默失败加固.md`、`docs/P37-黑屏诊断与自愈.md`、`docs/P38-视频黑屏-呈现路径.md`、`docs/P39-首页多维筛选.md`、`docs/P40-任务分组与单一下载槽.md`、`docs/P41-影视库首页重构.md`、`docs/P42-移除顶栏与工具条合并.md`、`docs/P43-采集分页链路修复.md`、`docs/P44-任务分组点击筛选.md`、`docs/P46-剧集预缓存.md`、`docs/P47-播放器键盘焦点框.md`、`docs/P48-键盘快进快退.md` |
+| P50–P59 更新 / 控制条 / 预缓存 | `docs/P50-应用更新-交付总结.md`、`docs/P54-全屏选集与下一集.md`、`docs/P55-控制条进度条一体化.md`、`docs/P56-控制条自动隐藏与音量.md`、`docs/P57-控制条玻璃化.md`、`docs/P58-播放速度与清晰度.md`、`docs/P59-多连接分段预缓存.md` |
+| P60–P65 多端与互联 | `docs/P60-Android端设计方案.md`、`docs/P61-局域网P2P加速与手机互联设计方案.md`、`docs/P62-PC端P2P加速改造升级设计方案.md`、`docs/P64-更新就绪提醒与版本记录-交付总结.md`、`docs/P65-更新下载控制与安卓自动检查-交付总结.md` |
+| P66–P70 近期 | 本文件 §10 P66/P67/P68/P69 小节；`docs/P69-网盘预缓存播放-计划与验证.md`、`docs/P70-下一步规划.md` |
+| 调研 | `docs/GYING-功能研究与吸收建议.md` |

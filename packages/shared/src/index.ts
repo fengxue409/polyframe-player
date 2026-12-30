@@ -233,6 +233,17 @@ export interface NetConfig {
   mode: NetProxyMode
 }
 
+// ---------- P71 站点提取（yt-dlp 随包分发 + 开关） ----------
+
+export interface ExtractConfig {
+  /** 是否启用 yt-dlp 站点提取（关闭后不再启动外部进程） */
+  ytdlpEnabled: boolean
+  /** 是否检测到 yt-dlp.exe（安装包随附 / 开发态 vendor / PATH / PF_YTDLP） */
+  ytdlpAvailable: boolean
+  ytdlpPath: string
+  ytdlpVersion: string | null
+}
+
 // ---------- P46 剧集预缓存（与 Rust pf_engine::PrefetchStatus 同构） ----------
 
 /** off = 只保留「播完顺延」；ahead = 后续 N 集；all = 剩余全部 */
@@ -780,6 +791,30 @@ export interface TmdbInfo {
   overview?: string
 }
 
+// ---------- P75 字幕自动下载（与 Rust pf_subtitle / pf_core::subtitle 同构） ----------
+
+/** 字幕搜索候选（subtitle.search 出参） */
+export interface SubtitleCandidate {
+  fileId: number
+  language: string
+  downloadCount: number
+  /** 发布名/文件名（如 `The.Movie.2024.1080p.WEB-DL`） */
+  release: string
+  /** 文件原始名（如 `The.Movie.2024.zh.srt`） */
+  fileName: string
+  source: string
+}
+
+/** 本地已下载字幕（subtitle.list 出参） */
+export interface SubtitleLocal {
+  path: string
+  /** 落盘文件名（可读） */
+  file: string
+  bytes: number
+  createdAt: number
+}
+
+
 // ---------- P10 视频云解析（与 Rust pf_core::parse 同构） ----------
 
 /** 解析接口（parse_services 行） */
@@ -1112,6 +1147,9 @@ export const RpcMethod = {
   // ---------- 网络出口（系统代理 / 直连） ----------
   ConfigGetNet: 'config.get_net',
   ConfigSetNet: 'config.set_net',
+  // ---------- P71 站点提取（yt-dlp 随包分发 + 开关） ----------
+  ConfigGetExtract: 'config.get_extract',
+  ConfigSetExtract: 'config.set_extract',
   // ---------- P59 多连接分段预缓存 ----------
   ConfigGetDownload: 'config.get_download',
   ConfigSetDownload: 'config.set_download',
@@ -1220,6 +1258,13 @@ export const RpcMethod = {
   DanmakuAss: 'danmaku.ass',
   DanmakuStats: 'danmaku.stats',
   DanmakuCacheClean: 'danmaku.cache.clean',
+  // ---------- P75 字幕自动下载 ----------
+  SubtitleConfigGet: 'subtitle.config.get',
+  SubtitleConfigSet: 'subtitle.config.set',
+  SubtitleSearch: 'subtitle.search',
+  SubtitleDownload: 'subtitle.download',
+  SubtitleList: 'subtitle.list',
+  SubtitleRemove: 'subtitle.remove',
   // ---------- P12 磁力/BT 片源 ----------
   MagnetAdd: 'magnet.add',
   MagnetList: 'magnet.list',
@@ -1364,6 +1409,9 @@ export interface RpcMethodMap {
   // ---------- 网络出口（系统代理 / 直连） ----------
   'config.get_net': { params: undefined; result: NetConfig }
   'config.set_net': { params: { mode: NetProxyMode }; result: NetConfig }
+  // ---------- P71 站点提取（yt-dlp 随包分发 + 开关） ----------
+  'config.get_extract': { params: undefined; result: ExtractConfig }
+  'config.set_extract': { params: { ytdlpEnabled: boolean }; result: ExtractConfig }
   // ---------- P59 多连接分段预缓存 ----------
   /** 下载并发配置（connections 下一次起 job 生效；prefetchSlots 下一轮取件生效） */
   'config.get_download': { params: undefined; result: DownloadConfig }

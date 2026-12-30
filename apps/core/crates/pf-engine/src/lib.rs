@@ -1572,11 +1572,13 @@ impl Claim {
 
 /// todo 集合在调度窗口内的最大连续 run（返回 [a, b) 半开区间）；
 /// IDM 认领源：无可认领返回 None。
+/// P70：`extra_from` 为附加轨（DASH 音频）起始 seq，附加轨不受主轨播放头窗口限制。
 fn largest_window_run(
     todo: &BTreeSet<u64>,
     anchor: Option<u64>,
     mode: CacheMode,
     live: bool,
+    extra_from: Option<u64>,
 ) -> Option<(u64, u64)> {
     fn max_run(a: Option<(u64, u64)>, b: Option<(u64, u64)>) -> Option<(u64, u64)> {
         match (a, b) {
@@ -1588,7 +1590,8 @@ fn largest_window_run(
     let mut best: Option<(u64, u64)> = None; // (start, len)
     let mut run: Option<(u64, u64)> = None;
     for &s in todo {
-        if !in_schedule_window(s, anchor, mode, live) {
+        let extra = extra_from.is_some_and(|from| s >= from);
+        if !extra && !in_schedule_window(s, anchor, mode, live) {
             continue;
         }
         match run {
@@ -1610,20 +1613,21 @@ fn claim_range(
     anchor: Option<u64>,
     mode: CacheMode,
     live: bool,
+    extra_from: Option<u64>,
 ) -> Option<(u64, u64)> {
+    let in_win = |s: u64| {
+        in_schedule_window(s, anchor, mode, live) || extra_from.is_some_and(|from| s >= from)
+    };
     if let Some(a) = anchor {
-        if let Some(&start) = todo
-            .iter()
-            .find(|&&s| s >= a && in_schedule_window(s, anchor, mode, live))
-        {
+        if let Some(&start) = todo.iter().find(|&&s| s >= a && in_win(s)) {
             let mut end = start;
-            while todo.contains(&(end + 1)) && in_schedule_window(end + 1, anchor, mode, live) {
+            while todo.contains(&(end + 1)) && in_win(end + 1) {
                 end += 1;
             }
             return Some((start, end + 1));
         }
     }
-    largest_window_run(todo, anchor, mode, live)
+    largest_window_run(todo, anchor, mode, live, extra_from)
 }
 
 /// IDM 空闲窃取：把剩余量最大的在途块的剩余段对半分，返回接管后半段的
@@ -1713,13 +1717,29 @@ fn load_processes(store: &CacheStore) -> usize {
 
 // ---------- P6 站点提取兜底（DESIGN §4.1） ----------
 
-/// yt-dlp 外挂查找：pf-core.exe 同目录（安装包随附 / 手动放置）→ PATH
+/// P71：站点提取（yt-dlp）开关设置键；缺省开启
+const EXTRACT_YTDLP_KEY: &str = "extract.ytdlp_enabled";
+
+/// P71：yt-dlp 查找顺序 —— 显式环境变量 `PF_YTDLP` → 安装包随附（pf-core.exe 同目录）
+/// → 开发态 vendor（target/release ../../vendor/ytdlp）→ PATH。
 fn find_ytdlp() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("PF_YTDLP") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let p = dir.join("yt-dlp.exe");
             if p.is_file() {
                 return Some(p);
+            }
+            // 开发态：apps/core/target/{release,debug}/pf-core.exe → apps/core/vendor/ytdlp/yt-dlp.exe
+            if let Some(vendor) = dir.parent().and_then(|p| p.parent()).map(|p| p.join("vendor/ytdlp/yt-dlp.exe")) {
+                if vendor.is_file() {
+                    return Some(vendor);
+                }
             }
         }
     }
@@ -1732,6 +1752,22 @@ fn find_ytdlp() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// P71：yt-dlp 版本探测（`--version`，3s 超时；失败返回 None 不阻塞设置页）
+async fn ytdlp_version(ytdlp: &Path) -> Option<String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::process::Command::new(ytdlp).arg("--version").output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 /// yt-dlp 直链提取：`yt-dlp -g --no-playlist URL` → stdout URL 行（90s 超时）
@@ -2224,6 +2260,47 @@ impl TaskManager {
         self.store.setting_set(NET_PROXY_KEY, proxy_mode_str(parsed))?;
         pf_parser::set_proxy_mode(parsed);
         Ok(self.net_config())
+    }
+
+    // ---------- P71 站点提取（yt-dlp 随包分发 + 开关） ----------
+
+    /// 站点提取 yt-dlp 是否启用（缺省开启）
+    pub fn ytdlp_enabled(&self) -> bool {
+        match self.store.setting_get(EXTRACT_YTDLP_KEY) {
+            Some(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
+            None => true,
+        }
+    }
+
+    /// 写入 yt-dlp 开关
+    pub fn set_ytdlp_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.store.setting_set(EXTRACT_YTDLP_KEY, if enabled { "1" } else { "0" })
+    }
+
+    /// yt-dlp 可执行文件路径（未找到 = None）
+    pub fn ytdlp_path(&self) -> Option<PathBuf> {
+        find_ytdlp()
+    }
+
+    /// yt-dlp 版本号（`--version`，3s 超时；不可用返回 None）
+    pub async fn ytdlp_version(&self) -> Option<String> {
+        let path = find_ytdlp()?;
+        ytdlp_version(&path).await
+    }
+
+    /// 站点提取配置快照（设置页「站点提取」卡片）
+    pub async fn extract_config(&self) -> serde_json::Value {
+        let path = find_ytdlp();
+        let version = match &path {
+            Some(p) => ytdlp_version(p).await,
+            None => None,
+        };
+        serde_json::json!({
+            "ytdlpEnabled": self.ytdlp_enabled(),
+            "ytdlpAvailable": path.is_some(),
+            "ytdlpPath": path.map(|p| p.display().to_string()).unwrap_or_default(),
+            "ytdlpVersion": version,
+        })
     }
 
     /// P59 当前下载并发配置（settings 覆盖默认：4 路 / 让路 1 路 / 多进程关闭）
@@ -2798,6 +2875,13 @@ impl TaskManager {
                 page_err = Some(e);
             }
         }
+        // P71：设置页可关闭 yt-dlp 站点提取（关闭后不再启动外部进程）
+        if !self.ytdlp_enabled() {
+            return Err(match page_err {
+                Some(e) => format!("页面抓取失败：{e}（站点提取 yt-dlp 已在设置中关闭）{}", net_proxy_hint()),
+                None => format!("页面未发现 m3u8/mpd/mp4 流；站点提取 yt-dlp 已在设置中关闭{}", net_proxy_hint()),
+            });
+        }
         let Some(yt) = find_ytdlp() else {
             return Err(match page_err {
                 Some(e) => format!("页面抓取失败：{e}{}", net_proxy_hint()),
@@ -3053,7 +3137,8 @@ impl TaskManager {
             return Ok(());
         }
 
-        if let Some(track) = primary.tracks.first() {
+        // P70：所有轨道（DASH 音频轨同样落缓存）一并登记分片
+        for track in &primary.tracks {
             self.store.upsert_segments(&id, &track.segments)?;
         }
         // P5：用户在探测期间已暂停——分片登记照常，但不启动下载（重启恢复同此语义）
@@ -3087,20 +3172,31 @@ impl TaskManager {
         // 切 stream/precache 档即可触达），否则残留的 stop=false 幽灵条目让
         // resume 假成功、清理器永久保护。按值 retain 摘除，与 finish_job 同款，
         // 不误删窗口内新起的 job 条目。
-        let segs_map: BTreeMap<u64, Segment> = {
+        // P70：DASH 多轨（视频 + 音频）全部纳入同一 seq 空间，统一租约/缓存/换源
+        let (segs_map, extra_from): (BTreeMap<u64, Segment>, Option<u64>) = {
             let media = self.media.lock().await;
-            let segs = media
-                .get(&task_id)
-                .and_then(|ss| ss.primary.tracks.first())
-                .map(|track| {
-                    track
-                        .segments
-                        .iter()
-                        .map(|s| (s.seq, s.clone()))
-                        .collect::<BTreeMap<u64, Segment>>()
-                });
-            match segs {
-                Some(m) => m,
+            let built = media.get(&task_id).and_then(|ss| {
+                if ss.primary.tracks.first().is_none() {
+                    return None;
+                }
+                let map = ss
+                    .primary
+                    .tracks
+                    .iter()
+                    .flat_map(|track| track.segments.iter())
+                    .map(|s| (s.seq, s.clone()))
+                    .collect::<BTreeMap<u64, Segment>>();
+                let extra = ss
+                    .primary
+                    .tracks
+                    .iter()
+                    .skip(1)
+                    .filter_map(|t| t.segments.first().map(|s| s.seq))
+                    .min();
+                Some((map, extra))
+            });
+            match built {
+                Some(v) => v,
                 None => {
                     drop(media);
                     self.log("warn", format!("任务 {task_id} 无可下载分片（media 缺失或无轨道），job 退出")).await;
@@ -3316,7 +3412,7 @@ impl TaskManager {
                         let at_cap = !drained && claims_len >= limit;
                         if at_cap {
                             Pick::Wait
-                        } else if let Some((a, b)) = claim_range(&todo, anchor, mode, live) {
+                        } else if let Some((a, b)) = claim_range(&todo, anchor, mode, live, extra_from) {
                             let slots_left = limit.saturating_sub(claims_len).max(1);
                             let mid = claim_split_mid(a, b, anchor, mode, slots_left);
                             for s in a..mid {
@@ -3356,7 +3452,9 @@ impl TaskManager {
                                 let stale = mode == CacheMode::Precache
                                     && anchor.is_some()
                                     && c.gen != gen;
-                                if stale || !in_schedule_window(seq, anchor, mode, live) {
+                                // P70：附加轨（DASH 音频）不受主轨播放头窗口限制，随窗口外低优落盘
+                                let extra_in_window = extra_from.is_some_and(|from| seq >= from);
+                                if stale || (!extra_in_window && !in_schedule_window(seq, anchor, mode, live)) {
                                     // 出窗 / 播放头跳变：本块剩余片（含当前）归还 todo，随锚点重排再认领
                                     requeue(seq, c.stop_at.load(Ordering::Relaxed));
                                     break;
@@ -4079,7 +4177,7 @@ impl TaskManager {
             let media = self.media.lock().await;
             if let Some(sources) = media.get(task_id) {
                 if self.store.progress(task_id).1 == 0 {
-                    if let Some(track) = sources.primary.tracks.first() {
+                    for track in &sources.primary.tracks {
                         self.store.upsert_segments(task_id, &track.segments)?;
                     }
                 }
@@ -4475,10 +4573,7 @@ impl TaskManager {
         let seg = {
             let media = self.media.lock().await;
             let ss = media.get(task_id).ok_or("任务不存在")?;
-            ss.primary
-                .tracks
-                .first()
-                .and_then(|t| t.segments.iter().find(|s| s.seq == seq))
+            find_segment(&ss.primary, seq)
                 .cloned()
                 .ok_or("segment not found")?
         };
@@ -4861,8 +4956,7 @@ impl TaskManager {
         let media = self.media.lock().await;
         let ss = media.get(task_id)?;
         let ir = if src_idx == 0 { &ss.primary } else { ss.mirrors.get(src_idx - 1)? };
-        let track = ir.tracks.first()?;
-        track.segments.iter().find(|s| s.seq == seq).map(|s| s.uri.clone())
+        find_segment(ir, seq).map(|s| s.uri.clone())
     }
 
     /// 健康度记账；熔断触发时广播告警
@@ -4941,6 +5035,21 @@ impl TaskManager {
     /// 同时节流落库 last_played_at（清理器「正在播放/最久未播放」依据）
     pub async fn note_playhead(&self, task_id: &str, seq: u64) {
         let protocol = self.tasks.lock().await.get(task_id).map(|t| t.protocol);
+        // P70：DASH 多轨时音频轨 seq 顺延在视频之后，音频分片请求不能污染视频播放头
+        // （否则会被误判为 seek）。视频轨 seq ∈ [0, 视频分片数)。
+        if protocol == Some(Protocol::Dash) {
+            let video_count = {
+                let media = self.media.lock().await;
+                media
+                    .get(task_id)
+                    .and_then(|ss| ss.primary.tracks.first())
+                    .map(|t| t.segments.len() as u64)
+                    .unwrap_or(0)
+            };
+            if video_count > 0 && seq >= video_count {
+                return;
+            }
+        }
         let (seek, first_anchor) = {
             let mut ph = self.playheads.lock().await;
             let prev = ph.get(task_id).copied();
@@ -5141,8 +5250,7 @@ impl TaskManager {
     pub async fn segment_uri(&self, task_id: &str, seq: u64) -> Option<String> {
         let media = self.media.lock().await;
         let ss = media.get(task_id)?;
-        let track = ss.primary.tracks.first()?;
-        track.segments.iter().find(|s| s.seq == seq).map(|s| s.uri.clone())
+        find_segment(&ss.primary, seq).map(|s| s.uri.clone())
     }
 
     /// 任务内去重后的解密 key 列表（SAMPLE-AES 等未本地解密场景由 /key 透传）
@@ -5150,7 +5258,7 @@ impl TaskManager {
         let media = self.media.lock().await;
         let Some(ss) = media.get(task_id) else { return Vec::new() };
         let mut out: Vec<KeyInfo> = Vec::new();
-        if let Some(track) = ss.primary.tracks.first() {
+        for track in &ss.primary.tracks {
             for seg in &track.segments {
                 // AES-128 已本地解密，无需下发 key
                 if let Some(k) = &seg.key {
@@ -5176,13 +5284,16 @@ impl TaskManager {
     ) -> Option<(String, Option<(u64, u64)>)> {
         let media = self.media.lock().await;
         let ss = media.get(task_id)?;
-        let track = ss.primary.tracks.first()?;
-        track
-            .segments
-            .iter()
-            .find(|s| s.seq == seq)
-            .map(|s| (s.uri.clone(), s.byterange))
+        find_segment(&ss.primary, seq).map(|s| (s.uri.clone(), s.byterange))
     }
+}
+
+/// P70：跨轨道查找分片（DASH 多轨 seq 全局唯一；HLS/MP4 只有 1 条轨）
+fn find_segment<'a>(ir: &'a MediaIR, seq: u64) -> Option<&'a Segment> {
+    ir.tracks
+        .iter()
+        .flat_map(|t| t.segments.iter())
+        .find(|s| s.seq == seq)
 }
 
 /// P68：moov 预取上限（避免异常布局把整文件当 moov 预取，16 块 = 16MiB）
@@ -5226,6 +5337,17 @@ fn mp4_geometry_matches(old: &MediaIR, new: &MediaIR) -> bool {
 
 /// 镜像对齐校验：分片数一致且时长差 ≤ max(10%, 1s)（HLS 禁止跨源混拼的前提）
 fn aligns(a: &MediaIR, b: &MediaIR) -> bool {
+    // P70：多轨任务需轨道数一致且每轨分片数逐一相等
+    if a.tracks.len() != b.tracks.len() {
+        return false;
+    }
+    if a.tracks
+        .iter()
+        .zip(&b.tracks)
+        .any(|(x, y)| x.segments.is_empty() || x.segments.len() != y.segments.len())
+    {
+        return false;
+    }
     let sa = a.tracks.first().map(|t| t.segments.len()).unwrap_or(0);
     let sb = b.tracks.first().map(|t| t.segments.len()).unwrap_or(0);
     if sa == 0 || sa != sb {
@@ -5472,6 +5594,8 @@ mod tests {
                 resolution: None,
                 codecs: None,
                 segments: segs,
+                init_uri: None,
+                init_range: None,
             }],
             live: false,
             total_duration: Some(dur),
@@ -5836,18 +5960,73 @@ mod tests {
     fn idm_largest_run() {
         // precache：整段连续 → 全量一个 run
         let todo = todo_set(&(0..256).collect::<Vec<_>>());
-        assert_eq!(largest_window_run(&todo, None, CacheMode::Precache, false), Some((0, 256)));
+        assert_eq!(largest_window_run(&todo, None, CacheMode::Precache, false, None), Some((0, 256)));
         // 断裂 run 取最长：[0,3) 长 3 > [10,12) 长 2 > 单点
         let todo = todo_set(&[0, 1, 2, 10, 11, 20]);
-        assert_eq!(largest_window_run(&todo, None, CacheMode::Precache, false), Some((0, 3)));
+        assert_eq!(largest_window_run(&todo, None, CacheMode::Precache, false, None), Some((0, 3)));
         // stream 窗口过滤：锚点 100 → 只看 [93, 114]
         let todo = todo_set(&(0..256).collect::<Vec<_>>());
-        assert_eq!(largest_window_run(&todo, Some(100), CacheMode::Stream, false), Some((93, 115)));
+        assert_eq!(largest_window_run(&todo, Some(100), CacheMode::Stream, false, None), Some((93, 115)));
         // 窗口内全空 → None
         let todo = todo_set(&[200, 300]);
-        assert_eq!(largest_window_run(&todo, Some(100), CacheMode::Stream, false), None);
+        assert_eq!(largest_window_run(&todo, Some(100), CacheMode::Stream, false, None), None);
         // 空 todo → None
-        assert_eq!(largest_window_run(&todo_set(&[]), None, CacheMode::Precache, false), None);
+        assert_eq!(largest_window_run(&todo_set(&[]), None, CacheMode::Precache, false, None), None);
+    }
+
+    /// P70：DASH 附加轨（音频）不受主轨窗口限制，窗口外也可认领
+    #[test]
+    fn extra_track_scheduled_outside_stream_window() {
+        let todo = todo_set(&[200, 201, 202]);
+        assert_eq!(largest_window_run(&todo, Some(100), CacheMode::Stream, false, None), None);
+        assert_eq!(
+            largest_window_run(&todo, Some(100), CacheMode::Stream, false, Some(200)),
+            Some((200, 203))
+        );
+        let todo = todo_set(&[100, 200, 201]);
+        assert_eq!(
+            claim_range(&todo, Some(100), CacheMode::Stream, false, Some(200)),
+            Some((100, 101))
+        );
+    }
+
+    /// P70：多轨（DASH 视频 + 音频）镜像对齐要求轨道数与每轨分片数逐一相等
+    #[test]
+    fn aligns_multi_track_requires_same_track_layout() {
+        fn seg(seq: u64) -> Segment {
+            Segment {
+                seq,
+                duration: 2.0,
+                uri: format!("https://cdn.example.com/{seq}.m4s"),
+                byterange: None,
+                key: None,
+            }
+        }
+        let mk = |tracks: Vec<Vec<u64>>| MediaIR {
+            tracks: tracks
+                .into_iter()
+                .map(|seqs| Track {
+                    kind: TrackKind::Video,
+                    bandwidth: None,
+                    resolution: None,
+                    codecs: None,
+                    segments: seqs.into_iter().map(seg).collect(),
+                    init_uri: None,
+                    init_range: None,
+                })
+                .collect(),
+            live: false,
+            total_duration: Some(12.0),
+            map_uri: None,
+            map_range: None,
+        };
+        let a = mk(vec![vec![0, 1, 2], vec![3, 4, 5]]);
+        let same = mk(vec![vec![0, 1, 2], vec![6, 7, 8]]);
+        let diff_audio = mk(vec![vec![0, 1, 2], vec![3, 4]]);
+        let single = mk(vec![vec![0, 1, 2]]);
+        assert!(aligns(&a, &same));
+        assert!(!aligns(&a, &diff_audio));
+        assert!(!aligns(&a, &single));
     }
 
     /// P59 认领区间优先播放头之后：stream 档不从回看窗口最左端开始顺序下
@@ -5855,17 +6034,17 @@ mod tests {
     fn claim_range_prefers_playhead() {
         let todo = todo_set(&(0..256).collect::<Vec<_>>());
         // 锚点 100 → 从 100 起，到窗口右端 114（不含）
-        assert_eq!(claim_range(&todo, Some(100), CacheMode::Stream, false), Some((100, 115)));
+        assert_eq!(claim_range(&todo, Some(100), CacheMode::Stream, false, None), Some((100, 115)));
         // 锚点片已下完 → 从下一片起
         let mut todo = todo_set(&(0..256).collect::<Vec<_>>());
         todo.remove(&100);
-        assert_eq!(claim_range(&todo, Some(100), CacheMode::Stream, false), Some((101, 115)));
+        assert_eq!(claim_range(&todo, Some(100), CacheMode::Stream, false, None), Some((101, 115)));
         // 锚点之后窗口内无剩片 → 回落到窗口内最大 run（回看补齐）
         let todo = todo_set(&[93, 94, 95]);
-        assert_eq!(claim_range(&todo, Some(100), CacheMode::Stream, false), Some((93, 96)));
+        assert_eq!(claim_range(&todo, Some(100), CacheMode::Stream, false, None), Some((93, 96)));
         // 无锚点 → 与最大 run 同口径
         let todo = todo_set(&[0, 1, 2, 10, 11]);
-        assert_eq!(claim_range(&todo, None, CacheMode::Precache, false), Some((0, 3)));
+        assert_eq!(claim_range(&todo, None, CacheMode::Precache, false, None), Some((0, 3)));
     }
 
     /// P61-D：precache 有播放头锚点时认领块按小块切开，让多个 worker 都贴近播放头；

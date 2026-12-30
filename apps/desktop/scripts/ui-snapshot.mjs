@@ -1,17 +1,18 @@
 #!/usr/bin/env node
 /**
  * Vite + Chrome 界面快照。
- * 用法：node ui-snapshot.mjs [1440x900]
+ * 用法：node apps/desktop/scripts/ui-snapshot.mjs [1440x900]
  * PF_THEME=light 截亮色皮肤，PF_UITEST=1 附加包含示例数据的界面。
  * PF_BROWSER_URL 可连接单独启动的 Chrome 调试会话。
  */
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import puppeteer from './apps/desktop/node_modules/puppeteer-core/lib/puppeteer/puppeteer-core.js'
-import { createServer } from './apps/desktop/node_modules/vite/dist/node/index.js'
+import puppeteer from '../node_modules/puppeteer-core/lib/puppeteer/puppeteer-core.js'
+import { createServer } from '../node_modules/vite/dist/node/index.js'
 
-const ROOT = fileURLToPath(new URL('.', import.meta.url))
+// 脚本位于 apps/desktop/scripts，仓库根在上三级
+const ROOT = fileURLToPath(new URL('../../../', import.meta.url))
 const OUT_DIR = path.join(ROOT, '.screenshots/ui')
 const THEME = process.env.PF_THEME === 'light' ? 'light' : 'dark'
 const ROUTES = ['home', 'player', 'parse', 'netdisk', 'magnet', 'history', 'tasks', 'settings']

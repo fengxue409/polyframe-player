@@ -10,6 +10,7 @@ members = [
     "crates/pf-danmaku",
     "crates/pf-magnet",
     "crates/pf-lan",
+    "crates/pf-subtitle",
 ]
 
 [workspace.package]
@@ -54,3 +55,4 @@ pf-netdisk = { path = "crates/pf-netdisk" }
 pf-danmaku = { path = "crates/pf-danmaku" }
 pf-magnet = { path = "crates/pf-magnet" }
 pf-lan = { path = "crates/pf-lan" }
+pf-subtitle = { path = "crates/pf-subtitle" }

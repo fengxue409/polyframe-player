@@ -1,0 +1,14 @@
+[package]
+name = "pf-subtitle"
+version.workspace = true
+edition.workspace = true
+description = "字幕：领域模型 / OpenSubtitles 客户端 / 编码检测转 UTF-8（纯逻辑，可单测）"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+encoding_rs = "0.8"
+
+[dev-dependencies]
+tokio = { workspace = true }

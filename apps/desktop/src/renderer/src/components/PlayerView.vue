@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { isTauri } from '@tauri-apps/api/core'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { RpcMethod, type CacheMode } from '@polyframe/shared'
+import { RpcMethod, type CacheMode, type SubtitleCandidate } from '@polyframe/shared'
 import { usePlayerStore } from '../stores/player'
 import { useCatalogStore, formatSourceResolution, parseSeason, type PlaySeasonRef } from '../stores/catalog'
 import { useHistoryStore } from '../stores/history'
@@ -59,7 +59,9 @@ const queueIndex = computed(() => catalog.queueIndex)
 const currentEpName = computed(
   () => catalog.currentEpisode?.name ?? playCtx.value?.subtitle ?? ''
 )
-const ctxContent = computed(() => cleanRichText(playCtx.value?.content ?? ''))
+const ctxContent = computed(() =>
+  cleanRichText(playCtx.value?.content ?? playCtx.value?.tmdb?.overview ?? '')
+)
 
 /** 侧栏「系列」：同系列各季（自动搜索聚合，只有 ≥2 季时才渲染） */
 const playSeasons = computed(() => catalog.seasonList)
@@ -1069,6 +1071,81 @@ async function syncMpvAss(): Promise<void> {
   } catch (e) {
     lastAssKey = '' // 失败允许下次重试
     store.pushLog('warn', `libmpv 弹幕加载失败：${(e as Error).message}`)
+  }
+}
+
+// ---- P75 字幕自动下载 ----
+const subtitleQuery = ref('')
+const subtitleLoading = ref(false)
+const subtitleFeedback = ref('')
+
+/** srt → WebVTT（hls.js 内核外挂字幕用） */
+function srtToVtt(srt: string): string {
+  const body = srt
+    .replace(/\r\n/g, '\n')
+    .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')
+  return 'WEBVTT\n\n' + body.trim() + '\n'
+}
+
+async function onSearchSubtitles(): Promise<void> {
+  const name = (subtitleQuery.value || playCtx.value?.title || '').trim()
+  if (!name) {
+    subtitleFeedback.value = '请输入片名'
+    return
+  }
+  subtitleFeedback.value = ''
+  try {
+    const items = await store.searchSubtitles(name, { year: playCtx.value?.year || undefined })
+    subtitleFeedback.value = items.length ? `找到 ${items.length} 条字幕` : '没有找到匹配字幕'
+  } catch (e) {
+    store.subtitleCandidates = []
+    subtitleFeedback.value = (e as Error).message
+  }
+}
+
+/** hls.js 内核：把外挂字幕转 WebVTT 挂到 <video>（覆盖旧外挂字幕） */
+function applySubtitleToHls(content: string): void {
+  const v = videoEl.value
+  if (!v) return
+  v.querySelectorAll('track[data-pf-subtitle]').forEach((t) => t.remove())
+  const blob = new Blob([srtToVtt(content)], { type: 'text/vtt' })
+  const url = URL.createObjectURL(blob)
+  const track = document.createElement('track')
+  track.kind = 'subtitles'
+  track.label = '外挂字幕'
+  track.src = url
+  track.setAttribute('data-pf-subtitle', '1')
+  v.appendChild(track)
+  track.track.mode = 'showing'
+}
+
+async function onLoadSubtitle(c: SubtitleCandidate): Promise<void> {
+  if (subtitleLoading.value) return
+  // hls.js 内核不支持 .ass（只支持 .srt / .vtt 等文本字幕）
+  if (store.engine === 'hls' && /\.ass$/i.test(c.fileName)) {
+    subtitleFeedback.value = 'hls.js 内核不支持 .ass 字幕，请选择 .srt'
+    return
+  }
+  subtitleLoading.value = true
+  subtitleFeedback.value = ''
+  try {
+    const r = await store.downloadSubtitle(c.fileId)
+    if (store.engine === 'mpv') {
+      try {
+        await store.rpc(RpcMethod.MpvCommand, { args: ['secondary-sub-add', r.path, 'select'] })
+      } catch {
+        await store.rpc(RpcMethod.MpvCommand, { args: ['sub-add', r.path, 'select'] })
+      }
+      store.pushLog('info', `已加载外挂字幕：${r.fileName}`)
+    } else {
+      applySubtitleToHls(r.content)
+      store.pushLog('info', `已加载外挂字幕（hls.js）：${r.fileName}`)
+    }
+    subtitleFeedback.value = `已加载字幕：${r.fileName}`
+  } catch (e) {
+    subtitleFeedback.value = (e as Error).message
+  } finally {
+    subtitleLoading.value = false
   }
 }
 
@@ -3259,6 +3336,27 @@ function pct(x: number): string {
             支持 m3u8 / mpd / mp4 直链；网页链接会自动扫描内嵌流，安装
             <code>yt-dlp.exe</code>（应用目录或 PATH）可解锁更多站点提取。
           </p>
+          <div class="subtitle-panel">
+            <div class="url-row">
+              <input
+                v-model="subtitleQuery"
+                spellcheck="false"
+                :placeholder="playCtx?.title || '片名'"
+                @keyup.enter="onSearchSubtitles"
+              />
+              <button class="primary" :disabled="store.subtitleSearching" @click="onSearchSubtitles">
+                {{ store.subtitleSearching ? '搜索中…' : '搜索字幕' }}
+              </button>
+            </div>
+            <p v-if="subtitleFeedback" class="url-hint">{{ subtitleFeedback }}</p>
+            <ul v-if="store.subtitleCandidates.length" class="subtitle-list">
+              <li v-for="c in store.subtitleCandidates" :key="c.fileId">
+                <span class="subtitle-name" :title="c.fileName">{{ c.release || c.fileName }}</span>
+                <span class="subtitle-meta">{{ c.language }} · ↓{{ c.downloadCount }}</span>
+                <button class="sm" :disabled="subtitleLoading" @click="onLoadSubtitle(c)">加载</button>
+              </li>
+            </ul>
+          </div>
         </details>
         <div v-if="store.playerError" class="alert">{{ store.playerError }}</div>
         <div v-if="store.mode === 'browser'" class="notice">
@@ -3300,7 +3398,11 @@ function pct(x: number): string {
         <template v-else>
           <div class="side-top">
             <div class="side-poster">
-              <img v-if="playCtx.poster" :src="catalog.posterUrl(playCtx.poster)" alt="" />
+              <img
+                v-if="playCtx.poster || playCtx.tmdb?.poster"
+                :src="catalog.posterUrl(playCtx.poster || playCtx.tmdb?.poster)"
+                alt=""
+              />
               <div v-else class="poster-empty">无海报</div>
             </div>
             <div class="side-meta">
@@ -4018,6 +4120,42 @@ video {
 .url-row .mode-select,
 .url-row .time-label {
   flex: none;
+}
+/* P75 字幕搜索面板 */
+.subtitle-panel {
+  margin-top: var(--sp-3);
+  border-top: 1px dashed var(--line-2);
+  padding-top: var(--sp-3);
+}
+.subtitle-list {
+  list-style: none;
+  margin: var(--sp-2) 0 0;
+  padding: 0;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.subtitle-list li {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line-2);
+  font-size: var(--fs-2xs);
+}
+.subtitle-list li:last-child {
+  border-bottom: none;
+}
+.subtitle-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.subtitle-meta {
+  flex: none;
+  color: var(--text-faint);
 }
 .engine-row {
   gap: 6px;
