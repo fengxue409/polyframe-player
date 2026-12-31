@@ -8,7 +8,7 @@ import '@arco-design/web-vue/es/tooltip/style/css.js'
 import '../styles/global.css'
 import './mobile.css'
 import './tv.css'
-import { initTvNav } from './tv-nav'
+import { initTvNav, tvState } from './tv-nav'
 import { connectDesktop } from '../lib/desktop'
 import MobileApp from './MobileApp.vue'
 import { useCatalogStore } from '../stores/catalog'
@@ -30,6 +30,7 @@ function applyTvZoom(): void {
 function detectTv(): void {
   const enable = (tv: boolean): void => {
     document.documentElement.dataset.tv = tv ? '1' : '0'
+    tvState.value = tv
     if (!tv) return
     applyTvZoom()
     window.addEventListener('resize', applyTvZoom)

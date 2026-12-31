@@ -109,6 +109,15 @@ pub struct Updater {
 
 type Result<T> = std::result::Result<T, String>;
 
+/// 单次传输失败：区分可自动重试（网络抖动/5xx/断流）与不可重试（4xx/磁盘/校验类）
+struct TransferError {
+    message: String,
+    retryable: bool,
+}
+
+const TRANSFER_MAX_ATTEMPTS: u32 = 20;
+const TRANSFER_MAX_NO_PROGRESS: u32 = 3;
+
 fn error(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
@@ -364,7 +373,22 @@ impl Updater {
                 _ = sleep(delay) => {
                     let config = self.state().config.clone();
                     if config.enabled { self.check(app).await; }
-                    delay = Duration::from_secs(config.interval_hours.clamp(1, 72) * 3600);
+                    let mut next = config.interval_hours.clamp(1, 72) * 3600;
+                    // 下载因断网失败且 .part 断点仍在：30 秒后自动再检查并续传
+                    if config.enabled {
+                        let pending = {
+                            let state = self.state();
+                            state.phase == "error"
+                                && state
+                                    .latest
+                                    .clone()
+                                    .is_some_and(|latest| self.has_partial(&config, &latest))
+                        };
+                        if pending {
+                            next = 30;
+                        }
+                    }
+                    delay = Duration::from_secs(next);
                 }
             }
         }
@@ -453,7 +477,9 @@ impl Updater {
                     .asset(&config.repo, self.form == "portable")
                     .ok_or("未找到带官方 SHA256 摘要的适用安装包")?;
                 self.phase(app, "available", String::new());
-                if self.state().config.auto_download && self.form != "dev" {
+                // 存在未完成的 .part 断点时，即使关闭了自动下载也自动续传（覆盖应用重启/上次失败）
+                let resume = self.has_partial(&config, &release);
+                if (self.state().config.auto_download || resume) && self.form != "dev" {
                     self.cancel.store(false, Ordering::SeqCst);
                     if let Err(err) = self.prepare(app, &config, &release).await {
                         if self.cancel.load(Ordering::SeqCst) {
@@ -512,10 +538,40 @@ impl Updater {
             if self.cancel.load(Ordering::SeqCst) {
                 self.phase(app, "paused", String::new());
             } else {
-                self.phase(app, "error", format!("下载更新失败：{err}"));
+                let resume = {
+                    let state = self.state();
+                    state
+                        .latest
+                        .clone()
+                        .is_some_and(|latest| self.has_partial(&config, &latest))
+                };
+                let msg = if resume {
+                    format!("下载更新失败：{err}（已保留断点，将自动续传）")
+                } else {
+                    format!("下载更新失败：{err}")
+                };
+                self.phase(app, "error", msg);
             }
         }
         self.snapshot()
+    }
+
+    fn partial_paths(&self, config: &Config, release: &Release) -> Option<(PathBuf, PathBuf, u64)> {
+        let (asset, expected) = release.asset(&config.repo, self.form == "portable")?;
+        let file = self.dir.join(format!("{}-{}", &expected[..16], asset.name));
+        let part = suffix(&file, ".part");
+        Some((file, part, asset.size))
+    }
+
+    /// 是否存在可续传的未完成下载（.part 非空且不超过目标大小）
+    fn has_partial(&self, config: &Config, release: &Release) -> bool {
+        let Some((file, part, size)) = self.partial_paths(config, release) else {
+            return false;
+        };
+        if std::fs::metadata(&file).is_ok_and(|m| m.len() == size) {
+            return false;
+        }
+        std::fs::metadata(&part).is_ok_and(|m| m.len() > 0 && m.len() <= size)
     }
 
     async fn prepare(&self, app: &AppHandle, config: &Config, release: &Release) -> Result<()> {
@@ -539,7 +595,11 @@ impl Updater {
             }
             let mut last = "所有下载通道均不可用".to_string();
             let mut downloaded = false;
-            'attempts: for _ in 0..2 {
+            'attempts: for round in 0..3 {
+                if round > 0 {
+                    // 多轮通道尝试之间留出退避，覆盖瞬时断网；每轮都会从当前 .part 断点续传
+                    sleep(Duration::from_secs(1u64 << round)).await;
+                }
                 for (id, prefix) in Self::channels(config) {
                     if self.cancel.load(Ordering::SeqCst) {
                         return Err("已暂停下载".into());
@@ -594,6 +654,8 @@ impl Updater {
         Ok(())
     }
 
+    /// 自动断点恢复：单次请求中断/断流后按当前 .part 长度带 Range 重试，
+    /// 有进度时重置失败计数；连续无进度或不可重试错误才把错误交给上层换通道。
     async fn transfer(
         &self,
         app: &AppHandle,
@@ -602,6 +664,75 @@ impl Updater {
         total: u64,
         file: &Path,
     ) -> Result<()> {
+        let mut attempts = 0u32;
+        let mut no_progress = 0u32;
+        loop {
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err("已暂停下载".into());
+            }
+            attempts += 1;
+            let before = fs::metadata(file).await.map_or(0, |m| m.len());
+            match self.transfer_once(app, channel, url, total, file).await {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    if self.cancel.load(Ordering::SeqCst) {
+                        return Err("已暂停下载".into());
+                    }
+                    let after = fs::metadata(file).await.map_or(0, |m| m.len());
+                    if after >= total && total > 0 {
+                        return Ok(());
+                    }
+                    let progressed = after > before;
+                    if progressed {
+                        no_progress = 0;
+                    } else {
+                        no_progress += 1;
+                    }
+                    if !err.retryable
+                        || no_progress >= TRANSFER_MAX_NO_PROGRESS
+                        || attempts >= TRANSFER_MAX_ATTEMPTS
+                    {
+                        return Err(err.message);
+                    }
+                    let delay = if progressed {
+                        Duration::from_millis(300)
+                    } else {
+                        match no_progress {
+                            1 => Duration::from_millis(500),
+                            2 => Duration::from_millis(1000),
+                            _ => Duration::from_millis(2000),
+                        }
+                    };
+                    let mut waited = Duration::ZERO;
+                    while waited < delay {
+                        if self.cancel.load(Ordering::SeqCst) {
+                            return Err("已暂停下载".into());
+                        }
+                        let step = Duration::from_millis(200).min(delay - waited);
+                        sleep(step).await;
+                        waited += step;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn transfer_once(
+        &self,
+        app: &AppHandle,
+        channel: &str,
+        url: &str,
+        total: u64,
+        file: &Path,
+    ) -> std::result::Result<(), TransferError> {
+        let fatal = |message: String| TransferError {
+            message,
+            retryable: false,
+        };
+        let retry = |message: String| TransferError {
+            message,
+            retryable: true,
+        };
         let mut offset = fs::metadata(file).await.map_or(0, |m| m.len());
         if offset == total {
             return Ok(());
@@ -613,23 +744,30 @@ impl Updater {
         if offset > 0 {
             request = request.header(RANGE, format!("bytes={offset}-"));
         }
-        let mut resp: Response = request
-            .send()
-            .await
-            .map_err(error)?
-            .error_for_status()
-            .map_err(error)?;
-        if resp.status() == StatusCode::PARTIAL_CONTENT {
+        let mut resp: Response = request.send().await.map_err(|e| retry(error(e)))?;
+        let status = resp.status();
+        if status == StatusCode::PARTIAL_CONTENT {
             let valid = resp
                 .headers()
                 .get(CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|range| range == format!("bytes {offset}-{}/{total}", total - 1));
             if !valid {
-                return Err("服务器返回了无效的断点范围".into());
+                return Err(fatal("服务器返回了无效的断点范围".into()));
             }
-        } else {
+        } else if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            // 断点与服务器不一致：清掉断点，下一次尝试从头下载
+            let _ = fs::remove_file(file).await;
+            return Err(retry("服务器拒绝断点范围，已清空断点重下".into()));
+        } else if status.is_success() {
             offset = 0;
+        } else {
+            let retryable =
+                status.as_u16() == 408 || status.as_u16() == 429 || status.is_server_error();
+            return Err(TransferError {
+                message: format!("下载失败：HTTP {}", status.as_u16()),
+                retryable,
+            });
         }
         let mut output = fs::OpenOptions::new()
             .create(true)
@@ -638,20 +776,32 @@ impl Updater {
             .truncate(offset == 0)
             .open(file)
             .await
-            .map_err(error)?;
+            .map_err(|e| fatal(error(e)))?;
         let mut received = offset;
         let mut last = Instant::now();
         let mut last_bytes = offset;
-        while let Some(chunk) = resp.chunk().await.map_err(error)? {
+        loop {
+            let chunk = match resp.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(err) => {
+                    let _ = output.flush().await;
+                    return Err(retry(format!("下载中断：{}", error(err))));
+                }
+            };
             if self.cancel.load(Ordering::SeqCst) {
                 let _ = output.flush().await;
-                return Err("已暂停下载".into());
+                return Err(fatal("已暂停下载".into()));
             }
             received += chunk.len() as u64;
             if received > total {
-                return Err("安装包大小超过发布清单中的值".into());
+                let _ = output.flush().await;
+                return Err(fatal("安装包大小超过发布清单中的值".into()));
             }
-            output.write_all(&chunk).await.map_err(error)?;
+            if let Err(err) = output.write_all(&chunk).await {
+                let _ = output.flush().await;
+                return Err(fatal(error(err)));
+            }
             let elapsed = last.elapsed();
             if elapsed >= Duration::from_millis(300) || received == total {
                 let speed =
@@ -665,11 +815,13 @@ impl Updater {
                 last_bytes = received;
             }
         }
-        output.sync_all().await.map_err(error)?;
+        if let Err(err) = output.sync_all().await {
+            return Err(fatal(error(err)));
+        }
         if received == total {
             Ok(())
         } else {
-            Err("安装包下载不完整，已保留断点".into())
+            Err(retry("安装包下载不完整，已保留断点".into()))
         }
     }
 

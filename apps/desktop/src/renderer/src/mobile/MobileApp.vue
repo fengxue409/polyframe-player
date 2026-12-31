@@ -26,8 +26,11 @@ import CatalogDetailModal from '../components/CatalogDetailModal.vue'
 import UpdateReadyModal from '../components/UpdateReadyModal.vue'
 import MobilePlayerView from './MobilePlayerView.vue'
 import MobileMeView from './MobileMeView.vue'
+import TvSettingsView from './TvSettingsView.vue'
+import { tvState } from './tv-nav'
 
 const store = usePlayerStore()
+const isTv = tvState
 const catalog = useCatalogStore()
 const dm = useDanmakuStore()
 const parse = useParseStore()
@@ -76,10 +79,12 @@ function openMe(pane: 'settings' | 'parse' | 'netdisk' | 'magnet', section?: str
 /** 播放页返回目标：从哪个 Tab 进播放就回哪个 Tab */
 const returnRoute = ref<AppRoute>('home')
 let lastNonPlayer: AppRoute = 'home'
+let exitArmed = false
 watch(
   () => store.route,
   (next: AppRoute, prev: AppRoute | undefined) => {
     document.documentElement.dataset.route = next
+    exitArmed = false
     if (next === 'player') {
       if (prev && prev !== 'player') {
         lastNonPlayer = prev
@@ -105,6 +110,23 @@ function onDetailToast(msg: string): void {
   detailToast.value = msg
   if (detailToastTimer) clearTimeout(detailToastTimer)
   detailToastTimer = setTimeout(() => (detailToast.value = ''), 2600)
+}
+
+function armExit(): void {
+  if (exitArmed) {
+    exitArmed = false
+    if (detailToastTimer) clearTimeout(detailToastTimer)
+    detailToast.value = ''
+    void exit(0).catch(() => {})
+    return
+  }
+  exitArmed = true
+  detailToast.value = '再按一次返回键退出应用'
+  if (detailToastTimer) clearTimeout(detailToastTimer)
+  detailToastTimer = setTimeout(() => {
+    detailToast.value = ''
+    exitArmed = false
+  }, 2200)
 }
 
 async function handleBack(): Promise<void> {
@@ -143,7 +165,11 @@ async function handleBack(): Promise<void> {
     store.go('home')
     return
   }
-  // 4) 首页再按返回：退出应用
+  // 4) 首页再按返回：电视/投影仪需连续两次返回才退出，避免误触直接退出
+  if (isTv.value) {
+    armExit()
+    return
+  }
   void exit(0).catch(() => {})
 }
 
@@ -249,7 +275,14 @@ onBeforeUnmount(() => {
         <TasksView v-if="store.route === 'tasks'" />
         <template v-if="isMe">
           <MobileMeView v-if="meHub" @open="openMe" />
-          <SettingsView v-else-if="store.route === 'settings'" :initial-section="settingsInitial" />
+          <TvSettingsView
+            v-else-if="store.route === 'settings' && isTv"
+            :initial-section="settingsInitial"
+          />
+          <SettingsView
+            v-else-if="store.route === 'settings'"
+            :initial-section="settingsInitial"
+          />
           <ParseView v-else-if="store.route === 'parse'" />
           <NetdiskView v-else-if="store.route === 'netdisk'" />
           <MagnetView v-else-if="store.route === 'magnet'" />

@@ -121,3 +121,122 @@ html[data-tv='1'] .card:hover,
 html[data-tv='1'] .m-nav button:hover:not(:disabled) {
   transform: none;
 }
+
+/* ---- P76.1 投影仪遥控体验补充 ---- */
+
+/* 移动端内容区：表单控件与常用按钮抬高，远距离遥控也能看清焦点 */
+html[data-tv='1'] .m-content input:not([type='checkbox']):not([type='radio']):not([type='range']),
+html[data-tv='1'] .m-content select {
+  min-height: 46px;
+}
+html[data-tv='1'] .m-content textarea {
+  min-height: 96px;
+}
+html[data-tv='1'] .m-content input[type='checkbox'],
+html[data-tv='1'] .m-content input[type='radio'] {
+  width: 24px;
+  height: 24px;
+}
+html[data-tv='1'] .m-content .btn,
+html[data-tv='1'] .m-content button.mini,
+html[data-tv='1'] .m-content .about-btn,
+html[data-tv='1'] .m-content .chip {
+  min-height: 44px;
+  font-size: 14px;
+}
+
+/* 「我的」页：工具入口与按钮放大 */
+html[data-tv='1'] .me-head h1 {
+  font-size: 26px;
+}
+html[data-tv='1'] .me-tool-row {
+  min-height: 84px !important;
+  padding: 14px 16px;
+  gap: 14px;
+}
+html[data-tv='1'] .me-tool-ico {
+  width: 46px;
+  height: 46px;
+}
+html[data-tv='1'] .me-tool-ico svg {
+  width: 24px;
+  height: 24px;
+}
+html[data-tv='1'] .me-tool-copy b {
+  font-size: 17px;
+}
+html[data-tv='1'] .me-tool-copy small {
+  font-size: 13px;
+}
+html[data-tv='1'] .me-btn {
+  min-height: 56px !important;
+  font-size: 15px;
+}
+
+/* 首页/历史等卡片：焦点态下把原本 hover 才出现的浮层露出来 */
+html[data-tv='1'] .tv-focused .play-btn,
+html[data-tv='1'] .tv-focused .resume-hint,
+html[data-tv='1'] .tv-focused .c-resume,
+html[data-tv='1'] .tv-focused .p-hover,
+html[data-tv='1'] .car-btn.tv-focused {
+  opacity: 1;
+  transform: none;
+}
+html[data-tv='1'] .car-btn.tv-focused {
+  transform: translateY(-50%);
+}
+
+/* 右键菜单（Teleport 到 body，不随 zoom 缩放）：按电视尺寸放大 */
+html[data-tv='1'] .c-menu {
+  width: min(300px, calc(100vw - 24px));
+  padding: 8px;
+  border-radius: 14px;
+}
+html[data-tv='1'] .c-menu-heading {
+  padding: 8px 12px;
+  font-size: 12px;
+}
+html[data-tv='1'] .c-menu-heading strong {
+  font-size: 14px;
+}
+html[data-tv='1'] .c-menu-item {
+  min-height: 48px;
+  padding: 10px 14px;
+  font-size: 16px;
+  gap: 10px;
+}
+
+/* 详情弹层：zoom 后 vh 会超出逻辑视口，改用相对遮罩的百分比 */
+html[data-tv='1'] .detail-modal {
+  width: min(1120px, 94%);
+  max-height: 92%;
+  overflow-y: auto;
+}
+html[data-tv='1'] .detail-modal .close-btn {
+  width: 44px !important;
+  height: 44px !important;
+}
+html[data-tv='1'] .detail-modal .tv-focused {
+  outline-offset: -3px;
+}
+
+/* 弹层/菜单内焦点改用内描边，避免被圆角容器裁掉 */
+html[data-tv='1'] .modal .tv-focused,
+html[data-tv='1'] .c-menu .tv-focused,
+html[data-tv='1'] .m-sheet-mask .tv-focused {
+  outline-offset: -3px;
+}
+
+/* 播放页底部面板：选项更宽更好点 */
+html[data-tv='1'] .m-sheet-list {
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 10px;
+}
+html[data-tv='1'] .m-sheet-list button,
+html[data-tv='1'] .m-sheet-row button {
+  min-height: 52px;
+  font-size: 15px;
+}
+html[data-tv='1'] .m-progress-row input[type='range'] {
+  height: 36px;
+}

@@ -23,6 +23,9 @@ struct Config {
     auto_download: bool,
     interval_hours: u64,
     repo: String,
+    extra_channels: Vec<String>,
+    disabled_channels: Vec<String>,
+    last_good_channel: String,
 }
 
 impl Default for Config {
@@ -32,9 +35,14 @@ impl Default for Config {
             auto_download: false,
             interval_hours: 6,
             repo: std::env::var("PF_UPDATE_REPO").unwrap_or_else(|_| DEFAULT_REPO.into()),
+            extra_channels: vec![],
+            disabled_channels: vec![],
+            last_good_channel: String::new(),
         }
     }
 }
+
+const MIRRORS: [&str; 4] = ["gh-proxy.com", "ghfast.top", "ghproxy.net", "gh.llkk.cc"];
 
 #[derive(Clone)]
 struct Asset {
@@ -159,6 +167,13 @@ fn safe_file_part(s: &str) -> String {
         .to_string()
 }
 
+/// 单次下载尝试失败：区分可重试、本通道不可用（换通道）、本地错误（终止）
+enum AttemptError {
+    Retry(String),
+    Fatal(String),
+    Abort(String),
+}
+
 impl AndroidUpdate {
     pub fn new(app: &AppHandle, root: &Path, cache_root: &Path) -> Self {
         let config_path = root.join("update-config.json");
@@ -179,6 +194,22 @@ impl AndroidUpdate {
                         config.repo = s.trim().to_string();
                     }
                 }
+                if let Some(arr) = v["extraChannels"].as_array() {
+                    config.extra_channels = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| s.starts_with("https://"))
+                        .collect();
+                }
+                if let Some(arr) = v["disabledChannels"].as_array() {
+                    config.disabled_channels = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect();
+                }
+                if let Some(s) = v["lastGoodChannel"].as_str() {
+                    config.last_good_channel = s.to_string();
+                }
             }
         }
         let dir = cache_root.join("updates");
@@ -196,7 +227,9 @@ impl AndroidUpdate {
                 release: None,
             }),
             client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(60))
+                // 总超时会误杀慢速大包下载；改用连接/读超时，断流由下载循环自动续传
+                .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(45))
                 .user_agent(format!("PolyFrame-Player/{} (Android)", app.package_info().version))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
@@ -237,9 +270,9 @@ impl AndroidUpdate {
                 "autoDownload": inner.config.auto_download,
                 "intervalHours": inner.config.interval_hours,
                 "repo": inner.config.repo,
-                "extraChannels": [],
-                "disabledChannels": [],
-                "lastGoodChannel": ""
+                "extraChannels": inner.config.extra_channels,
+                "disabledChannels": inner.config.disabled_channels,
+                "lastGoodChannel": inner.config.last_good_channel
             },
             "latest": inner.latest.clone().unwrap_or(Value::Null),
             "history": inner.history.clone(),
@@ -287,20 +320,67 @@ impl AndroidUpdate {
         if let Some(v) = patch["repo"].as_str() {
             let repo = v.trim();
             if repo.is_empty() || repo.split_once('/').is_some_and(|(o, n)| !o.is_empty() && !n.is_empty()) {
-                inner.config.repo = if repo.is_empty() { DEFAULT_REPO.into() } else { repo.into() };
+                let next = if repo.is_empty() { DEFAULT_REPO.to_string() } else { repo.to_string() };
+                if next != inner.config.repo {
+                    inner.config.last_good_channel.clear();
+                }
+                inner.config.repo = next;
             }
         }
+        if let Some(arr) = patch["extraChannels"].as_array() {
+            inner.config.extra_channels = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| s.starts_with("https://"))
+                .collect();
+        }
+        if let Some(arr) = patch["disabledChannels"].as_array() {
+            inner.config.disabled_channels = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect();
+        }
         let cfg = inner.config.clone();
+        drop(inner);
+        self.save_config_file(&cfg);
+        self.emit(app);
+        self.snapshot()
+    }
+
+    fn save_config_file(&self, cfg: &Config) {
         let saved = json!({
             "enabled": cfg.enabled,
             "autoDownload": cfg.auto_download,
             "intervalHours": cfg.interval_hours,
-            "repo": cfg.repo
+            "repo": cfg.repo,
+            "extraChannels": cfg.extra_channels,
+            "disabledChannels": cfg.disabled_channels,
+            "lastGoodChannel": cfg.last_good_channel
         });
-        drop(inner);
         let _ = std::fs::write(self.config_path.clone(), serde_json::to_vec_pretty(&saved).unwrap_or_default());
-        self.emit(app);
-        self.snapshot()
+    }
+
+    /// 下载通道：直连 + 内置镜像 + 自定义镜像；上次成功通道优先，已禁用通道跳过
+    fn channels(config: &Config) -> Vec<(String, String)> {
+        let mut list = vec![("direct".to_string(), String::new())];
+        list.extend(MIRRORS.map(|host| (host.to_string(), format!("https://{host}/"))));
+        list.extend(
+            config
+                .extra_channels
+                .iter()
+                .map(|p| p.trim())
+                .filter(|p| p.starts_with("https://"))
+                .enumerate()
+                .map(|(i, p)| {
+                    (
+                        format!("custom-{}", i + 1),
+                        format!("{}/", p.trim_end_matches('/')),
+                    )
+                }),
+        );
+        list.retain(|(id, _)| !config.disabled_channels.contains(id));
+        list.sort_by_key(|(id, _)| id != &config.last_good_channel);
+        list
     }
 
     /// 近 5 期带 APK 的正式版本（含各版本更新说明）
@@ -383,6 +463,28 @@ impl AndroidUpdate {
         Ok(Self::parse_release(&v))
     }
 
+    fn partial_paths(&self, release: &Release) -> Option<(PathBuf, PathBuf, u64)> {
+        let asset = release.apk_asset()?;
+        let file = self.dir.join(format!(
+            "{}-{}.apk",
+            safe_file_part(&release.tag),
+            safe_file_part(&asset.name)
+        ));
+        let part = file.with_extension("apk.part");
+        Some((file, part, asset.size))
+    }
+
+    /// 是否存在可续传的未完成下载（.part 非空且不超过目标大小）
+    fn has_partial(&self, release: &Release) -> bool {
+        let Some((file, part, size)) = self.partial_paths(release) else {
+            return false;
+        };
+        if std::fs::metadata(&file).is_ok_and(|m| m.len() == size) {
+            return false;
+        }
+        std::fs::metadata(&part).is_ok_and(|m| m.len() > 0 && m.len() <= size)
+    }
+
     pub async fn check(&self, app: &AppHandle) -> Value {
         let _guard = self.lock.lock().await;
         let _ = self.set_phase("checking", None);
@@ -436,10 +538,12 @@ impl AndroidUpdate {
             let inner = self.inner.lock().unwrap();
             inner.config.auto_download
         };
+        // 存在未完成断点时，即使关闭自动下载也在检查到新版后自动续传（应用重启/上次失败）
+        let resume = self.has_partial(&release);
         let snap = self.set_phase("available", None);
         self.emit(app);
         drop(_guard);
-        if auto_download {
+        if auto_download || resume {
             return self.download(app, None).await;
         }
         snap
@@ -457,7 +561,20 @@ impl AndroidUpdate {
             if enabled {
                 self.check(app).await;
             }
-            delay = Duration::from_secs(interval * 3600);
+            let mut next = interval * 3600;
+            // 下载因断网失败且 .part 断点仍在：30 秒后自动再检查并续传
+            if enabled {
+                let pending = {
+                    let inner = self.inner.lock().unwrap();
+                    inner.phase == "error"
+                        && inner.config.enabled
+                        && inner.release.as_ref().is_some_and(|r| self.has_partial(r))
+                };
+                if pending {
+                    next = 30;
+                }
+            }
+            delay = Duration::from_secs(next);
         }
     }
 
@@ -538,13 +655,23 @@ impl AndroidUpdate {
         }
         self.emit(app);
 
+        let channels = {
+            let inner = self.inner.lock().unwrap();
+            let list = Self::channels(&inner.config);
+            if list.is_empty() {
+                vec![("direct".to_string(), String::new())]
+            } else {
+                list
+            }
+        };
+
         let result: Result<bool, String> = async {
             let _ = tokio::fs::create_dir_all(&self.dir).await;
             let existing = tokio::fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
             let total = asset.size;
             let mut received = if existing > 0 && existing <= total { existing } else { 0 };
             let mut hasher = Sha256::new();
-            let mut file;
+            let mut file: Option<tokio::fs::File>;
             if received > 0 {
                 // 续传：先回算已有 .part 的 SHA256，再以 Range 追加
                 let mut old = tokio::fs::File::open(&part_path)
@@ -562,90 +689,325 @@ impl AndroidUpdate {
                     hasher.update(&buf[..n]);
                 }
                 drop(old);
-                file = tokio::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&part_path)
-                    .await
-                    .map_err(|e| format!("打开断点文件失败：{e}"))?;
+                file = Some(
+                    tokio::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&part_path)
+                        .await
+                        .map_err(|e| format!("打开断点文件失败：{e}"))?,
+                );
             } else {
                 if existing > 0 {
                     let _ = tokio::fs::remove_file(&part_path).await;
                 }
-                file = tokio::fs::File::create(&part_path)
-                    .await
-                    .map_err(|e| format!("创建临时文件失败：{e}"))?;
+                file = Some(
+                    tokio::fs::File::create(&part_path)
+                        .await
+                        .map_err(|e| format!("创建临时文件失败：{e}"))?,
+                );
             }
             let mut last_emit = Instant::now();
             let mut last_bytes = received;
-            if received < total {
-                let mut request = self
-                    .client
-                    .get(&asset.url)
-                    .header("Accept", "application/octet-stream");
-                if received > 0 {
-                    request = request.header("Range", format!("bytes={received}-"));
+            // 已有完整 .part：校验通过直接完成，损坏则清空重下
+            if received >= total {
+                if let Some(f) = file.as_mut() {
+                    let _ = f.flush().await;
                 }
-                let resp = request
-                    .send()
-                    .await
-                    .map_err(|e| format!("下载失败：{e}"))?;
-                let status = resp.status();
-                if received > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
-                    // 服务端支持断点续传
-                } else if status.is_success() {
-                    if received > 0 {
-                        // 服务端忽略 Range：从头重新下载
-                        drop(file);
-                        file = tokio::fs::File::create(&part_path)
-                            .await
-                            .map_err(|e| format!("创建临时文件失败：{e}"))?;
-                        hasher = Sha256::new();
-                        received = 0;
-                        last_bytes = 0;
+                let actual =
+                    format!("{:x}", std::mem::replace(&mut hasher, Sha256::new()).finalize());
+                if actual == expected {
+                    if let Some(mut f) = file.take() {
+                        f.flush().await.map_err(|e| format!("刷新文件失败：{e}"))?;
                     }
-                } else {
-                    return Err(format!("下载失败：HTTP {}", status.as_u16()));
+                    tokio::fs::rename(&part_path, &file_path)
+                        .await
+                        .map_err(|e| format!("保存安装包失败：{e}"))?;
+                    return Ok(true);
                 }
-                let mut stream = resp.bytes_stream();
-                while let Some(chunk) = stream.next().await {
+                drop(file.take());
+                let _ = tokio::fs::remove_file(&part_path).await;
+                received = 0;
+                last_bytes = 0;
+                file = Some(
+                    tokio::fs::File::create(&part_path)
+                        .await
+                        .map_err(|e| format!("创建临时文件失败：{e}"))?,
+                );
+            }
+            let mut last_error = String::new();
+            let mut channel_idx = 0usize;
+            let mut round = 0u32;
+            const MAX_ROUNDS: u32 = 3;
+            // 自动切换通道 + 多次重试：
+            // 单通道内断流按 .part 长度带 Range 续传；通道失败（4xx/无效断点/SHA 不符/连续无进度）
+            // 立即换下一个镜像（从当前断点继续），所有通道跑完后退避再跑下一轮。
+            'download: while received < total {
+                if self.cancel.load(Ordering::SeqCst) {
+                    if let Some(f) = file.as_mut() {
+                        let _ = f.flush().await;
+                    }
+                    return Err("已暂停下载".into());
+                }
+                if channel_idx >= channels.len() {
+                    round += 1;
+                    if round >= MAX_ROUNDS {
+                        if let Some(f) = file.as_mut() {
+                            let _ = f.flush().await;
+                        }
+                        return Err(if last_error.is_empty() {
+                            "所有下载通道均不可用".into()
+                        } else {
+                            last_error
+                        });
+                    }
+                    let delay_ms = match round {
+                        1 => 1000u64,
+                        2 => 2000,
+                        _ => 4000,
+                    };
+                    let mut waited = 0u64;
+                    while waited < delay_ms {
+                        if self.cancel.load(Ordering::SeqCst) {
+                            if let Some(f) = file.as_mut() {
+                                let _ = f.flush().await;
+                            }
+                            return Err("已暂停下载".into());
+                        }
+                        let step = 200u64.min(delay_ms - waited);
+                        tokio::time::sleep(Duration::from_millis(step)).await;
+                        waited += step;
+                    }
+                    channel_idx = 0;
+                    continue 'download;
+                }
+                let (channel_id, prefix) = channels[channel_idx].clone();
+                let url = format!("{prefix}{}", asset.url);
+                {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.channel = channel_id.clone();
+                }
+                self.emit(app);
+                let mut attempts = 0u32;
+                let mut no_progress = 0u32;
+                while received < total {
                     if self.cancel.load(Ordering::SeqCst) {
-                        let _ = file.flush().await;
+                        if let Some(f) = file.as_mut() {
+                            let _ = f.flush().await;
+                        }
                         return Err("已暂停下载".into());
                     }
-                    let bytes = chunk.map_err(|e| format!("下载中断：{e}"))?;
-                    hasher.update(&bytes);
-                    file.write_all(&bytes).await.map_err(|e| format!("写入失败：{e}"))?;
-                    received += bytes.len() as u64;
-                    if received > total {
-                        return Err("安装包大小超过发布清单中的值".into());
-                    }
-                    if last_emit.elapsed() >= Duration::from_millis(240) {
-                        let speed =
-                            ((received - last_bytes) as f64 / last_emit.elapsed().as_secs_f64().max(0.001)) as u64;
-                        last_bytes = received;
-                        last_emit = Instant::now();
-                        {
-                            let mut inner = self.inner.lock().unwrap();
-                            inner.progress = Some(json!({"received": received, "total": total, "speed": speed}));
+                    attempts += 1;
+                    let before = received;
+                    let attempt: std::result::Result<(), AttemptError> = async {
+                        let mut request = self
+                            .client
+                            .get(&url)
+                            .header("Accept", "application/octet-stream");
+                        if received > 0 {
+                            request = request.header("Range", format!("bytes={received}-"));
                         }
-                        self.emit(app);
+                        let resp = request
+                            .send()
+                            .await
+                            .map_err(|e| AttemptError::Retry(format!("下载失败：{e}")))?;
+                        let status = resp.status();
+                        if received > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
+                            let expected_range =
+                                format!("bytes {received}-{}/{}", total - 1, total);
+                            let valid = resp
+                                .headers()
+                                .get("Content-Range")
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|r| r == expected_range);
+                            if !valid {
+                                return Err(AttemptError::Fatal("服务器返回了无效的断点范围".into()));
+                            }
+                        } else if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                            // 断点与服务器不一致：清空重下
+                            file = Some(
+                                tokio::fs::File::create(&part_path).await.map_err(|e| {
+                                    AttemptError::Abort(format!("创建临时文件失败：{e}"))
+                                })?,
+                            );
+                            hasher = Sha256::new();
+                            received = 0;
+                            last_bytes = 0;
+                            return Err(AttemptError::Retry(
+                                "服务器拒绝断点范围，已清空断点重下".into(),
+                            ));
+                        } else if status.is_success() {
+                            if received > 0 {
+                                // 服务端忽略 Range：从头重新下载
+                                file = Some(
+                                    tokio::fs::File::create(&part_path).await.map_err(|e| {
+                                        AttemptError::Abort(format!("创建临时文件失败：{e}"))
+                                    })?,
+                                );
+                                hasher = Sha256::new();
+                                received = 0;
+                                last_bytes = 0;
+                            }
+                        } else {
+                            let code = status.as_u16();
+                            let msg = format!("下载失败：HTTP {code}");
+                            return Err(if code == 408 || code == 429 || status.is_server_error() {
+                                AttemptError::Retry(msg)
+                            } else {
+                                AttemptError::Fatal(msg)
+                            });
+                        }
+                        let mut stream = resp.bytes_stream();
+                        while let Some(chunk) = stream.next().await {
+                            if self.cancel.load(Ordering::SeqCst) {
+                                if let Some(f) = file.as_mut() {
+                                    let _ = f.flush().await;
+                                }
+                                return Err(AttemptError::Retry("已暂停下载".into()));
+                            }
+                            let bytes = chunk
+                                .map_err(|e| AttemptError::Retry(format!("下载中断：{e}")))?;
+                            if received + bytes.len() as u64 > total {
+                                return Err(AttemptError::Fatal(
+                                    "安装包大小超过发布清单中的值".into(),
+                                ));
+                            }
+                            if let Some(f) = file.as_mut() {
+                                f.write_all(&bytes).await.map_err(|e| {
+                                    AttemptError::Abort(format!("写入失败：{e}"))
+                                })?;
+                            }
+                            hasher.update(&bytes);
+                            received += bytes.len() as u64;
+                            if last_emit.elapsed() >= Duration::from_millis(240) {
+                                let speed = ((received - last_bytes) as f64
+                                    / last_emit.elapsed().as_secs_f64().max(0.001))
+                                    as u64;
+                                last_bytes = received;
+                                last_emit = Instant::now();
+                                {
+                                    let mut inner = self.inner.lock().unwrap();
+                                    inner.progress = Some(json!({
+                                        "received": received,
+                                        "total": total,
+                                        "speed": speed,
+                                        "channel": channel_id
+                                    }));
+                                }
+                                self.emit(app);
+                            }
+                        }
+                        if received >= total {
+                            Ok(())
+                        } else {
+                            Err(AttemptError::Retry("安装包下载不完整，已保留断点".into()))
+                        }
+                    }
+                    .await;
+                    match attempt {
+                        Ok(()) => {
+                            if let Some(f) = file.as_mut() {
+                                let _ = f.flush().await;
+                            }
+                            let actual = format!(
+                                "{:x}",
+                                std::mem::replace(&mut hasher, Sha256::new()).finalize()
+                            );
+                            if actual == expected {
+                                if let Some(mut f) = file.take() {
+                                    f.flush()
+                                        .await
+                                        .map_err(|e| format!("刷新文件失败：{e}"))?;
+                                }
+                                tokio::fs::rename(&part_path, &file_path)
+                                    .await
+                                    .map_err(|e| format!("保存安装包失败：{e}"))?;
+                                let cfg = {
+                                    let mut inner = self.inner.lock().unwrap();
+                                    inner.channel = channel_id.clone();
+                                    if inner.config.last_good_channel != channel_id {
+                                        inner.config.last_good_channel = channel_id.clone();
+                                    }
+                                    inner.config.clone()
+                                };
+                                self.save_config_file(&cfg);
+                                return Ok(true);
+                            }
+                            // 该通道返回了损坏数据：删除断点并切换下一通道重下
+                            drop(file.take());
+                            let _ = tokio::fs::remove_file(&part_path).await;
+                            received = 0;
+                            last_bytes = 0;
+                            last_emit = Instant::now();
+                            file = Some(
+                                tokio::fs::File::create(&part_path)
+                                    .await
+                                    .map_err(|e| format!("创建临时文件失败：{e}"))?,
+                            );
+                            last_error = format!("{channel_id}：安装包 SHA256 校验失败");
+                            channel_idx += 1;
+                            continue 'download;
+                        }
+                        Err(err) => {
+                            if self.cancel.load(Ordering::SeqCst) {
+                                if let Some(f) = file.as_mut() {
+                                    let _ = f.flush().await;
+                                }
+                                return Err("已暂停下载".into());
+                            }
+                            if let Some(f) = file.as_mut() {
+                                let _ = f.flush().await;
+                            }
+                            match err {
+                                AttemptError::Abort(m) => return Err(m),
+                                AttemptError::Fatal(m) => {
+                                    last_error = format!("{channel_id}：{m}");
+                                    channel_idx += 1;
+                                    continue 'download;
+                                }
+                                AttemptError::Retry(m) => {
+                                    let progressed = received > before;
+                                    if progressed {
+                                        no_progress = 0;
+                                    } else {
+                                        no_progress += 1;
+                                    }
+                                    last_error = format!("{channel_id}：{m}");
+                                    if no_progress >= 3 || attempts >= 12 {
+                                        channel_idx += 1;
+                                        continue 'download;
+                                    }
+                                    let delay_ms = if progressed {
+                                        300u64
+                                    } else {
+                                        match no_progress {
+                                            1 => 500,
+                                            2 => 1000,
+                                            _ => 2000,
+                                        }
+                                    };
+                                    let mut waited = 0u64;
+                                    while waited < delay_ms {
+                                        if self.cancel.load(Ordering::SeqCst) {
+                                            return Err("已暂停下载".into());
+                                        }
+                                        let step = 200u64.min(delay_ms - waited);
+                                        tokio::time::sleep(Duration::from_millis(step)).await;
+                                        waited += step;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
-            file.flush().await.map_err(|e| format!("刷新文件失败：{e}"))?;
-            drop(file);
-            if received != total {
-                return Err("安装包下载不完整，已保留断点".into());
+            if let Some(mut f) = file.take() {
+                f.flush().await.map_err(|e| format!("刷新文件失败：{e}"))?;
             }
-            let actual = format!("{:x}", hasher.finalize());
-            if actual != expected {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                return Err("安装包 SHA256 校验失败，已删除下载文件".into());
-            }
-            tokio::fs::rename(&part_path, &file_path)
-                .await
-                .map_err(|e| format!("保存安装包失败：{e}"))?;
-            Ok(true)
+            Err(if last_error.is_empty() {
+                "安装包下载未完成".into()
+            } else {
+                last_error
+            })
         }
         .await;
 
@@ -680,7 +1042,13 @@ impl AndroidUpdate {
                 } else {
                     inner.progress = None;
                     drop(inner);
-                    let snap = self.set_phase("error", Some(err));
+                    let resume = self.has_partial(&release);
+                    let msg = if resume {
+                        format!("{err}（已保留断点，将自动续传）")
+                    } else {
+                        err
+                    };
+                    let snap = self.set_phase("error", Some(msg));
                     self.emit(app);
                     snap
                 }
@@ -721,29 +1089,60 @@ impl AndroidUpdate {
     }
 
     pub async fn probe(&self) -> Value {
-        let repo = self.inner.lock().unwrap().config.repo.clone();
-        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
-        let begin = Instant::now();
-        let result = self
-            .client
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await;
-        let ms = begin.elapsed().as_millis() as u64;
-        match result {
-            Ok(resp) if resp.status().is_success() => json!([{
-                "id": "github", "prefix": url, "ok": true, "ms": ms
-            }]),
-            Ok(resp) => json!([{
-                "id": "github", "prefix": url, "ok": false, "ms": ms,
-                "error": format!("HTTP {}", resp.status().as_u16())
-            }]),
-            Err(err) => json!([{
-                "id": "github", "prefix": url, "ok": false, "ms": ms,
-                "error": err.to_string()
-            }]),
+        let (repo, channels) = {
+            let inner = self.inner.lock().unwrap();
+            let mut list = Self::channels(&inner.config);
+            if list.is_empty() {
+                list.push(("direct".to_string(), String::new()));
+            }
+            (inner.config.repo.clone(), list)
+        };
+        let release = match self.fetch_release(&repo, None).await {
+            Ok(r) => r,
+            Err(err) => {
+                return json!([{
+                    "id": "github", "prefix": "https://api.github.com", "ok": false, "ms": 0,
+                    "error": err
+                }])
+            }
+        };
+        let Some(asset) = release.apk_asset() else {
+            return json!([{
+                "id": "github", "prefix": "https://api.github.com", "ok": false, "ms": 0,
+                "error": "未找到 Android APK 资源"
+            }]);
+        };
+        let mut probes = Vec::new();
+        for (id, prefix) in channels {
+            let url = format!("{prefix}{}", asset.url);
+            let begin = Instant::now();
+            let result = self
+                .client
+                .get(&url)
+                .header("Range", "bytes=0-0")
+                .header("Accept", "application/octet-stream")
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await;
+            let ms = begin.elapsed().as_millis() as u64;
+            match result {
+                Ok(resp)
+                    if resp.status().is_success()
+                        || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT =>
+                {
+                    probes.push(json!({ "id": id, "prefix": prefix, "ok": true, "ms": ms }));
+                }
+                Ok(resp) => probes.push(json!({
+                    "id": id, "prefix": prefix, "ok": false, "ms": ms,
+                    "error": format!("HTTP {}", resp.status().as_u16())
+                })),
+                Err(err) => probes.push(json!({
+                    "id": id, "prefix": prefix, "ok": false, "ms": ms,
+                    "error": err.to_string()
+                })),
+            }
         }
+        Value::Array(probes)
     }
 
     pub fn last_check_iso(&self) -> String {

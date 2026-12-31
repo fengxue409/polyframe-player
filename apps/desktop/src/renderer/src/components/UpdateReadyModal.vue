@@ -145,8 +145,20 @@ function onKeydown(ev: KeyboardEvent): void {
   }
 }
 
-onMounted(() => window.addEventListener('keydown', onKeydown))
-onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
+function onBackRequest(ev: Event): void {
+  if (!visible.value) return
+  ev.preventDefault()
+  closeOrLater()
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown)
+  window.addEventListener('pf-back-request', onBackRequest)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('pf-back-request', onBackRequest)
+})
 </script>
 
 <template>

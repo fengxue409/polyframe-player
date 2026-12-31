@@ -61,6 +61,10 @@ function onWindowBlur(): void {
 function onFocusOut(event: FocusEvent): void {
   if (event.relatedTarget && !el.value?.contains(event.relatedTarget as Node)) close(false)
 }
+function onBackRequest(event: Event): void {
+  event.preventDefault()
+  close(true)
+}
 
 function onKey(event: KeyboardEvent): void {
   if (event.key === 'Escape') {
@@ -96,6 +100,7 @@ onMounted(async () => {
   document.addEventListener('scroll', onScroll, true)
   window.addEventListener('resize', onResize)
   window.addEventListener('blur', onWindowBlur)
+  window.addEventListener('pf-back-request', onBackRequest)
 })
 
 onBeforeUnmount(() => {
@@ -103,6 +108,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('scroll', onScroll, true)
   window.removeEventListener('resize', onResize)
   window.removeEventListener('blur', onWindowBlur)
+  window.removeEventListener('pf-back-request', onBackRequest)
 })
 </script>
 

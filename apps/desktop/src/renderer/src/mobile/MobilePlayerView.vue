@@ -483,9 +483,19 @@ watch(
 function showControls(): void {
   controlsVisible.value = true
   if (controlsTimer) window.clearTimeout(controlsTimer)
-  controlsTimer = window.setTimeout(() => {
-    if (!pausedNow.value && !sheet.value) controlsVisible.value = false
-  }, 3600)
+  const tick = (): void => {
+    if (pausedNow.value || sheet.value) return
+    // 电视/投影仪：焦点仍在控制条上时保持显示，避免操作中途控制条自动消失
+    if (document.documentElement.dataset.tv === '1') {
+      const active = document.activeElement as HTMLElement | null
+      if (active && active !== document.body && active.closest('.m-player-controls')) {
+        controlsTimer = window.setTimeout(tick, 1500)
+        return
+      }
+    }
+    controlsVisible.value = false
+  }
+  controlsTimer = window.setTimeout(tick, 3600)
 }
 
 function toggleControls(): void {
@@ -946,6 +956,7 @@ onBeforeUnmount(() => {
               min="0"
               :max="Math.max(1, durationNow)"
               step="0.1"
+              data-tv-step="10"
               :value="posNow"
               :disabled="!(durationNow > 0)"
               aria-label="播放进度"
