@@ -15,9 +15,13 @@ import { existsSync, readdirSync, rmSync, statSync, utimesSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
-const TARGET = 'aarch64-linux-android'
-/** 与 Android minSdk 26 对齐的 clang wrapper 版本 */
-const API = 26
+/** P76：arm64-v8a + armeabi-v7a 双 ABI（覆盖 32 位投影仪/盒子） */
+const TARGETS = [
+  { rust: 'aarch64-linux-android', wrapper: 'aarch64-linux-android' },
+  { rust: 'armv7-linux-androideabi', wrapper: 'armv7a-linux-androideabi' }
+]
+/** 与 Android minSdk 24 对齐的 clang wrapper 版本（Tauri 2 最低支持 API 24） */
+const API = 24
 
 function fail(message) {
   console.error(`[android-env] ${message}`)
@@ -96,11 +100,11 @@ function findBinDir(ndk) {
   return picked ? path.join(prebuilt, picked, 'bin') : ''
 }
 
-function pickClang(bin) {
+function pickClang(bin, prefix) {
   const wrappers = readdirSync(bin)
     .map((name) => name.replace(/\.cmd$/, ''))
-    .filter((name) => /^aarch64-linux-android\d+-clang$/.test(name))
-  const wanted = `aarch64-linux-android${API}-clang`
+    .filter((name) => new RegExp(`^${prefix}\\d+-clang$`).test(name))
+  const wanted = `${prefix}${API}-clang`
   const apiOf = (name) => Number(/\d+/.exec(name)?.[0] ?? 0)
   const picked = wrappers.includes(wanted)
     ? wanted
@@ -166,24 +170,27 @@ if (!argv.length || argv[0] === '--help' || argv[0] === '-h') {
 const ndk = findNdk()
 if (!ndk) fail('未找到 Android NDK。请安装 NDK（r27+），或设置 NDK_HOME / ANDROID_HOME 后重试。')
 const bin = findBinDir(ndk)
-const clang = pickClang(bin)
-if (!clang) fail(`NDK 中缺少 aarch64-linux-android clang：${bin}`)
-const clangxx = clang.endsWith('.cmd')
-  ? clang.replace(/clang\.cmd$/, 'clang++.cmd')
-  : clang.replace(/clang$/, 'clang++')
 const ar = findTool(bin, ['llvm-ar'])
 const ranlib = findTool(bin, ['llvm-ranlib'])
 
 const env = { ...process.env, NDK_HOME: ndk }
-const key = TARGET.replace(/-/g, '_')
-const upper = TARGET.toUpperCase().replace(/-/g, '_')
-for (const suffix of [key, TARGET]) {
-  env[`CC_${suffix}`] = clang
-  env[`CXX_${suffix}`] = clangxx
-  if (ar) env[`AR_${suffix}`] = ar
-  if (ranlib) env[`RANLIB_${suffix}`] = ranlib
+for (const target of TARGETS) {
+  const clang = pickClang(bin, target.wrapper)
+  if (!clang) fail(`NDK 中缺少 ${target.wrapper} clang：${bin}`)
+  const clangxx = clang.endsWith('.cmd')
+    ? clang.replace(/clang\.cmd$/, 'clang++.cmd')
+    : clang.replace(/clang$/, 'clang++')
+  const key = target.rust.replace(/-/g, '_')
+  const upper = target.rust.toUpperCase().replace(/-/g, '_')
+  for (const suffix of [key, target.rust]) {
+    env[`CC_${suffix}`] = clang
+    env[`CXX_${suffix}`] = clangxx
+    if (ar) env[`AR_${suffix}`] = ar
+    if (ranlib) env[`RANLIB_${suffix}`] = ranlib
+  }
+  env[`CARGO_TARGET_${upper}_LINKER`] = clang
+  console.log(`[android-env] CC  ${clang}`)
 }
-env[`CARGO_TARGET_${upper}_LINKER`] = clang
 
 // cargo / rustup 在 Git Bash 里常不在 PATH：补上 ~/.cargo/bin
 const cargoBin = path.join(os.homedir(), '.cargo', 'bin')
@@ -199,7 +206,6 @@ if (!env.ANDROID_HOME) {
 
 cleanPluginCache()
 console.log(`[android-env] NDK ${ndk}`)
-console.log(`[android-env] CC  ${clang}`)
 
 const [command, ...args] = argv
 const result = spawnSync(command, args, {

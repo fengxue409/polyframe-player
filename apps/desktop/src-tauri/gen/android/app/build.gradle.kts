@@ -20,8 +20,8 @@ android {
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "com.polyframe.player"
-        // P60：Android 8.0+（本地回环代理仅需 cleartext 放行；调试构建由 debug 覆盖）
-        minSdk = 26
+        // P60：Android 8.0+；P76 电视/投影仪兼容降到 Android 7.0（Tauri 2 最低支持 API 24）
+        minSdk = 24
         targetSdk = 35
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")

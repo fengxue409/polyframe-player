@@ -19,6 +19,10 @@ export default defineConfig({
   build: {
     outDir: fromRoot('./dist'),
     emptyOutDir: true,
+    // P76：投影仪/电视自带 WebView 版本参差（常见 Chromium 80~106），
+    // 默认 baseline-widely-available（chrome111）会在老 WebView 上白屏，这里统一降级语法与 CSS 目标。
+    target: 'chrome80',
+    cssTarget: 'chrome80',
     rollupOptions: {
       input: {
         index: fromRoot('./src/renderer/index.html'),

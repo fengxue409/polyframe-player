@@ -108,6 +108,10 @@ function onDetailToast(msg: string): void {
 }
 
 async function handleBack(): Promise<void> {
+  // 0) 子视图先拦截（如播放页内的选集/片源弹层）
+  const req = new CustomEvent('pf-back-request', { cancelable: true })
+  window.dispatchEvent(req)
+  if (req.defaultPrevented) return
   // 1) 详情弹层优先关闭
   if (catalog.detail || catalog.detailLoading) {
     catalog.closeDetail()

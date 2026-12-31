@@ -98,6 +98,8 @@ fn dispatch(app: &tauri::AppHandle, method: &str, payload: Value) -> Result<Valu
         "installApk" => handle.run_mobile_plugin("installApk", payload),
         "sniffPage" => handle.run_mobile_plugin("sniffPage", payload),
         "parseOpen" => handle.run_mobile_plugin("parseOpen", payload),
+        "tvInfo" => handle.run_mobile_plugin("tvInfo", payload),
+        "showKeyboard" => handle.run_mobile_plugin("showKeyboard", payload),
         other => return Err(format!("未知 Android 原生方法：{other}")),
     };
     result.map_err(|err| err.to_string())

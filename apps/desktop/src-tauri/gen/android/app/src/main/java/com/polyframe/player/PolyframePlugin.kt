@@ -2,10 +2,13 @@ package com.polyframe.player
 
 import android.app.Activity
 import android.app.PictureInPictureParams
+import android.app.UiModeManager
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.media.MediaMetadata
 import android.media.session.MediaSession
@@ -20,6 +23,7 @@ import android.util.Rational
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -549,7 +553,45 @@ class PolyframePlugin(private val activity: Activity) : Plugin(activity) {
         trigger("remote", JSObject().put("action", action))
     }
 
+    /** P76：电视/投影遥控器按键转发给 JS 空间导航（MainActivity.dispatchKeyEvent 调用） */
+    fun dispatchRemoteKey(key: String, repeat: Int) {
+        val wv = webView ?: return
+        val script =
+            "window.dispatchEvent(new CustomEvent('pf-remote',{detail:{key:'$key',repeat:$repeat}}))"
+        ui { wv.evaluateJavascript(script, null) }
+    }
+
     // ---- 暴露给 JS 的命令 ----
+
+    @Command
+    fun tvInfo(invoke: Invoke) {
+        val pm = activity.packageManager
+        val uiMode = (activity.getSystemService(Context.UI_MODE_SERVICE) as UiModeManager).currentModeType
+        val hasTouch = pm.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+        val tv = uiMode == Configuration.UI_MODE_TYPE_TELEVISION || !hasTouch
+        val wvPkg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WebView.getCurrentWebViewPackage() else null
+        val info = JSObject()
+        info.put("tv", tv)
+        info.put("hasTouch", hasTouch)
+        info.put("sdkInt", Build.VERSION.SDK_INT)
+        info.put("model", Build.MODEL ?: "")
+        info.put("abi", Build.SUPPORTED_ABIS.joinToString(","))
+        info.put("webview", wvPkg?.versionName ?: "")
+        invoke.resolve(info)
+    }
+
+    @Command
+    fun showKeyboard(invoke: Invoke) {
+        ui {
+            val wv = webView
+            if (wv != null) {
+                wv.requestFocus()
+                val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.showSoftInput(wv, InputMethodManager.SHOW_IMPLICIT)
+            }
+            invoke.resolve()
+        }
+    }
 
     @Command
     fun playerAttach(invoke: Invoke) {

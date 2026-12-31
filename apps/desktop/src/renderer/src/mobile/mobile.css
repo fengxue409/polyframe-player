@@ -20,7 +20,8 @@ body {
 /* 播放页：整页透明，让 WebView 下方原生 SurfaceView 透出来 */
 html[data-route='player'],
 html[data-route='player'] body,
-html[data-route='player'] #app {
+html[data-route='player'] #app,
+html[data-route='player'] .mobile-app {
   background: transparent !important;
 }
 
@@ -204,8 +205,10 @@ html[data-route='player'] #app {
   background: #000;
 }
 
+/* 横屏/电视/投影仪：WebView 必须保持透明，ExoPlayer 原生画面在 WebView 下层；
+   hls.js 兜底时由 .m-player-stage.is-hls 自己铺黑底 */
 .m-player.is-landscape {
-  background: #000;
+  background: transparent;
 }
 
 .m-player.is-landscape .m-player-stage {

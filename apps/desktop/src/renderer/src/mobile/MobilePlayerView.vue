@@ -771,6 +771,52 @@ function onPipEvent(ev: Event): void {
 }
 
 let pipListener: ((ev: Event) => void) | null = null
+let tvKeyListener: ((ev: Event) => void) | null = null
+let tvBackListener: ((ev: Event) => void) | null = null
+
+/** P76：遥控器按键（非控制条聚焦态）——左右快进快退、OK 播放/暂停、上下唤出控制条 */
+function onTvKey(ev: Event): void {
+  const key = (ev as CustomEvent<{ key?: string }>).detail?.key
+  if (!key) return
+  if (key === 'left' || key === 'right') {
+    void commitSeek(currentTimeNow() + (key === 'left' ? -10 : 10))
+    return
+  }
+  if (key === 'ok' || key === 'playpause') {
+    void togglePlay()
+    return
+  }
+  if (key === 'play') {
+    if (pausedNow.value) void togglePlay()
+    return
+  }
+  if (key === 'pause') {
+    if (!pausedNow.value) void togglePlay()
+    return
+  }
+  if (key === 'next') {
+    void onNext()
+    return
+  }
+  if (key === 'prev') {
+    void onPrev()
+    return
+  }
+  if (key === 'up' || key === 'down') {
+    showControls()
+    void nextTick(() => {
+      const root = document.querySelector('.m-player-controls')
+      root?.querySelector<HTMLElement>('.m-big-btn')?.focus()
+    })
+  }
+}
+
+/** 返回键：优先收起播放页内的选集/片源等弹层 */
+function onTvBack(ev: Event): void {
+  if (!sheet.value) return
+  sheet.value = null
+  ev.preventDefault()
+}
 
 onMounted(() => {
   document.documentElement.dataset.route = 'player'
@@ -784,6 +830,10 @@ onMounted(() => {
   }
   pipListener = onPipEvent
   window.addEventListener('pf-pip', pipListener)
+  tvKeyListener = onTvKey
+  window.addEventListener('pf-tv-key', tvKeyListener)
+  tvBackListener = onTvBack
+  window.addEventListener('pf-back-request', tvBackListener)
   void nextTick(() => {
     scheduleRect()
     if (isExo.value) void syncRectNow()
@@ -798,6 +848,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('orientationchange', onWindowResize)
   if (pipListener) window.removeEventListener('pf-pip', pipListener)
+  if (tvKeyListener) window.removeEventListener('pf-tv-key', tvKeyListener)
+  if (tvBackListener) window.removeEventListener('pf-back-request', tvBackListener)
   stageRo?.disconnect()
   stageRo = null
   if (rectRaf) cancelAnimationFrame(rectRaf)

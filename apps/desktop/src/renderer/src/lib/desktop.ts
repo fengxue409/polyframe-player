@@ -9,6 +9,7 @@ import type {
   ExoState,
   ChannelProbe,
   ReleaseInfo,
+  TvInfo,
   UpdateState
 } from '../types'
 
@@ -181,7 +182,10 @@ export function connectDesktop(): void {
       installApk: (path: string) => native('installApk', { path }),
       openParseOverlay: (url: string) => command('parse-open', { url }),
       onParseFound: (cb: (payload: { url: string }) => void) =>
-        subscribeNative<{ url: string }>('parseUrl', cb)
+        subscribeNative<{ url: string }>('parseUrl', cb),
+      // ---- P76 电视 / 投影仪 ----
+      tvInfo: () => native<TvInfo>('tvInfo'),
+      showKeyboard: () => native<void>('showKeyboard')
     }
     return
   }

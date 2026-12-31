@@ -58,6 +58,16 @@ export interface AndroidRemoteAction {
   value?: number
 }
 
+/** P76：电视/投影仪设备信息（Kotlin tvInfo） */
+export interface TvInfo {
+  tv: boolean
+  hasTouch: boolean
+  sdkInt: number
+  model: string
+  abi: string
+  webview: string
+}
+
 /** 桌面 / Android 桥接 API。浏览器预览模式下不存在。 */
 declare global {
   interface Window {
@@ -150,6 +160,10 @@ declare global {
       openParseOverlay?(url: string): Promise<{ ok: boolean }>
       /** P3 解析页覆盖层捕获到媒体地址 */
       onParseFound?(cb: (payload: { url: string }) => void): () => void
+      /** P76 电视/投影仪设备信息 */
+      tvInfo?(): Promise<TvInfo>
+      /** P76 电视/投影仪：唤起系统输入法（遥控器选中输入框时） */
+      showKeyboard?(): Promise<void>
     }
   }
 }
