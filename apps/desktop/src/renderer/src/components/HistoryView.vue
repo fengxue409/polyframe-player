@@ -299,7 +299,7 @@ onMounted(() => {
               </div>
               <span class="thumb-fade" aria-hidden="true"></span>
               <span v-if="it.episodeName" class="ep-tag">{{ it.episodeName }}</span>
-              <button class="thumb-del" title="从历史中删除" @click.stop="onRemove(it)">×</button>
+              <button class="thumb-del" data-tv-skip="1" title="从历史中删除" @click.stop="onRemove(it)">×</button>
               <span class="play-btn" aria-hidden="true">▶</span>
               <span class="resume-hint" aria-hidden="true">继续播放</span>
               <div v-if="it.durationSec > 0" class="pbar">

@@ -53,7 +53,7 @@ impl Default for Config {
     }
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Release {
     tag_name: String,
@@ -66,7 +66,7 @@ struct Release {
     assets: Vec<Asset>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Asset {
     name: String,
     size: u64,
@@ -81,6 +81,19 @@ struct Package {
     name: String,
     digest: String,
     repo: String,
+}
+
+/// 已下载并校验完成、等待重启生效的升级包元数据（跨启动保留，下次打开自动应用）
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Pending {
+    tag: String,
+    name: String,
+    file: String,
+    digest: String,
+    repo: String,
+    size: u64,
+    release: Release,
 }
 
 struct State {
@@ -105,6 +118,7 @@ pub struct Updater {
     target: Option<PathBuf>,
     dir: PathBuf,
     config_path: PathBuf,
+    pending_path: PathBuf,
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -226,15 +240,42 @@ impl Updater {
                 message.chars().take(500).collect::<String>()
             ))
         });
+        let version = app.package_info().version.clone();
+        let dir = root.join("updates");
+        let pending_path = dir.join("pending.json");
+        // 上次已下载并校验完成、但用户选择稍后：恢复为就绪态，启动后自动应用更新
+        let restored = if failure.is_none() && form != "dev" {
+            Self::read_pending(&dir, &pending_path, &version)
+        } else {
+            None
+        };
+        if failure.is_some() {
+            // 上次安装失败：不再自动重试，避免每次启动循环失败
+            let _ = std::fs::remove_file(&pending_path);
+        }
+        let (package, latest, phase) = match restored {
+            Some(pending) => (
+                Some(Package {
+                    path: dir.join(&pending.file),
+                    tag: pending.tag,
+                    name: pending.name,
+                    digest: pending.digest,
+                    repo: pending.repo,
+                }),
+                Some(pending.release),
+                "restart-required",
+            ),
+            None => (None, None, if failure.is_some() { "error" } else { "idle" }),
+        };
         Self {
             data: Mutex::new(State {
                 config,
-                phase: if failure.is_some() { "error" } else { "idle" },
+                phase,
                 error: failure.unwrap_or_default(),
-                latest: None,
+                latest,
                 history: vec![],
                 progress: None,
-                package: None,
+                package,
                 channel: String::new(),
             }),
             operation: AsyncMutex::new(()),
@@ -247,12 +288,56 @@ impl Updater {
                 .read_timeout(Duration::from_secs(45))
                 .build()
                 .expect("update HTTP client"),
-            version: app.package_info().version.clone(),
+            version,
             form,
             target,
-            dir: root.join("updates"),
+            dir,
             config_path,
+            pending_path,
         }
+    }
+
+    fn read_pending(dir: &Path, pending_path: &Path, current: &Version) -> Option<Pending> {
+        let bytes = std::fs::read(pending_path).ok()?;
+        let pending: Pending = match serde_json::from_slice(&bytes) {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = std::fs::remove_file(pending_path);
+                return None;
+            }
+        };
+        let path = dir.join(&pending.file);
+        let valid = version(&pending.tag).is_some_and(|v| v > current.clone())
+            && digest(&pending.digest).is_some()
+            && std::fs::metadata(&path).is_ok_and(|m| pending.size == 0 || m.len() == pending.size);
+        if !valid {
+            let _ = std::fs::remove_file(pending_path);
+            return None;
+        }
+        Some(pending)
+    }
+
+    fn save_pending(&self, pending: &Pending) {
+        if std::fs::create_dir_all(&self.dir).is_err() {
+            return;
+        }
+        let temp = suffix(&self.pending_path, ".tmp");
+        let Ok(bytes) = serde_json::to_vec_pretty(pending) else {
+            return;
+        };
+        if std::fs::write(&temp, bytes).is_ok() {
+            let _ = std::fs::rename(&temp, &self.pending_path);
+        }
+    }
+
+    fn clear_pending(&self) {
+        let _ = std::fs::remove_file(&self.pending_path);
+    }
+
+    /// 启动时检测到上次已就绪的升级包：由壳层自动应用更新，实现「暂不重启，下次打开自动生效」
+    pub fn should_auto_install(&self) -> bool {
+        let state = self.state();
+        state.phase == "restart-required" && state.package.is_some()
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -342,6 +427,7 @@ impl Updater {
         }
         if source_changed {
             config.last_good_channel.clear();
+            self.clear_pending();
         }
         self.save_config(&config)?;
         state.config = config;
@@ -640,6 +726,19 @@ impl Updater {
                 return Err(last);
             }
         }
+        let pending = Pending {
+            tag: release.tag_name.clone(),
+            name: asset.name.clone(),
+            file: file
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            digest: expected.clone(),
+            repo: config.repo.clone(),
+            size: asset.size,
+            release: release.clone(),
+        };
+        self.save_pending(&pending);
         self.change(app, |data| {
             data.package = Some(Package {
                 path: file,
@@ -875,6 +974,10 @@ impl Updater {
         let Ok(_lock) = self.operation.try_lock() else {
             return self.snapshot();
         };
+        if restore {
+            // 回退上一版时清掉待生效升级包，避免下次启动又自动升级回去
+            self.clear_pending();
+        }
         self.phase(app, "applying", String::new());
         if let Err(err) = self.launch_helper(app, restore).await {
             self.phase(app, "error", format!("无法重启安装：{err}"));

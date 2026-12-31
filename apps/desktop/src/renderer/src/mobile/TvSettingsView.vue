@@ -2246,6 +2246,7 @@ onBeforeUnmount(() => {
       <div class="tv-dialog" role="dialog" aria-modal="true" :aria-label="choice.title">
         <h3>{{ choice.title }}</h3>
         <p v-if="choice.desc" class="tv-dialog-desc">{{ choice.desc }}</p>
+        <p class="tv-dialog-tip">方向键选择 · OK 确认 · 返回键取消</p>
         <div class="tv-choice-list">
           <button
             v-for="opt in choice.options"
@@ -2271,6 +2272,7 @@ onBeforeUnmount(() => {
       <div class="tv-dialog is-wide" role="dialog" aria-modal="true" :aria-label="formDlg.title">
         <h3>{{ formDlg.title }}</h3>
         <p v-if="formDlg.desc" class="tv-dialog-desc">{{ formDlg.desc }}</p>
+        <p class="tv-dialog-tip">按 OK 唤起输入法 · 方向键下移选择按钮 · 返回键取消</p>
         <div class="tv-form">
           <label v-for="f in formDlg.fields" :key="f.key" class="tv-field">
             <span>{{ f.label }}</span>

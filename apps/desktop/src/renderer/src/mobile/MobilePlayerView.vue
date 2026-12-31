@@ -7,6 +7,7 @@
  * - 弹幕层 DanmakuLayer 复用，exo 下由状态泵时钟驱动
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import type { DanmakuSettings } from '@polyframe/shared'
 import { usePlayerStore } from '../stores/player'
 import { useCatalogStore } from '../stores/catalog'
 import { useHistoryStore } from '../stores/history'
@@ -54,6 +55,8 @@ const switching = ref(false)
 const actionError = ref('')
 const seekFlash = ref('')
 let seekFlashTimer: number | null = null
+const tvHint = ref('')
+let tvHintTimer: number | null = null
 
 const ctx = computed(() => catalog.playCtx)
 const queue = computed(() => catalog.queue)
@@ -104,6 +107,15 @@ const bufferingNow = computed(() => {
 
 const errorText = computed(() => store.playerError || actionError.value || exo.value?.error || '')
 
+// 电视/投影仪：出错时把焦点落到错误面板的「重试」上，避免遥控器无处可点
+watch(errorText, (msg) => {
+  if (!msg || document.documentElement.dataset.tv !== '1' || sheet.value) return
+  void nextTick(() => {
+    const btn = document.querySelector<HTMLElement>('.m-player-error button')
+    btn?.focus({ preventScroll: true })
+  })
+})
+
 function fmtDur(sec: number): string {
   const s = Math.max(0, Math.floor(sec || 0))
   const h = Math.floor(s / 3600)
@@ -117,6 +129,11 @@ function flashSeek(text: string): void {
   seekFlash.value = text
   if (seekFlashTimer) window.clearTimeout(seekFlashTimer)
   seekFlashTimer = window.setTimeout(() => (seekFlash.value = ''), 900)
+}
+
+function seekBy(delta: number): void {
+  flashSeek(`${delta > 0 ? '快进' : '快退'} ${Math.abs(delta)} 秒`)
+  void commitSeek(currentTimeNow() + delta)
 }
 
 // ---- 进度上报与历史 ----
@@ -752,6 +769,20 @@ const dmInput = ref('')
 const dmMode = ref<'scroll' | 'top' | 'bottom'>('scroll')
 const dmColor = ref('#FFFFFF')
 const dmSending = ref(false)
+const dmQuick = ref(false)
+
+watch(sheet, (s) => {
+  if (s !== 'danmaku') dmQuick.value = false
+})
+
+function setDmNum(key: 'opacity' | 'fontScale' | 'speed' | 'density', ev: Event): void {
+  const v = Number((ev.target as HTMLInputElement).value)
+  if (Number.isFinite(v)) void dm.saveSettings({ [key]: v } as Partial<DanmakuSettings>)
+}
+
+function toggleDmField(key: 'showSendBar' | 'blockScroll' | 'blockTop' | 'blockBottom'): void {
+  void dm.saveSettings({ [key]: !dm.settings[key] } as Partial<DanmakuSettings>)
+}
 
 async function onSendDanmaku(): Promise<void> {
   const text = dmInput.value.trim()
@@ -789,7 +820,8 @@ function onTvKey(ev: Event): void {
   const key = (ev as CustomEvent<{ key?: string }>).detail?.key
   if (!key) return
   if (key === 'left' || key === 'right') {
-    void commitSeek(currentTimeNow() + (key === 'left' ? -10 : 10))
+    tvHint.value = ''
+    seekBy(key === 'left' ? -10 : 10)
     return
   }
   if (key === 'ok' || key === 'playpause') {
@@ -813,6 +845,7 @@ function onTvKey(ev: Event): void {
     return
   }
   if (key === 'up' || key === 'down') {
+    tvHint.value = ''
     showControls()
     void nextTick(() => {
       const root = document.querySelector('.m-player-controls')
@@ -821,11 +854,24 @@ function onTvKey(ev: Event): void {
   }
 }
 
-/** 返回键：优先收起播放页内的选集/片源等弹层 */
+/** 返回键：先收起选集/片源弹层，再收起控制条，最后才退出播放 */
 function onTvBack(ev: Event): void {
-  if (!sheet.value) return
-  sheet.value = null
-  ev.preventDefault()
+  if (sheet.value) {
+    sheet.value = null
+    ev.preventDefault()
+    return
+  }
+  if (document.documentElement.dataset.tv !== '1') return
+  const active = document.activeElement as HTMLElement | null
+  if (controlsVisible.value || (active && active.closest('.m-player-controls'))) {
+    controlsVisible.value = false
+    if (controlsTimer) {
+      window.clearTimeout(controlsTimer)
+      controlsTimer = null
+    }
+    if (active && active.closest('.m-player-controls')) active.blur()
+    ev.preventDefault()
+  }
 }
 
 onMounted(() => {
@@ -851,6 +897,10 @@ onMounted(() => {
   if (store.engine === 'exo') void syncRectNow()
   showControls()
   landscape.value = window.innerWidth > window.innerHeight
+  if (document.documentElement.dataset.tv === '1') {
+    tvHint.value = '左右键快进 / 快退 10 秒 · OK 播放 / 暂停 · 上下键呼出控制条'
+    tvHintTimer = window.setTimeout(() => (tvHint.value = ''), 4500)
+  }
 })
 
 onBeforeUnmount(() => {
@@ -866,6 +916,7 @@ onBeforeUnmount(() => {
   if (controlsTimer) window.clearTimeout(controlsTimer)
   if (tapTimer) window.clearTimeout(tapTimer)
   if (seekFlashTimer) window.clearTimeout(seekFlashTimer)
+  if (tvHintTimer) window.clearTimeout(tvHintTimer)
   flushProgress()
   store.stop()
   void detachSurface()
@@ -906,6 +957,20 @@ onBeforeUnmount(() => {
         <span>{{ switching ? '正在切换…' : '缓冲中…' }}</span>
       </div>
       <div v-else-if="seekFlash" class="m-stage-hint">{{ seekFlash }}</div>
+      <div v-else-if="tvHint" class="m-stage-hint is-tv-hint">{{ tvHint }}</div>
+
+      <!-- 出错面板：横屏/电视下 .m-player-body 被隐藏，错误与重试必须在舞台上可见 -->
+      <div v-if="errorText" class="m-player-error" role="alert">
+        <strong>播放遇到问题</strong>
+        <p>{{ errorText }}</p>
+        <div class="m-player-error-ops">
+          <button class="btn sm primary" data-tv-autofocus="1" @click="startPlayback(currentTimeNow())">重试</button>
+          <button class="btn sm ghost" @click="switchEngineAndResume(isExo ? 'hls' : 'exo')">
+            {{ isExo ? '改用 hls.js' : '改用 ExoPlayer' }}
+          </button>
+          <button class="btn sm ghost" @click="emit('back')">返回</button>
+        </div>
+      </div>
 
       <!-- 覆盖控制层 -->
       <div class="m-player-controls" :class="{ 'hidden-ui': !controlsVisible || sheet }">
@@ -928,6 +993,13 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="m-stage-center">
+          <button class="m-side-btn m-skip-btn" aria-label="快退 10 秒" title="快退 10 秒" @click="seekBy(-10)">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 10a8 8 0 1 1 2 8" />
+              <path d="M4 4v6h6" />
+              <text x="12" y="15" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" stroke="none">10</text>
+            </svg>
+          </button>
           <button class="m-side-btn" :disabled="!catalog.prevEpisode || switching" aria-label="上一集" @click="onPrev">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
               <path d="M7 6h2v12H7zM19 6v12l-9-6z" />
@@ -944,6 +1016,13 @@ onBeforeUnmount(() => {
           <button class="m-side-btn" :disabled="!catalog.nextEpisode || switching" aria-label="下一集" @click="onNext">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
               <path d="M15 6h2v12h-2zM5 6v12l9-6z" />
+            </svg>
+          </button>
+          <button class="m-side-btn m-skip-btn" aria-label="快进 10 秒" title="快进 10 秒" @click="seekBy(10)">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20 10a8 8 0 1 0-2 8" />
+              <path d="M20 4v6h-6" />
+              <text x="12" y="15" text-anchor="middle" font-size="7.5" font-weight="700" fill="currentColor" stroke="none">10</text>
             </svg>
           </button>
         </div>
@@ -1092,6 +1171,7 @@ onBeforeUnmount(() => {
               v-for="(ep, i) in episodes"
               :key="ep.url"
               :class="{ active: i === queueIndex }"
+              :data-tv-autofocus="i === queueIndex ? '1' : undefined"
               :disabled="switching"
               @click="pickEpisode(i)"
             >
@@ -1113,6 +1193,7 @@ onBeforeUnmount(() => {
                 v-for="(g, gi) in groups"
                 :key="g.from || gi"
                 :class="{ active: gi === groupIndex }"
+                :data-tv-autofocus="gi === groupIndex ? '1' : undefined"
                 :disabled="switching"
                 @click="pickGroup(gi)"
               >
@@ -1127,6 +1208,7 @@ onBeforeUnmount(() => {
                 v-for="(src, si) in sources"
                 :key="`${src.api}|${src.vodId}`"
                 :class="{ active: si === (ctx?.sourceIndex ?? 0) }"
+                :data-tv-autofocus="si === (ctx?.sourceIndex ?? 0) ? '1' : undefined"
                 :disabled="switching"
                 @click="pickSource(si)"
               >
@@ -1146,13 +1228,14 @@ onBeforeUnmount(() => {
             <template v-if="videoTracks.length">
               <h4 style="margin: 6px 0 8px">清晰度</h4>
               <div class="m-sheet-list">
-                <button class="auto" :class="{ active: !videoTracks.some((t) => t.selected) }" @click="selectTrack('video', 'auto')">
+                <button class="auto" :class="{ active: !videoTracks.some((t) => t.selected) }" :data-tv-autofocus="!videoTracks.some((t) => t.selected) ? '1' : undefined" @click="selectTrack('video', 'auto')">
                   自动
                 </button>
                 <button
                   v-for="t in videoTracks"
                   :key="t.id"
                   :class="{ active: t.selected }"
+                  :data-tv-autofocus="t.selected ? '1' : undefined"
                   @click="selectTrack('video', t.id)"
                 >
                   {{ t.label }}
@@ -1162,13 +1245,14 @@ onBeforeUnmount(() => {
             <template v-if="audioTracks.length">
               <h4 style="margin: 12px 0 8px">音轨</h4>
               <div class="m-sheet-list">
-                <button class="auto" :class="{ active: !audioTracks.some((t) => t.selected) }" @click="selectTrack('audio', 'auto')">
+                <button class="auto" :class="{ active: !audioTracks.some((t) => t.selected) }" :data-tv-autofocus="!audioTracks.some((t) => t.selected) ? '1' : undefined" @click="selectTrack('audio', 'auto')">
                   自动
                 </button>
                 <button
                   v-for="t in audioTracks"
                   :key="t.id"
                   :class="{ active: t.selected }"
+                  :data-tv-autofocus="t.selected ? '1' : undefined"
                   @click="selectTrack('audio', t.id)"
                 >
                   {{ t.label }}
@@ -1178,13 +1262,14 @@ onBeforeUnmount(() => {
             <template v-if="textTracks.length">
               <h4 style="margin: 12px 0 8px">字幕</h4>
               <div class="m-sheet-list">
-                <button class="auto" :class="{ active: !textTracks.some((t) => t.selected) }" @click="selectTrack('text', 'auto')">
+                <button class="auto" :class="{ active: !textTracks.some((t) => t.selected) }" :data-tv-autofocus="!textTracks.some((t) => t.selected) ? '1' : undefined" @click="selectTrack('text', 'auto')">
                   关闭
                 </button>
                 <button
                   v-for="t in textTracks"
                   :key="t.id"
                   :class="{ active: t.selected }"
+                  :data-tv-autofocus="t.selected ? '1' : undefined"
                   @click="selectTrack('text', t.id)"
                 >
                   {{ t.label }}
@@ -1208,6 +1293,7 @@ onBeforeUnmount(() => {
               v-for="r in RATES"
               :key="r"
               :class="{ active: Math.abs(store.playbackRate - r) < 0.01 }"
+              :data-tv-autofocus="Math.abs(store.playbackRate - r) < 0.01 ? '1' : undefined"
               @click="pickRate(r)"
             >
               {{ r }}x
@@ -1221,11 +1307,47 @@ onBeforeUnmount(() => {
             <button class="btn xs ghost" @click="sheet = null">关闭</button>
           </div>
           <div class="m-sheet-row" style="margin-top: 0">
-            <button class="btn sm" :class="{ primary: dmActive() }" @click="toggleDanmaku">
+            <button class="btn sm" :class="{ primary: dmActive() }" data-tv-autofocus="1" @click="toggleDanmaku">
               {{ dmActive() ? '弹幕已开启' : '弹幕已关闭' }}
             </button>
             <button class="btn sm ghost" @click="openDmPicker">弹幕源</button>
-            <button class="btn sm ghost" @click="store.go('settings')">弹幕设置</button>
+            <button class="btn sm ghost" @click="dmQuick = !dmQuick">{{ dmQuick ? '收起设置' : '弹幕设置' }}</button>
+          </div>
+          <div v-if="dmQuick" class="m-dm-quick">
+            <label class="m-dm-quick-row">
+              <span>不透明度</span>
+              <input type="range" min="0.1" max="1" step="0.05" data-tv-step="0.05" :value="dm.settings.opacity" @change="setDmNum('opacity', $event)" />
+              <b>{{ Math.round(dm.settings.opacity * 100) }}%</b>
+            </label>
+            <label class="m-dm-quick-row">
+              <span>字号</span>
+              <input type="range" min="0.6" max="1.8" step="0.05" data-tv-step="0.05" :value="dm.settings.fontScale" @change="setDmNum('fontScale', $event)" />
+              <b>{{ dm.settings.fontScale.toFixed(2) }}×</b>
+            </label>
+            <label class="m-dm-quick-row">
+              <span>滚动时长</span>
+              <input type="range" min="0.5" max="1.5" step="0.05" data-tv-step="0.05" :value="dm.settings.speed" @change="setDmNum('speed', $event)" />
+              <b>{{ (8 * dm.settings.speed).toFixed(1) }}s</b>
+            </label>
+            <label class="m-dm-quick-row">
+              <span>同屏密度</span>
+              <input type="range" min="0.1" max="1" step="0.05" data-tv-step="0.05" :value="dm.settings.density" @change="setDmNum('density', $event)" />
+              <b>{{ Math.round(dm.settings.density * 100) }}%</b>
+            </label>
+            <div class="m-dm-quick-chips">
+              <button class="chip" :class="{ active: dm.settings.showSendBar }" @click="toggleDmField('showSendBar')">
+                发送栏{{ dm.settings.showSendBar ? '开' : '关' }}
+              </button>
+              <button class="chip" :class="{ active: dm.settings.blockScroll }" @click="toggleDmField('blockScroll')">
+                {{ dm.settings.blockScroll ? '已屏蔽滚动' : '屏蔽滚动' }}
+              </button>
+              <button class="chip" :class="{ active: dm.settings.blockTop }" @click="toggleDmField('blockTop')">
+                {{ dm.settings.blockTop ? '已屏蔽顶部' : '屏蔽顶部' }}
+              </button>
+              <button class="chip" :class="{ active: dm.settings.blockBottom }" @click="toggleDmField('blockBottom')">
+                {{ dm.settings.blockBottom ? '已屏蔽底部' : '屏蔽底部' }}
+              </button>
+            </div>
           </div>
           <div class="m-sheet-row">
             <input v-model="dmInput" placeholder="发一条弹幕…" maxlength="100" @keyup.enter="onSendDanmaku" />

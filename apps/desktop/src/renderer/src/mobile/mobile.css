@@ -333,6 +333,52 @@ html[data-route='player'] .mobile-app {
   background: rgb(0 0 0 / 0.5);
   border: none;
 }
+/* 快进/快退 10 秒：默认手机端不显示，电视/投影仪在 tv.css 中启用 */
+.mobile-app button.m-skip-btn {
+  display: none;
+}
+
+/* 播放出错面板：横屏/电视下信息区被隐藏，错误与重试必须显示在舞台上 */
+.m-player-error {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 6;
+  width: min(520px, calc(100% - 32px));
+  padding: 18px 20px;
+  border-radius: 16px;
+  border: 1px solid rgb(255 255 255 / 0.16);
+  background: rgb(10 12 16 / 0.88);
+  color: #fff;
+  text-align: center;
+  box-shadow: 0 22px 60px -20px rgb(0 0 0 / 0.9);
+  backdrop-filter: blur(12px);
+}
+.m-player-error strong {
+  display: block;
+  font-size: 16px;
+  font-weight: 700;
+}
+.m-player-error p {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: rgb(255 255 255 / 0.78);
+  overflow-wrap: anywhere;
+}
+.m-player-error-ops {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 14px;
+}
+.m-player-error-ops .btn {
+  min-height: 42px;
+  padding: 0 18px;
+  border-radius: 999px;
+}
 
 .m-stage-bottom {
   display: flex;
@@ -547,6 +593,53 @@ html[data-route='player'] .mobile-app {
 }
 .m-sheet-row input {
   flex: 1;
+}
+
+.m-dm-quick {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel-2) 72%, transparent);
+}
+.m-dm-quick-row {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr) 52px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+.m-dm-quick-row input[type='range'] {
+  width: 100%;
+  height: 28px;
+  accent-color: var(--accent);
+}
+.m-dm-quick-row b {
+  text-align: right;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.m-dm-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+.m-dm-quick-chips .chip {
+  min-height: 34px;
+  padding: 0 12px;
+  font-size: 12px;
+}
+.m-dm-quick-chips .chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-ink);
 }
 
 .m-dm-status {

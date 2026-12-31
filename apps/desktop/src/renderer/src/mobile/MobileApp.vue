@@ -28,6 +28,7 @@ import MobilePlayerView from './MobilePlayerView.vue'
 import MobileMeView from './MobileMeView.vue'
 import TvSettingsView from './TvSettingsView.vue'
 import { tvState } from './tv-nav'
+import appIcon from '../assets/icon.png'
 
 const store = usePlayerStore()
 const isTv = tvState
@@ -173,6 +174,13 @@ async function handleBack(): Promise<void> {
   void exit(0).catch(() => {})
 }
 
+// 浏览器预览自测入口：模拟 Android 系统返回键（仅开发模式 ?uitest 可用）
+if (import.meta.env.DEV && location.search.includes('uitest')) {
+  ;(window as unknown as Record<string, unknown>).__pfBack = () => {
+    void handleBack()
+  }
+}
+
 // 后台下载保活：有任务下载时启动前台服务 + 常驻通知
 let lastKeepAlive = ''
 let keepAliveTimer: ReturnType<typeof setTimeout> | null = null
@@ -292,6 +300,10 @@ onBeforeUnmount(() => {
       <MobilePlayerView v-if="store.route === 'player'" @back="handleBack" />
 
       <nav v-if="store.route !== 'player'" class="m-nav" aria-label="主导航">
+        <div v-if="isTv" class="m-nav-brand" aria-hidden="true">
+          <img :src="appIcon" alt="" />
+          <span>聚影</span>
+        </div>
         <button :class="{ active: activeTab === 'home' }" :aria-current="activeTab === 'home' ? 'page' : undefined" @click="pickTab('home')">
           <span class="m-nav-ico">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -325,6 +337,10 @@ onBeforeUnmount(() => {
           </span>
           <span class="m-nav-label">我的</span>
         </button>
+        <div v-if="isTv" class="m-nav-tips" aria-hidden="true">
+          <span><b>OK</b> 确认</span>
+          <span><b>返回</b> 返回</span>
+        </div>
       </nav>
 
       <CatalogDetailModal @toast="onDetailToast" />

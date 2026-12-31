@@ -496,6 +496,14 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         tauri::async_runtime::spawn(async move {
             handle.state::<update::Updater>().auto_check(&handle).await;
         });
+        // 上次已下载就绪但用户选择稍后：本次打开自动应用更新（重启生效）
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            if handle.state::<update::Updater>().should_auto_install() {
+                handle.state::<update::Updater>().install(&handle, false).await;
+            }
+        });
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_secs(3)).await;
             if !main.is_visible().unwrap_or(false) && !main.is_minimized().unwrap_or(false) {
@@ -522,6 +530,20 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 .state::<android_update::AndroidUpdate>()
                 .auto_check(&update_handle)
                 .await;
+        });
+        // 上次已下载就绪但用户选择稍后：本次打开自动调起系统安装
+        let update_handle = app.handle().clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            if update_handle
+                .state::<android_update::AndroidUpdate>()
+                .should_auto_install()
+            {
+                update_handle
+                    .state::<android_update::AndroidUpdate>()
+                    .install(&update_handle)
+                    .await;
+            }
         });
         let handle = app.handle().clone();
         let data = root.clone();

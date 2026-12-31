@@ -1421,13 +1421,14 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <button class="car-btn prev" aria-label="上一张" @click="goSlide(slideIdx - 1, -1)">‹</button>
-      <button class="car-btn next" aria-label="下一张" @click="goSlide(slideIdx + 1, 1)">›</button>
+      <button class="car-btn prev" data-tv-skip="1" aria-label="上一张" @click="goSlide(slideIdx - 1, -1)">‹</button>
+      <button class="car-btn next" data-tv-skip="1" aria-label="下一张" @click="goSlide(slideIdx + 1, 1)">›</button>
       <div class="dots">
         <button
           v-for="(b, i) in banners"
           :key="b.key"
           class="dot"
+          data-tv-skip="1"
           :class="{ on: i === slideIdx }"
           :aria-label="`第 ${i + 1} 张`"
           @click="goSlide(i)"
@@ -1468,6 +1469,7 @@ onBeforeUnmount(() => {
             <button
               v-if="card.item.api && card.item.vodId"
               class="c-fav"
+              data-tv-skip="1"
               :class="{ on: isContinueFav(card), busy: continueFavBusy === card.item.key }"
               :title="isContinueFav(card) ? '取消收藏' : '收藏'"
               :aria-label="isContinueFav(card) ? `取消收藏 ${card.title}` : `收藏 ${card.title}`"
@@ -1602,6 +1604,7 @@ onBeforeUnmount(() => {
           <button
             v-if="v.raw || v.favId"
             class="p-fav"
+            data-tv-skip="1"
             :class="{ on: isFavCard(v), busy: favBusyKey === v.key }"
             :disabled="!!favBusyKey"
             :title="isFavCard(v) ? '取消收藏' : '收藏'"

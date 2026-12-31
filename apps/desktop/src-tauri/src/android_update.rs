@@ -32,7 +32,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: true,
-            auto_download: false,
+            auto_download: true,
             interval_hours: 6,
             repo: std::env::var("PF_UPDATE_REPO").unwrap_or_else(|_| DEFAULT_REPO.into()),
             extra_channels: vec![],
@@ -120,6 +120,17 @@ struct Pkg {
     verified_repo: Option<String>,
 }
 
+/// 已下载并校验完成、等待安装的 APK 元数据（跨启动保留，下次打开自动调起安装）
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Pending {
+    tag: String,
+    name: String,
+    file: String,
+    repo: String,
+    release: Value,
+}
+
 struct Inner {
     config: Config,
     phase: &'static str,
@@ -138,6 +149,7 @@ pub struct AndroidUpdate {
     current: String,
     dir: PathBuf,
     config_path: PathBuf,
+    pending_path: PathBuf,
     lock: tokio::sync::Mutex<()>,
     cancel: AtomicBool,
 }
@@ -214,15 +226,22 @@ impl AndroidUpdate {
         }
         let dir = cache_root.join("updates");
         let _ = std::fs::create_dir_all(&dir);
+        let pending_path = dir.join("pending.json");
+        let current = app.package_info().version.to_string();
+        // 上次已下载并校验完成、但用户选择稍后安装的包：恢复为就绪态，启动后自动调起安装
+        let (pkg, latest, phase) = match Self::read_pending(&dir, &pending_path, &current) {
+            Some((pkg, release)) => (Some(pkg), Some(release), "downloaded"),
+            None => (None, None, "idle"),
+        };
         Self {
             inner: Mutex::new(Inner {
                 config,
-                phase: "idle",
+                phase,
                 error: String::new(),
-                latest: None,
+                latest,
                 history: Vec::new(),
                 progress: None,
-                pkg: None,
+                pkg,
                 channel: String::new(),
                 release: None,
             }),
@@ -233,12 +252,63 @@ impl AndroidUpdate {
                 .user_agent(format!("PolyFrame-Player/{} (Android)", app.package_info().version))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
-            current: app.package_info().version.to_string(),
+            current,
             dir,
             config_path,
+            pending_path,
             lock: tokio::sync::Mutex::new(()),
             cancel: AtomicBool::new(false),
         }
+    }
+
+    fn read_pending(dir: &Path, pending_path: &Path, current: &str) -> Option<(Pkg, Value)> {
+        let bytes = std::fs::read(pending_path).ok()?;
+        let pending: Pending = match serde_json::from_slice(&bytes) {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = std::fs::remove_file(pending_path);
+                return None;
+            }
+        };
+        let path = dir.join(&pending.file);
+        let current_version =
+            semver::Version::parse(current).unwrap_or_else(|_| semver::Version::new(0, 0, 0));
+        let valid = path.is_file()
+            && parse_version(&pending.tag).is_some_and(|v| v > current_version)
+            && !pending.name.trim().is_empty();
+        if !valid {
+            let _ = std::fs::remove_file(pending_path);
+            return None;
+        }
+        Some((
+            Pkg {
+                path,
+                tag: pending.tag,
+                name: pending.name,
+                sha_verified: true,
+                verified_repo: Some(pending.repo),
+            },
+            pending.release,
+        ))
+    }
+
+    fn save_pending(&self, pending: &Pending) {
+        let temp = self.pending_path.with_extension("json.tmp");
+        if let Ok(bytes) = serde_json::to_vec_pretty(pending) {
+            if std::fs::write(&temp, bytes).is_ok() {
+                let _ = std::fs::rename(&temp, &self.pending_path);
+            }
+        }
+    }
+
+    fn clear_pending(&self) {
+        let _ = std::fs::remove_file(&self.pending_path);
+    }
+
+    /// 启动时检测到上次已就绪的安装包：由壳层自动调起安装，实现「暂不重启，下次打开自动生效」
+    pub fn should_auto_install(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.phase == "downloaded" && inner.pkg.as_ref().is_some_and(|p| p.path.is_file())
     }
 
     pub fn snapshot(&self) -> Value {
@@ -308,6 +378,7 @@ impl AndroidUpdate {
 
     pub fn configure(&self, app: &AppHandle, patch: &Value) -> Value {
         let mut inner = self.inner.lock().unwrap();
+        let mut source_changed = false;
         if let Some(v) = patch["enabled"].as_bool() {
             inner.config.enabled = v;
         }
@@ -323,6 +394,11 @@ impl AndroidUpdate {
                 let next = if repo.is_empty() { DEFAULT_REPO.to_string() } else { repo.to_string() };
                 if next != inner.config.repo {
                     inner.config.last_good_channel.clear();
+                    inner.pkg = None;
+                    inner.latest = None;
+                    inner.phase = "idle";
+                    inner.error.clear();
+                    source_changed = true;
                 }
                 inner.config.repo = next;
             }
@@ -342,6 +418,9 @@ impl AndroidUpdate {
         }
         let cfg = inner.config.clone();
         drop(inner);
+        if source_changed {
+            self.clear_pending();
+        }
         self.save_config_file(&cfg);
         self.emit(app);
         self.snapshot()
@@ -487,6 +566,17 @@ impl AndroidUpdate {
 
     pub async fn check(&self, app: &AppHandle) -> Value {
         let _guard = self.lock.lock().await;
+        // 已有更高版本的就绪包：保持 downloaded 状态，避免周期检查把它打回 available
+        {
+            let inner = self.inner.lock().unwrap();
+            if let Some(pkg) = &inner.pkg {
+                let current = semver::Version::parse(&self.current)
+                    .unwrap_or_else(|_| semver::Version::new(0, 0, 0));
+                if pkg.path.is_file() && parse_version(&pkg.tag).is_some_and(|v| v > current) {
+                    return self.snapshot_inner(&inner);
+                }
+            }
+        }
         let _ = self.set_phase("checking", None);
         self.emit(app);
         let repo = self.inner.lock().unwrap().config.repo.clone();
@@ -1014,19 +1104,30 @@ impl AndroidUpdate {
         match result {
             Ok(_) => {
                 self.cancel.store(false, Ordering::SeqCst);
+                let file_name = file_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 let mut inner = self.inner.lock().unwrap();
                 inner.pkg = Some(Pkg {
                     path: file_path,
                     tag: release.tag.clone(),
                     name: asset.name.clone(),
                     sha_verified: true,
-                    verified_repo: Some(repo),
+                    verified_repo: Some(repo.clone()),
                 });
                 inner.progress = None;
                 inner.phase = "downloaded";
                 inner.error.clear();
                 let snap = self.snapshot_inner(&inner);
                 drop(inner);
+                self.save_pending(&Pending {
+                    tag: release.tag.clone(),
+                    name: asset.name.clone(),
+                    file: file_name,
+                    repo,
+                    release: release.info(),
+                });
                 self.emit(app);
                 snap
             }

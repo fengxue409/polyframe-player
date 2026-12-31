@@ -59,6 +59,27 @@ const KEYCODE_MAP: Record<number, string> = {
 
 const FOCUS_CLASS = 'tv-focused'
 
+/** 被 overflow:hidden / clip 祖先裁掉的元素（如轮播里未显示的其它 slide）不算可聚焦 */
+function isClippedOut(el: HTMLElement): boolean {
+  const rect = el.getBoundingClientRect()
+  let parent = el.parentElement
+  while (parent && parent !== document.body && parent !== document.documentElement) {
+    // 应用外壳本身是 overflow:hidden，但内容区可滚动，不能把视口外的列表项当成被裁掉
+    if (parent.classList.contains('mobile-app')) break
+    const style = getComputedStyle(parent)
+    const clipX = style.overflowX === 'hidden' || style.overflowX === 'clip'
+    const clipY = style.overflowY === 'hidden' || style.overflowY === 'clip'
+    if (clipX || clipY) {
+      const pr = parent.getBoundingClientRect()
+      const visibleX = !clipX || (rect.right > pr.left + 1 && rect.left < pr.right - 1)
+      const visibleY = !clipY || (rect.bottom > pr.top + 1 && rect.top < pr.bottom - 1)
+      if (!visibleX || !visibleY) return true
+    }
+    parent = parent.parentElement
+  }
+  return false
+}
+
 function isVisible(el: HTMLElement): boolean {
   if (!el.isConnected) return false
   if (el.closest('[hidden]')) return false
@@ -75,6 +96,7 @@ function isVisible(el: HTMLElement): boolean {
   if (rect.width < 2 || rect.height < 2) return false
   const style = getComputedStyle(el)
   if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') return false
+  if (isClippedOut(el)) return false
   return true
 }
 
@@ -122,9 +144,10 @@ function focusInitial(root: ParentNode): void {
     return
   }
   if (root === document) {
-    const navBtn = list.find((el) => el.closest('.m-nav'))
-    if (navBtn) {
-      focusEl(navBtn)
+    const navBtns = list.filter((el) => el.closest('.m-nav'))
+    const activeNav = navBtns.find((el) => el.classList.contains('active'))
+    if (activeNav ?? navBtns[0]) {
+      focusEl(activeNav ?? navBtns[0])
       return
     }
   }
@@ -138,8 +161,8 @@ function overlapRatio(a1: number, a2: number, b1: number, b2: number): number {
   return minLen > 0 ? overlap / minLen : 0
 }
 
-function move(dir: Dir): void {
-  const root = scopeRoot()
+function move(dir: Dir, rootOverride?: HTMLElement): void {
+  const root = rootOverride ?? scopeRoot()
   const list = focusables(root)
   if (!list.length) return
   const active = document.activeElement as HTMLElement | null
@@ -167,22 +190,24 @@ function move(dir: Dir): void {
     if (dir === 'right') {
       if (ex <= cx + 4) continue
       primary = Math.max(0, r.left - cr.right)
-      cross = Math.abs(ey - cy)
+      // 水平移动用纵向区间距离，避免同一行里又高又宽的元素因中心点偏差被跳过
+      cross = Math.max(0, Math.max(cr.top, r.top) - Math.min(cr.bottom, r.bottom))
       align = overlapRatio(r.top, r.bottom, cr.top, cr.bottom)
     } else if (dir === 'left') {
       if (ex >= cx - 4) continue
       primary = Math.max(0, cr.left - r.right)
-      cross = Math.abs(ey - cy)
+      cross = Math.max(0, Math.max(cr.top, r.top) - Math.min(cr.bottom, r.bottom))
       align = overlapRatio(r.top, r.bottom, cr.top, cr.bottom)
     } else if (dir === 'down') {
       if (ey <= cy + 4) continue
       primary = Math.max(0, r.top - cr.bottom)
-      cross = Math.abs(ex - cx)
+      // 纵向移动用横向区间距离：整行滑块/输入框虽然中心很偏，只要在正下方就优先命中
+      cross = Math.max(0, Math.max(cr.left, r.left) - Math.min(cr.right, r.right))
       align = overlapRatio(r.left, r.right, cr.left, cr.right)
     } else {
       if (ey >= cy - 4) continue
       primary = Math.max(0, cr.top - r.bottom)
-      cross = Math.abs(ex - cx)
+      cross = Math.max(0, Math.max(cr.left, r.left) - Math.min(cr.right, r.right))
       align = overlapRatio(r.left, r.right, cr.left, cr.right)
     }
     const score = primary + cross * 2.2 - align * 160
@@ -303,6 +328,24 @@ function handleKey(key: string, repeat: number): void {
     (root === document || root.contains(active))
   if (activeOk && !active!.classList.contains(FOCUS_CLASS)) markFocused(active)
 
+  // 首页推荐位：焦点在推荐卡片上时，左右键直接切换轮播，而不是跳到其它控件
+  if (activeOk && (key === 'left' || key === 'right')) {
+    const hero = active!.closest<HTMLElement>('.hero')
+    if (hero && !active!.closest('.dots') && !active!.closest('.car-btn')) {
+      const arrow = hero.querySelector<HTMLElement>(key === 'left' ? '.car-btn.prev' : '.car-btn.next')
+      if (arrow) {
+        arrow.click()
+        focusHoldUntil = performance.now() + 520
+        window.setTimeout(() => {
+          const live = hero.querySelector<HTMLElement>('.slide-live')
+          const play = live?.parentElement?.querySelector<HTMLElement>('.slide-play')
+          if (play && isVisible(play)) focusEl(play)
+        }, 420)
+        return
+      }
+    }
+  }
+
   // 通用控件：左右键直接调整 range / select
   if (activeOk && (key === 'left' || key === 'right')) {
     if (active instanceof HTMLInputElement && active.type === 'range') {
@@ -322,7 +365,27 @@ function handleKey(key: string, repeat: number): void {
 
   const modalOpen = root !== document
 
+  // 设置页右侧面板内上下移动时限制在面板里，避免按到底部跳到左侧分类
+  if (!modalOpen && activeOk && (key === 'up' || key === 'down')) {
+    const panel = active!.closest<HTMLElement>('.tv-set-panel')
+    if (panel) {
+      move(key, panel)
+      return
+    }
+  }
+
   if (route === 'player' && !modalOpen) {
+    const errorPanel = activeOk ? active!.closest<HTMLElement>('.m-player-error') : null
+    if (errorPanel) {
+      if (key === 'up' || key === 'down' || key === 'left' || key === 'right') {
+        move(key, errorPanel)
+        return
+      }
+      if (key === 'ok') {
+        activate()
+        return
+      }
+    }
     const inControls = activeOk && !!active!.closest('.m-player-controls')
     if (inControls) {
       if (key === 'up' || key === 'down' || key === 'left' || key === 'right') {
@@ -365,8 +428,18 @@ function onKeyDown(ev: KeyboardEvent): void {
 
 // 弹层打开时记住原来的焦点，关闭后还原；弹层内容变化时把焦点收拢到弹层内
 let lastOutsideFocus: HTMLElement | null = null
+let lastPageFocus: HTMLElement | null = null
 let wasInMask = false
 let focusCheckTimer = 0
+let focusHoldUntil = 0
+
+function restorePageFocus(): boolean {
+  if (lastPageFocus && lastPageFocus.isConnected && isVisible(lastPageFocus)) {
+    focusEl(lastPageFocus)
+    return true
+  }
+  return false
+}
 
 function syncFocusScope(): void {
   const root = scopeRoot()
@@ -392,10 +465,14 @@ function syncFocusScope(): void {
       return
     }
     lastOutsideFocus = null
+    if (restorePageFocus()) return
+    focusInitial(document)
+    return
   }
   if (document.documentElement.dataset.route === 'player') return
   if (!active || active === document.body || !isVisible(active)) {
-    focusInitial(document)
+    // 页面内操作导致节点重建时，优先回到操作前的控件，避免每次都被拉回左侧导航
+    if (!restorePageFocus()) focusInitial(document)
     return
   }
   // Vue 更新 :class 时会重写 class 属性，把 tv-focused 擦掉；这里补回
@@ -404,10 +481,15 @@ function syncFocusScope(): void {
 
 function scheduleFocusCheck(): void {
   if (focusCheckTimer) return
+  const wait = focusHoldUntil > performance.now() ? Math.max(60, focusHoldUntil - performance.now()) : 60
   focusCheckTimer = window.setTimeout(() => {
     focusCheckTimer = 0
+    if (focusHoldUntil > performance.now()) {
+      scheduleFocusCheck()
+      return
+    }
     syncFocusScope()
-  }, 60)
+  }, wait)
 }
 
 export function initTvNav(): void {
@@ -415,7 +497,9 @@ export function initTvNav(): void {
   window.addEventListener('keydown', onKeyDown, true)
   document.addEventListener('focusin', (ev) => {
     const el = ev.target as HTMLElement | null
-    if (el && el !== document.body) markFocused(el)
+    if (!el || el === document.body) return
+    markFocused(el)
+    if (!el.closest(MASK_SELECTOR)) lastPageFocus = el
   })
 
   // 弹层/弹窗出现或消失时收拢、还原焦点
@@ -430,7 +514,19 @@ export function initTvNav(): void {
       void window.polyframe?.setOrientation?.('landscape').catch(() => {})
       wasInMask = false
       lastOutsideFocus = null
+      lastPageFocus = null
+      focusHoldUntil = 0
       const active = document.activeElement as HTMLElement | null
+      const route = document.documentElement.dataset.route
+      const content = document.querySelector<HTMLElement>('.m-content')
+      const list = content ? focusables(content) : []
+      const isSubpage =
+        ['settings', 'parse', 'netdisk', 'magnet'].includes(route ?? '') && !document.querySelector('.me-view')
+      // 从「我的」进入设置/解析/网盘/磁力等二级页时，焦点直接落在页面内容里，不用再按一次右键
+      if (isSubpage && list.length && (!active || active === document.body || active.closest('.m-nav') || !isVisible(active))) {
+        focusEl(list[0])
+        return
+      }
       if (!active || active === document.body || !isVisible(active)) {
         focusInitial(document)
       } else if (!active.classList.contains(FOCUS_CLASS)) {

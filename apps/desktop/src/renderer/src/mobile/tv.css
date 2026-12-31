@@ -1,8 +1,8 @@
 /* ==========================================================================
    P76 电视 / 投影仪大屏模式（html[data-tv='1']）
-   - 底部导航改左侧竖排导航，内容区留出 10-foot 安全边距
-   - 焦点高亮：.tv-focused（tv-nav.ts 维护）
-   - --tv-zoom 由 tv-nav.ts 按视口宽度计算（1080p mdpi 投影仪放大到 1.5）
+   - 左侧品牌导航 + 10-foot 安全边距，按 1280×720 逻辑稿整体缩放（--tv-zoom）
+   - 焦点高亮：.tv-focused（tv-nav.ts 维护），卡片聚焦抬升 + 描边
+   - 首页 / 我的 / 设置 / 历史 / 任务 / 播放页统一按电视观看距离放大
    ========================================================================== */
 
 html[data-tv='1'] {
@@ -19,46 +19,129 @@ html[data-tv='1'] .mobile-app {
   zoom: var(--tv-zoom, 1);
 }
 
-html[data-tv='1'] .m-nav {
+/* ---------- 左侧主导航 ---------- */
+html[data-tv='1'] .mobile-app .m-nav {
   order: -1;
   display: flex;
   flex-direction: column;
-  width: 112px;
+  align-items: stretch;
+  width: 124px;
   height: 100%;
-  border-top: none;
+  margin: 0;
+  padding: 16px 10px 18px;
+  gap: 8px;
+  border: 0;
   border-right: 1px solid var(--line);
-  padding: 18px 10px;
-  gap: 10px;
+  border-radius: 0;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--bg-nav) 96%, transparent), var(--bg));
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
   grid-template-columns: none;
 }
 
-html[data-tv='1'] .m-nav button {
-  min-height: 86px;
-  border-radius: 14px;
+html[data-tv='1'] .m-nav-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 0 14px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text-dim);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+}
+html[data-tv='1'] .m-nav-brand img {
+  width: 44px;
+  height: 44px;
+  border-radius: 13px;
+  object-fit: cover;
+  box-shadow: 0 10px 22px -12px rgb(0 0 0 / 0.9), 0 0 0 1px rgb(255 255 255 / 0.08);
+}
+
+html[data-tv='1'] .mobile-app .m-nav button {
+  position: relative;
+  min-height: 78px !important;
+  padding: 8px 0;
+  gap: 5px;
+  border-radius: 16px;
   font-size: 15px;
-  gap: 6px;
-  padding: 10px 0;
+  color: var(--text-dim);
 }
-
-html[data-tv='1'] .m-nav button.active::before {
-  display: none;
+html[data-tv='1'] .mobile-app .m-nav button.active {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  color: var(--accent-ink);
 }
-
-html[data-tv='1'] .m-nav button.active {
-  background: rgba(255, 255, 255, 0.08);
+html[data-tv='1'] .mobile-app .m-nav button.active::before {
+  display: block;
+  content: '';
+  position: absolute;
+  left: -10px;
+  top: 18px;
+  bottom: 18px;
+  width: 4px;
+  height: auto;
+  margin: 0;
+  border-radius: 0 4px 4px 0;
+  background: var(--accent);
 }
-
+html[data-tv='1'] .mobile-app .m-nav button.active .m-nav-ico {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent-ink);
+  box-shadow: none;
+}
 html[data-tv='1'] .m-nav svg {
   width: 28px;
   height: 28px;
 }
-
 html[data-tv='1'] .m-nav-label {
   font-size: 14px;
 }
+html[data-tv='1'] .m-nav-dot {
+  top: 8px;
+  right: 14px;
+  min-width: 18px;
+  height: 18px;
+  font-size: 11px;
+  line-height: 16px;
+}
+html[data-tv='1'] .m-nav-tips {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  color: var(--text-faint);
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: center;
+}
+html[data-tv='1'] .m-nav-tips span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+html[data-tv='1'] .m-nav-tips b {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  color: var(--text-dim);
+  font-size: 10px;
+  font-weight: 700;
+}
 
+/* ---------- 内容区与全局焦点 ---------- */
 html[data-tv='1'] .m-content {
-  padding: 22px 28px 28px;
+  padding: 24px 34px 36px;
   scrollbar-width: thin;
 }
 
@@ -70,17 +153,6 @@ html[data-tv='1'] .toast {
   position: absolute;
 }
 
-html[data-tv='1'] .m-player.is-landscape .m-player-stage,
-html[data-tv='1'] .m-player-stage {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  max-height: none;
-  aspect-ratio: auto;
-}
-
-/* 焦点高亮：描边画在元素外，不影响布局 */
 html[data-tv='1'] :focus {
   outline: none;
 }
@@ -88,49 +160,48 @@ html[data-tv='1'] :focus {
 html[data-tv='1'] .tv-focused {
   outline: 3px solid var(--accent);
   outline-offset: 3px;
-  box-shadow: 0 0 0 6px rgba(255, 255, 255, 0.08);
-  border-radius: 10px;
-}
-
-/* 播放页：遥控器操作时控制条按钮放大、焦点更醒目 */
-html[data-tv='1'] .m-player-controls .m-icon-btn,
-html[data-tv='1'] .m-player-controls .m-side-btn {
-  min-width: 46px;
-  min-height: 46px;
-}
-
-html[data-tv='1'] .m-player-controls .m-big-btn {
-  min-width: 64px;
-  min-height: 64px;
-}
-
-html[data-tv='1'] .m-player-controls .m-chip-btn {
-  min-height: 40px;
-  padding: 0 16px;
-  font-size: 14px;
-}
-
-html[data-tv='1'] .m-sheet-list button,
-html[data-tv='1'] .m-sheet-row button {
-  min-height: 46px;
-  font-size: 15px;
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 22%, transparent),
+    0 16px 36px -18px rgb(0 0 0 / 0.9);
+  transition: transform 140ms ease, box-shadow 140ms ease, background 140ms ease,
+    border-color 140ms ease;
 }
 
 /* 隐藏鼠标专用的 hover 抬升，避免电视上焦点态和 hover 叠加 */
 html[data-tv='1'] .card:hover,
-html[data-tv='1'] .m-nav button:hover:not(:disabled) {
+html[data-tv='1'] .mobile-app .m-nav button:hover:not(:disabled) {
   transform: none;
 }
 
-/* ---- P76.1 投影仪遥控体验补充 ---- */
+html[data-tv='1'] .toast {
+  bottom: 42px;
+  max-width: calc(100% - 96px);
+  padding: 13px 26px;
+  border-radius: 999px;
+  font-size: 16px;
+  line-height: 1.45;
+}
 
-/* 移动端内容区：表单控件与常用按钮抬高，远距离遥控也能看清焦点 */
+/* ---------- 通用页头 / 表单控件 ---------- */
+html[data-tv='1'] .mobile-app .page-head h2 {
+  font-size: 30px;
+}
+html[data-tv='1'] .mobile-app .page-head p {
+  font-size: 13px;
+}
+html[data-tv='1'] .mobile-app .page-head .btn.sm,
+html[data-tv='1'] .mobile-app .head-actions .btn {
+  min-height: 44px;
+  padding: 0 16px;
+  font-size: 14px;
+}
 html[data-tv='1'] .m-content input:not([type='checkbox']):not([type='radio']):not([type='range']),
 html[data-tv='1'] .m-content select {
-  min-height: 46px;
+  min-height: 48px;
+  font-size: 16px;
 }
 html[data-tv='1'] .m-content textarea {
-  min-height: 96px;
+  min-height: 110px;
+  font-size: 16px;
 }
 html[data-tv='1'] .m-content input[type='checkbox'],
 html[data-tv='1'] .m-content input[type='radio'] {
@@ -144,33 +215,179 @@ html[data-tv='1'] .m-content .chip {
   min-height: 44px;
   font-size: 14px;
 }
+html[data-tv='1'] .m-content .card {
+  border-radius: 18px;
+}
 
-/* 「我的」页：工具入口与按钮放大 */
-html[data-tv='1'] .me-head h1 {
-  font-size: 26px;
+/* ---------- 首页 ---------- */
+html[data-tv='1'] .mobile-app .home-view {
+  --poster-min: 166px;
 }
-html[data-tv='1'] .me-tool-row {
-  min-height: 84px !important;
-  padding: 14px 16px;
-  gap: 14px;
+html[data-tv='1'] .mobile-app .toolbar {
+  gap: 12px;
+  padding-bottom: 14px;
 }
-html[data-tv='1'] .me-tool-ico {
+html[data-tv='1'] .mobile-app .search-bar {
+  height: 54px;
+  border-radius: 16px;
+}
+html[data-tv='1'] .mobile-app .search-input {
+  height: 52px;
+}
+html[data-tv='1'] .mobile-app .search-input input {
+  font-size: 16px;
+}
+html[data-tv='1'] .mobile-app .search-go {
+  min-height: 46px;
+  padding: 0 22px;
+  font-size: 15px;
+}
+html[data-tv='1'] .mobile-app .qb-types {
+  height: 50px;
+  padding: 4px;
+  margin-left: 0;
+  border-radius: 16px;
+}
+html[data-tv='1'] .mobile-app .type-chip {
+  height: 42px;
+  padding: 0 20px;
+  border-radius: 12px;
+  font-size: 15px;
+}
+html[data-tv='1'] .mobile-app .view-seg {
+  border-radius: 13px;
+}
+html[data-tv='1'] .mobile-app .view-seg button {
+  min-height: 44px;
+  padding: 0 18px;
+  font-size: 14px;
+}
+html[data-tv='1'] .mobile-app .filter-btn {
+  height: 46px;
+  padding: 0 16px;
+  border-radius: 13px;
+  font-size: 14px;
+}
+html[data-tv='1'] .mobile-app .icon-btn {
   width: 46px;
   height: 46px;
+  border-radius: 13px;
 }
-html[data-tv='1'] .me-tool-ico svg {
-  width: 24px;
-  height: 24px;
+
+/* 高级筛选 */
+html[data-tv='1'] .mobile-app .filter-panel {
+  padding: 16px 20px;
+  border-radius: 18px;
 }
-html[data-tv='1'] .me-tool-copy b {
-  font-size: 17px;
+html[data-tv='1'] .mobile-app .fp-row {
+  grid-template-columns: 56px 1fr;
+  min-height: 48px;
+  gap: 10px;
 }
-html[data-tv='1'] .me-tool-copy small {
+html[data-tv='1'] .mobile-app .fp-label {
   font-size: 13px;
 }
-html[data-tv='1'] .me-btn {
-  min-height: 56px !important;
+html[data-tv='1'] .mobile-app .fp-chips .chip {
+  min-height: 40px;
+  height: 40px;
+  padding: 0 16px;
+  font-size: 13.5px;
+}
+html[data-tv='1'] .mobile-app .fp-note {
+  font-size: 12.5px;
+}
+
+/* 推荐位 */
+html[data-tv='1'] .mobile-app .hero {
+  --hero-h: 310px;
+  height: var(--hero-h);
+  margin-bottom: 24px;
+  border-radius: 24px;
+}
+html[data-tv='1'] .mobile-app .hero .slide-play {
+  min-height: 52px;
+  padding: 0 28px;
+  font-size: 16px;
+  border-radius: 999px;
+}
+html[data-tv='1'] .mobile-app .hero .car-btn {
+  width: 46px;
+  height: 46px;
+  font-size: 30px;
+}
+html[data-tv='1'] .mobile-app .hero .dots .dot {
+  width: 8px;
+  height: 8px;
+  min-height: 0 !important;
+}
+html[data-tv='1'] .mobile-app .hero .dots .dot.on {
+  width: 24px;
+}
+
+/* 继续观看 / 海报卡 */
+html[data-tv='1'] .mobile-app .row-track {
+  grid-auto-columns: 158px;
+  gap: 18px;
+}
+html[data-tv='1'] .mobile-app .c-title {
   font-size: 15px;
+}
+html[data-tv='1'] .mobile-app .c-sub {
+  font-size: 12px;
+}
+html[data-tv='1'] .mobile-app .sec-head h3 {
+  font-size: 22px;
+}
+html[data-tv='1'] .mobile-app .sec-count {
+  font-size: 13px;
+}
+html[data-tv='1'] .mobile-app .sort-seg button {
+  min-height: 42px;
+  padding: 0 16px;
+  font-size: 14px;
+}
+html[data-tv='1'] .mobile-app .poster-grid {
+  gap: 18px 14px;
+}
+html[data-tv='1'] .mobile-app .p-card {
+  border-radius: 18px;
+}
+html[data-tv='1'] .mobile-app .p-poster {
+  border-radius: 16px;
+}
+html[data-tv='1'] .mobile-app .p-title {
+  font-size: 15px;
+  line-height: 1.35;
+}
+html[data-tv='1'] .mobile-app .p-sub {
+  font-size: 12px;
+}
+html[data-tv='1'] .mobile-app .p-card.tv-focused {
+  outline: none;
+  box-shadow: none;
+  transform: scale(1.045);
+  z-index: 3;
+}
+html[data-tv='1'] .mobile-app .p-card.tv-focused .p-poster {
+  box-shadow: 0 0 0 4px var(--accent), 0 24px 48px -18px rgb(0 0 0 / 0.95);
+}
+html[data-tv='1'] .mobile-app .c-card.tv-focused {
+  outline: none;
+  box-shadow: none;
+  transform: scale(1.04);
+  z-index: 3;
+}
+html[data-tv='1'] .mobile-app .c-card.tv-focused .c-poster {
+  box-shadow: 0 0 0 4px var(--accent), 0 24px 48px -18px rgb(0 0 0 / 0.95);
+}
+html[data-tv='1'] .mobile-app .more-row .btn {
+  min-height: 50px;
+  padding: 0 26px;
+  font-size: 15px;
+}
+html[data-tv='1'] .mobile-app .back-top {
+  width: 50px;
+  height: 50px;
 }
 
 /* 首页/历史等卡片：焦点态下把原本 hover 才出现的浮层露出来 */
@@ -186,11 +403,550 @@ html[data-tv='1'] .car-btn.tv-focused {
   transform: translateY(-50%);
 }
 
-/* 右键菜单（Teleport 到 body，不随 zoom 缩放）：按电视尺寸放大 */
-html[data-tv='1'] .c-menu {
-  width: min(300px, calc(100vw - 24px));
-  padding: 8px;
+/* ---------- 「我的」：电视端仪表盘布局 ---------- */
+html[data-tv='1'] .mobile-app .me-view {
+  display: grid;
+  grid-template-columns: minmax(0, 1.06fr) minmax(0, 1fr);
+  gap: 22px 24px;
+  align-items: stretch;
+  padding-bottom: 12px;
+}
+html[data-tv='1'] .mobile-app .me-head {
+  grid-column: 1 / -1;
+  padding: 2px 2px 0;
+  gap: 16px;
+}
+html[data-tv='1'] .mobile-app .me-logo {
+  width: 68px;
+  height: 68px;
+  border-radius: 19px;
+}
+html[data-tv='1'] .mobile-app .me-head h1 {
+  font-size: 30px;
+}
+html[data-tv='1'] .mobile-app .me-head p {
+  margin-top: 5px;
+  font-size: 14px;
+}
+html[data-tv='1'] .mobile-app .me-ticket {
+  height: 100%;
+  margin: 0;
+  padding: 22px;
+  border-radius: 24px;
+}
+html[data-tv='1'] .mobile-app .me-ticket.is-paired {
+  padding: 24px 24px 22px;
+}
+html[data-tv='1'] .mobile-app .me-ticket-label {
+  font-size: 13px;
+}
+html[data-tv='1'] .mobile-app .me-ticket-name h2,
+html[data-tv='1'] .mobile-app .me-ticket.is-empty h2 {
+  font-size: 25px;
+}
+html[data-tv='1'] .mobile-app .me-ticket-name p,
+html[data-tv='1'] .mobile-app .me-empty-copy {
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+html[data-tv='1'] .mobile-app .me-status {
+  padding: 6px 14px;
+  font-size: 13px;
+}
+html[data-tv='1'] .mobile-app .me-ticket-sync {
+  margin-top: 14px;
+  padding-top: 13px;
+  font-size: 13.5px;
+}
+html[data-tv='1'] .mobile-app .me-ticket-stats {
+  gap: 10px;
+  margin-top: 16px;
+}
+html[data-tv='1'] .mobile-app .me-ticket-stats div {
+  padding: 12px;
   border-radius: 14px;
+}
+html[data-tv='1'] .mobile-app .me-ticket-stats b {
+  font-size: 21px;
+}
+html[data-tv='1'] .mobile-app .me-ticket-stats span {
+  font-size: 12px;
+}
+html[data-tv='1'] .mobile-app .me-ticket-extra,
+html[data-tv='1'] .mobile-app .me-ticket-error,
+html[data-tv='1'] .mobile-app .me-ticket-hint {
+  font-size: 13px;
+}
+html[data-tv='1'] .mobile-app .me-ticket-actions {
+  gap: 12px;
+  margin-top: 18px;
+}
+html[data-tv='1'] .mobile-app .me-btn {
+  min-height: 58px !important;
+  padding: 0 18px;
+  border-radius: 14px;
+  font-size: 16px;
+}
+
+html[data-tv='1'] .mobile-app .me-tools {
+  margin: 0;
+  min-width: 0;
+}
+html[data-tv='1'] .mobile-app .me-section-head {
+  padding: 0 2px 12px;
+}
+html[data-tv='1'] .mobile-app .me-section-head h2 {
+  font-size: 21px;
+}
+html[data-tv='1'] .mobile-app .me-section-head span {
+  font-size: 13px;
+}
+html[data-tv='1'] .mobile-app .me-tool-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
+}
+html[data-tv='1'] .mobile-app .me-tool-row {
+  position: relative;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 14px;
+  min-height: 168px !important;
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  background: var(--panel);
+  transition: background 140ms ease, border-color 140ms ease;
+}
+html[data-tv='1'] .mobile-app .me-tool-row:last-child {
+  border-bottom: 1px solid var(--line);
+}
+html[data-tv='1'] .mobile-app .me-tool-row.tv-focused {
+  outline-offset: -3px;
+  background: color-mix(in srgb, var(--accent) 13%, var(--panel));
+  border-color: var(--accent-line);
+}
+html[data-tv='1'] .mobile-app .me-tool-ico {
+  width: 54px;
+  height: 54px;
+  border-radius: 16px;
+}
+html[data-tv='1'] .mobile-app .me-tool-ico svg {
+  width: 27px;
+  height: 27px;
+}
+html[data-tv='1'] .mobile-app .me-tool-copy b {
+  font-size: 19px;
+}
+html[data-tv='1'] .mobile-app .me-tool-copy small {
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+html[data-tv='1'] .mobile-app .me-chev {
+  position: absolute;
+  top: 22px;
+  right: 20px;
+  width: 20px;
+  height: 20px;
+}
+
+/* ---------- 历史 / 任务 ---------- */
+html[data-tv='1'] .mobile-app .history-view .grid {
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 18px;
+}
+html[data-tv='1'] .mobile-app .history-view .item {
+  border-radius: 20px;
+}
+html[data-tv='1'] .mobile-app .history-view .title {
+  font-size: 16px;
+}
+html[data-tv='1'] .mobile-app .history-view .sub {
+  font-size: 12.5px;
+}
+html[data-tv='1'] .mobile-app .history-view .group-head h3 {
+  font-size: 16px;
+}
+html[data-tv='1'] .mobile-app .history-view .item.tv-focused {
+  outline-offset: -3px;
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent),
+    0 18px 40px -20px rgb(0 0 0 / 0.9);
+  transform: none;
+}
+
+html[data-tv='1'] .mobile-app .tasks-view .card {
+  padding: 16px;
+}
+html[data-tv='1'] .mobile-app .tasks-view .group-legend {
+  gap: 10px;
+}
+html[data-tv='1'] .mobile-app .tasks-view .gl-item {
+  min-height: 44px;
+  padding: 0 16px;
+  font-size: 14px;
+}
+html[data-tv='1'] .mobile-app .tasks-view .task-row {
+  padding: 16px 12px;
+  gap: 12px 14px;
+}
+html[data-tv='1'] .mobile-app .tasks-view .task-title {
+  font-size: 15.5px;
+}
+html[data-tv='1'] .mobile-app .tasks-view .mini {
+  min-height: 42px;
+  padding: 0 15px;
+  font-size: 13.5px;
+}
+html[data-tv='1'] .mobile-app .tasks-view .row-actions {
+  gap: 10px;
+}
+
+/* ---------- 设置页 / 弹层 ---------- */
+html[data-tv='1'] .tv-settings {
+  gap: 18px;
+}
+html[data-tv='1'] .tv-set-head h1 {
+  font-size: 30px;
+}
+html[data-tv='1'] .tv-set-head p {
+  font-size: 13.5px;
+}
+html[data-tv='1'] .tv-set-shell {
+  grid-template-columns: 252px minmax(0, 1fr);
+  gap: 24px;
+}
+html[data-tv='1'] .tv-set-cat {
+  position: relative;
+  min-height: 68px;
+  padding: 12px 15px;
+  border-radius: 16px;
+}
+html[data-tv='1'] .tv-set-cat.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 16px;
+  bottom: 16px;
+  width: 4px;
+  border-radius: 0 4px 4px 0;
+  background: var(--accent);
+}
+html[data-tv='1'] .tv-set-cat.tv-focused {
+  outline-offset: -3px;
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  border-color: var(--accent-line);
+}
+html[data-tv='1'] .cat-copy b {
+  font-size: 16.5px;
+}
+html[data-tv='1'] .cat-copy small {
+  font-size: 12px;
+}
+html[data-tv='1'] .tv-panel-head h2 {
+  font-size: 23px;
+}
+html[data-tv='1'] .tv-panel-head p {
+  font-size: 13.5px;
+}
+html[data-tv='1'] .tv-group {
+  margin-bottom: 18px;
+  border-radius: 18px;
+}
+html[data-tv='1'] .tv-group-head {
+  padding: 16px 20px 12px;
+}
+html[data-tv='1'] .tv-group-head h3 {
+  font-size: 17.5px;
+}
+html[data-tv='1'] .tv-group-head p {
+  font-size: 13px;
+}
+html[data-tv='1'] .tv-row {
+  min-height: 74px;
+  padding: 14px 20px;
+  gap: 20px;
+}
+html[data-tv='1'] .tv-row.tv-focused {
+  outline-offset: -3px;
+  background: color-mix(in srgb, var(--accent) 11%, var(--panel));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+html[data-tv='1'] .tv-row-label {
+  font-size: 16.5px;
+}
+html[data-tv='1'] .tv-row-desc {
+  font-size: 13px;
+  line-height: 1.55;
+}
+html[data-tv='1'] .tv-row-val {
+  font-size: 14.5px;
+}
+html[data-tv='1'] .tv-switch {
+  width: 56px;
+  height: 32px;
+}
+html[data-tv='1'] .tv-switch i {
+  width: 26px;
+  height: 26px;
+}
+html[data-tv='1'] .tv-switch.on i {
+  transform: translateX(24px);
+}
+html[data-tv='1'] .tv-slider-ctl input[type='range'] {
+  height: 40px;
+}
+html[data-tv='1'] .tv-inline-tag {
+  padding: 2px 9px;
+  font-size: 11.5px;
+}
+
+html[data-tv='1'] .tv-dialog {
+  width: min(760px, 100%);
+  padding: 26px 28px;
+  border-radius: 24px;
+}
+html[data-tv='1'] .tv-dialog.is-wide {
+  width: min(1020px, 100%);
+}
+html[data-tv='1'] .tv-dialog h3 {
+  font-size: 23px;
+}
+html[data-tv='1'] .tv-dialog-desc {
+  font-size: 14px;
+}
+html[data-tv='1'] .tv-dialog-tip {
+  margin: 10px 0 0;
+  font-size: 12.5px;
+  color: var(--text-faint);
+}
+html[data-tv='1'] .tv-choice-list {
+  gap: 12px;
+  margin-top: 18px;
+}
+html[data-tv='1'] .tv-choice {
+  min-height: 70px;
+  padding: 14px 18px;
+  border-radius: 16px;
+}
+html[data-tv='1'] .tv-choice.tv-focused {
+  outline-offset: -3px;
+  background: color-mix(in srgb, var(--accent) 13%, var(--panel));
+  border-color: var(--accent);
+}
+html[data-tv='1'] .tv-choice-copy b {
+  font-size: 17.5px;
+}
+html[data-tv='1'] .tv-choice-copy small {
+  font-size: 13px;
+}
+html[data-tv='1'] .tv-field > span {
+  font-size: 13.5px;
+}
+html[data-tv='1'] .tv-settings .tv-field input,
+html[data-tv='1'] .tv-settings .tv-field textarea {
+  min-height: 56px;
+  font-size: 17px;
+}
+html[data-tv='1'] .tv-btn {
+  min-height: 56px;
+  padding: 0 28px;
+  font-size: 16px;
+}
+
+/* ---------- 播放页 ---------- */
+html[data-tv='1'] .m-player.is-landscape .m-player-stage,
+html[data-tv='1'] .m-player-stage {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  aspect-ratio: auto;
+}
+
+html[data-tv='1'] .m-player-controls {
+  padding: 20px 28px 24px;
+}
+html[data-tv='1'] .m-player-controls .m-icon-btn,
+html[data-tv='1'] .m-player-controls .m-side-btn {
+  min-width: 54px;
+  min-height: 54px;
+  width: 54px;
+  height: 54px;
+}
+html[data-tv='1'] .m-player-controls .m-icon-btn svg,
+html[data-tv='1'] .m-player-controls .m-side-btn svg {
+  width: 24px;
+  height: 24px;
+}
+html[data-tv='1'] .m-player-controls .m-big-btn {
+  min-width: 76px;
+  min-height: 76px;
+  width: 76px;
+  height: 76px;
+}
+html[data-tv='1'] .m-player-controls .m-big-btn.play {
+  width: 88px;
+  height: 88px;
+  min-width: 88px;
+  min-height: 88px;
+}
+html[data-tv='1'] .m-player-controls .m-big-btn svg {
+  width: 36px;
+  height: 36px;
+}
+html[data-tv='1'] .m-player-controls .m-stage-center {
+  gap: 26px;
+}
+html[data-tv='1'] .m-player-controls .m-skip-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+html[data-tv='1'] .m-stage-title {
+  font-size: 20px;
+}
+html[data-tv='1'] .m-progress-row {
+  gap: 14px;
+}
+html[data-tv='1'] .m-progress-row input[type='range'] {
+  height: 40px;
+}
+html[data-tv='1'] .m-time {
+  font-size: 15px;
+}
+html[data-tv='1'] .m-stage-actions {
+  gap: 10px;
+  padding-top: 4px;
+}
+html[data-tv='1'] .m-player-controls .m-chip-btn {
+  min-height: 46px;
+  padding: 0 18px;
+  font-size: 15px;
+  border-radius: 999px;
+}
+html[data-tv='1'] .m-stage-hint {
+  max-width: 76%;
+  padding: 14px 24px;
+  border-radius: 16px;
+  font-size: 16px;
+}
+html[data-tv='1'] .m-stage-hint.is-tv-hint {
+  top: auto;
+  bottom: 150px;
+  transform: translateX(-50%);
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+html[data-tv='1'] .m-player-error {
+  width: min(760px, 82%);
+  padding: 28px 32px;
+  border-radius: 22px;
+}
+html[data-tv='1'] .m-player-error strong {
+  font-size: 22px;
+}
+html[data-tv='1'] .m-player-error p {
+  font-size: 15.5px;
+}
+html[data-tv='1'] .m-player-error-ops {
+  gap: 12px;
+  margin-top: 20px;
+}
+html[data-tv='1'] .m-player-error-ops .btn {
+  min-height: 54px;
+  padding: 0 28px;
+  font-size: 16px;
+}
+
+/* 播放页底部面板 */
+html[data-tv='1'] .m-sheet-mask {
+  background: rgb(0 0 0 / 0.55);
+}
+html[data-tv='1'] .m-sheet {
+  max-height: 84%;
+  border-radius: 26px 26px 0 0;
+  padding: 20px 28px 26px;
+}
+html[data-tv='1'] .m-sheet-head {
+  margin-bottom: 14px;
+}
+html[data-tv='1'] .m-sheet-head h3 {
+  font-size: 21px;
+}
+html[data-tv='1'] .m-sheet-head .btn {
+  min-height: 44px;
+  padding: 0 18px;
+  font-size: 14px;
+}
+html[data-tv='1'] .m-sheet h4 {
+  font-size: 15px;
+}
+html[data-tv='1'] .m-sheet-list {
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 12px;
+}
+html[data-tv='1'] .m-sheet-list button {
+  min-height: 54px;
+  padding: 6px 12px;
+  font-size: 16px;
+}
+html[data-tv='1'] .m-sheet-list button.tv-focused {
+  outline-offset: -3px;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+}
+html[data-tv='1'] .m-sheet-row {
+  gap: 12px;
+  margin-top: 12px;
+}
+html[data-tv='1'] .m-sheet-row .btn {
+  min-height: 50px;
+  padding: 0 20px;
+  font-size: 15px;
+}
+html[data-tv='1'] .m-sheet-row input:not([type='color']):not([type='range']) {
+  min-height: 50px;
+  font-size: 16px;
+}
+html[data-tv='1'] .m-dm-quick {
+  gap: 10px;
+  margin-top: 14px;
+  padding: 16px 18px;
+  border-radius: 18px;
+}
+html[data-tv='1'] .m-dm-quick-row {
+  grid-template-columns: 96px minmax(0, 1fr) 64px;
+  gap: 14px;
+  font-size: 15px;
+}
+html[data-tv='1'] .m-dm-quick-row input[type='range'] {
+  height: 38px;
+}
+html[data-tv='1'] .m-dm-quick-row b {
+  font-size: 15px;
+}
+html[data-tv='1'] .m-dm-quick-chips {
+  gap: 10px;
+}
+html[data-tv='1'] .m-dm-quick-chips .chip {
+  min-height: 44px;
+  padding: 0 16px;
+  font-size: 14px;
+}
+
+/* ---------- 右键菜单（Teleport 到 body，不随 zoom 缩放） ---------- */
+html[data-tv='1'] .c-menu {
+  width: min(320px, calc(100vw - 24px));
+  padding: 8px;
+  border-radius: 16px;
 }
 html[data-tv='1'] .c-menu-heading {
   padding: 8px 12px;
@@ -200,21 +956,21 @@ html[data-tv='1'] .c-menu-heading strong {
   font-size: 14px;
 }
 html[data-tv='1'] .c-menu-item {
-  min-height: 48px;
-  padding: 10px 14px;
-  font-size: 16px;
+  min-height: 54px;
+  padding: 12px 14px;
+  font-size: 17px;
   gap: 10px;
 }
 
-/* 详情弹层：zoom 后 vh 会超出逻辑视口，改用相对遮罩的百分比 */
+/* ---------- 详情弹层 ---------- */
 html[data-tv='1'] .detail-modal {
-  width: min(1120px, 94%);
+  width: min(1160px, 94%);
   max-height: 92%;
   overflow-y: auto;
 }
 html[data-tv='1'] .detail-modal .close-btn {
-  width: 44px !important;
-  height: 44px !important;
+  width: 48px !important;
+  height: 48px !important;
 }
 html[data-tv='1'] .detail-modal .tv-focused {
   outline-offset: -3px;
@@ -223,20 +979,7 @@ html[data-tv='1'] .detail-modal .tv-focused {
 /* 弹层/菜单内焦点改用内描边，避免被圆角容器裁掉 */
 html[data-tv='1'] .modal .tv-focused,
 html[data-tv='1'] .c-menu .tv-focused,
-html[data-tv='1'] .m-sheet-mask .tv-focused {
+html[data-tv='1'] .m-sheet-mask .tv-focused,
+html[data-tv='1'] .tv-mask .tv-focused {
   outline-offset: -3px;
-}
-
-/* 播放页底部面板：选项更宽更好点 */
-html[data-tv='1'] .m-sheet-list {
-  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
-  gap: 10px;
-}
-html[data-tv='1'] .m-sheet-list button,
-html[data-tv='1'] .m-sheet-row button {
-  min-height: 52px;
-  font-size: 15px;
-}
-html[data-tv='1'] .m-progress-row input[type='range'] {
-  height: 36px;
 }

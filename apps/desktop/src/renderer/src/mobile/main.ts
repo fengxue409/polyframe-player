@@ -23,7 +23,8 @@ createApp(MobileApp).use(pinia).mount('#app')
 
 /** P76：电视 / 投影仪检测（无触摸屏或 TV UI 模式），启用遥控器空间导航与横屏大屏布局 */
 function applyTvZoom(): void {
-  const zoom = Math.min(1.5, Math.max(1, window.innerWidth / 1280))
+  // 以 1280×720 为逻辑设计稿：1080p 放大 1.5，720p 保持 1，4K 放大到 3
+  const zoom = Math.min(3, Math.max(1, Math.min(window.innerWidth / 1280, window.innerHeight / 720)))
   document.documentElement.style.setProperty('--tv-zoom', zoom.toFixed(2))
 }
 
