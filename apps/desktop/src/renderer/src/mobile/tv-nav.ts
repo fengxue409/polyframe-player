@@ -7,7 +7,7 @@
  * - 兜底：WebView 直接把方向键投递成 keydown（USB 键盘 / 部分不拦截的设备）。
  *
  * 职责：方向键在可聚焦元素间做几何空间移动、OK 激活、聚焦高亮类、播放页按键转交，
- * 以及弹层打开/关闭时的焦点收拢与还原、range/select 控件的左右键直接调节。
+ * 以及弹层打开/关闭时的焦点收拢与还原、range 控件的左右键直接调节、select 的 OK 循环切换。
  */
 import { ref } from 'vue'
 
@@ -179,6 +179,9 @@ function move(dir: Dir, rootOverride?: HTMLElement): void {
   const cy = cr.top + cr.height / 2
   let best: HTMLElement | null = null
   let bestScore = Number.POSITIVE_INFINITY
+  // 优先选择与当前元素在垂直方向有重叠的目标（同一行/列），避免斜向跳到更近但不同行的控件
+  let lineBest: HTMLElement | null = null
+  let lineScore = Number.POSITIVE_INFINITY
   for (const el of list) {
     if (el === cur || cur.contains(el) || el.contains(cur)) continue
     const r = el.getBoundingClientRect()
@@ -210,13 +213,18 @@ function move(dir: Dir, rootOverride?: HTMLElement): void {
       cross = Math.max(0, Math.max(cr.left, r.left) - Math.min(cr.right, r.right))
       align = overlapRatio(r.left, r.right, cr.left, cr.right)
     }
+    if (align > 0.05 && primary < lineScore) {
+      lineScore = primary
+      lineBest = el
+    }
     const score = primary + cross * 2.2 - align * 160
     if (score < bestScore) {
       bestScore = score
       best = el
     }
   }
-  if (best) focusEl(best)
+  const target = lineBest ?? best
+  if (target) focusEl(target)
 }
 
 /** 遥控器左右键直接调节进度条 / 滑块，不移动焦点 */
@@ -234,19 +242,7 @@ function adjustRange(el: HTMLInputElement, dir: 1 | -1): void {
   el.dispatchEvent(new Event('change', { bubbles: true }))
 }
 
-/** 原生 select 没有自定义弹层时，左右键直接切换选项 */
-function adjustSelect(el: HTMLSelectElement, dir: 1 | -1): void {
-  if (el.disabled) return
-  const opts = Array.from(el.options)
-  if (!opts.length) return
-  let next = el.selectedIndex + dir
-  while (next >= 0 && next < opts.length && opts[next].disabled) next += dir
-  if (next < 0 || next >= opts.length) return
-  el.selectedIndex = next
-  el.dispatchEvent(new Event('change', { bubbles: true }))
-}
-
-/** 无法拉起系统选择器时，OK 循环切换到下一个可用选项 */
+/** 原生 select：OK 循环切换到下一个可用选项（不占用左右键，保持遥控空间移动） */
 function cycleSelect(el: HTMLSelectElement): void {
   if (el.disabled) return
   const opts = Array.from(el.options)
@@ -259,6 +255,7 @@ function cycleSelect(el: HTMLSelectElement): void {
   }
   if (next === el.selectedIndex) return
   el.selectedIndex = next
+  el.dispatchEvent(new Event('input', { bubbles: true }))
   el.dispatchEvent(new Event('change', { bubbles: true }))
 }
 
@@ -280,6 +277,10 @@ function activate(): void {
       active.click()
       return
     }
+    if (['button', 'submit', 'reset', 'color', 'file'].includes(active.type)) {
+      active.click()
+      return
+    }
     active.focus()
     void window.polyframe?.showKeyboard?.().catch(() => {})
     return
@@ -290,15 +291,6 @@ function activate(): void {
     return
   }
   if (active instanceof HTMLSelectElement) {
-    const picker = active as HTMLSelectElement & { showPicker?: () => void }
-    try {
-      if (typeof picker.showPicker === 'function') {
-        picker.showPicker()
-        return
-      }
-    } catch {
-      /* 不支持 showPicker 或被拒时退回循环切换 */
-    }
     cycleSelect(active)
     return
   }
@@ -346,14 +338,10 @@ function handleKey(key: string, repeat: number): void {
     }
   }
 
-  // 通用控件：左右键直接调整 range / select
+  // 通用控件：左右键直接调整 range（select 不拦截方向键，保持遥控空间移动）
   if (activeOk && (key === 'left' || key === 'right')) {
     if (active instanceof HTMLInputElement && active.type === 'range') {
       adjustRange(active, key === 'right' ? 1 : -1)
-      return
-    }
-    if (active instanceof HTMLSelectElement) {
-      adjustSelect(active, key === 'right' ? 1 : -1)
       return
     }
   }
@@ -364,6 +352,21 @@ function handleKey(key: string, repeat: number): void {
   }
 
   const modalOpen = root !== document
+
+  // 设置页：分类与右侧面板之间左右切换时始终对齐当前分类，避免焦点落到其它分类
+  if (!modalOpen && activeOk) {
+    if (key === 'left' && active!.closest('.tv-set-panel')) {
+      const cat = document.querySelector<HTMLElement>('.tv-set-cat.active')
+      if (cat) {
+        focusEl(cat)
+        return
+      }
+    }
+    if (key === 'right' && active!.classList.contains('tv-set-cat')) {
+      active!.click()
+      return
+    }
+  }
 
   // 设置页右侧面板内上下移动时限制在面板里，避免按到底部跳到左侧分类
   if (!modalOpen && activeOk && (key === 'up' || key === 'down')) {
@@ -415,10 +418,19 @@ function onRemoteEvent(ev: Event): void {
   handleKey(detail.key, detail.repeat ?? 0)
 }
 
+/** 仅文本录入控件需要把按键留给输入法；复选框、滑块、下拉框等仍由遥控导航接管 */
+function isTextEntry(target: HTMLElement | null): boolean {
+  if (!target) return false
+  if (target.isContentEditable || target.tagName === 'TEXTAREA') return true
+  if (target instanceof HTMLInputElement) {
+    return !['checkbox', 'radio', 'range', 'color', 'button', 'submit', 'reset', 'file'].includes(target.type)
+  }
+  return false
+}
+
 function onKeyDown(ev: KeyboardEvent): void {
   const target = ev.target as HTMLElement | null
-  const tag = target?.tagName
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return
+  if (isTextEntry(target)) return
   const key = KEYCODE_MAP[ev.keyCode]
   if (!key) return
   ev.preventDefault()
@@ -429,16 +441,34 @@ function onKeyDown(ev: KeyboardEvent): void {
 // 弹层打开时记住原来的焦点，关闭后还原；弹层内容变化时把焦点收拢到弹层内
 let lastOutsideFocus: HTMLElement | null = null
 let lastPageFocus: HTMLElement | null = null
+let lastPageKey = ''
 let wasInMask = false
 let focusCheckTimer = 0
 let focusHoldUntil = 0
 
-function restorePageFocus(): boolean {
-  if (lastPageFocus && lastPageFocus.isConnected && isVisible(lastPageFocus)) {
-    focusEl(lastPageFocus)
-    return true
+/** 解析上次页面焦点：节点被列表重排/重建替换时，按 data-tv-focus-key 找回同一控件 */
+function resolveLastFocus(): HTMLElement | null {
+  if (lastPageKey) {
+    const byKey = document.querySelector<HTMLElement>(
+      `[data-tv-focus-key="${CSS.escape(lastPageKey)}"]`
+    )
+    if (byKey && isVisible(byKey)) return byKey
   }
-  return false
+  if (lastPageFocus && lastPageFocus.isConnected && isVisible(lastPageFocus)) return lastPageFocus
+  return null
+}
+
+function restorePageFocus(): boolean {
+  const el = resolveLastFocus()
+  if (!el || el.matches(':disabled')) return false
+  focusEl(el)
+  return document.activeElement === el
+}
+
+/** 操作触发的异步请求会让控件短暂 disabled，此时先保持焦点不跳走，等恢复后再还回去 */
+function waitingForDisabledRestore(): boolean {
+  const el = resolveLastFocus()
+  return !!el && el.matches(':disabled')
 }
 
 function syncFocusScope(): void {
@@ -471,6 +501,8 @@ function syncFocusScope(): void {
   }
   if (document.documentElement.dataset.route === 'player') return
   if (!active || active === document.body || !isVisible(active)) {
+    // 异步操作期间控件暂时 disabled：保持现状，等 disabled 移除后再还原焦点
+    if (waitingForDisabledRestore()) return
     // 页面内操作导致节点重建时，优先回到操作前的控件，避免每次都被拉回左侧导航
     if (!restorePageFocus()) focusInitial(document)
     return
@@ -499,12 +531,20 @@ export function initTvNav(): void {
     const el = ev.target as HTMLElement | null
     if (!el || el === document.body) return
     markFocused(el)
-    if (!el.closest(MASK_SELECTOR)) lastPageFocus = el
+    if (!el.closest(MASK_SELECTOR)) {
+      lastPageFocus = el
+      lastPageKey = el.dataset.tvFocusKey || ''
+    }
   })
 
-  // 弹层/弹窗出现或消失时收拢、还原焦点
+  // 弹层/弹窗出现或消失时收拢、还原焦点；disabled 变化用于等待异步操作结束后还原焦点
   const bodyObserver = new MutationObserver(scheduleFocusCheck)
-  bodyObserver.observe(document.body, { childList: true, subtree: true })
+  bodyObserver.observe(document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ['disabled']
+  })
 
   // 路由切换后把焦点拉回当前页面的第一个可聚焦元素（播放页自己管理焦点）
   const routeObserver = new MutationObserver(() => {
@@ -515,6 +555,7 @@ export function initTvNav(): void {
       wasInMask = false
       lastOutsideFocus = null
       lastPageFocus = null
+      lastPageKey = ''
       focusHoldUntil = 0
       const active = document.activeElement as HTMLElement | null
       const route = document.documentElement.dataset.route

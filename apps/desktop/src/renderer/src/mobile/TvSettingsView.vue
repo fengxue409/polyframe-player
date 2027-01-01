@@ -73,18 +73,26 @@ function scrollHost(): HTMLElement | null {
 }
 
 function selectCat(id: CatId, focusPanel = true): void {
+  const changed = activeCat.value !== id
   activeCat.value = id
-  const host = scrollHost()
-  if (host) host.scrollTop = 0
+  if (changed) {
+    const host = scrollHost()
+    if (host) host.scrollTop = 0
+  }
   if (!focusPanel) return
   void nextTick(() => {
     const target = panelEl.value?.querySelector<HTMLElement>(
-      'button.tv-row:not([disabled]), button:not([disabled])'
+      'button.tv-row:not([disabled]), button:not([disabled]), input:not([disabled]), select:not([disabled])'
     )
     if (!target) return
     target.focus({ preventScroll: true })
     target.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   })
+}
+
+/** 遥控焦点移到分类上即切换右侧面板，避免焦点停在分类而面板仍显示旧分类 */
+function onCatFocus(id: CatId): void {
+  if (activeCat.value !== id) selectCat(id, false)
 }
 
 watch(
@@ -1394,6 +1402,7 @@ onBeforeUnmount(() => {
           class="tv-set-cat"
           :class="{ active: activeCat === c.id }"
           :aria-current="activeCat === c.id ? 'true' : undefined"
+          @focus="onCatFocus(c.id)"
           @click="selectCat(c.id)"
         >
           <span class="cat-copy">

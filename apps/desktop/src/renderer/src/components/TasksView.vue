@@ -561,6 +561,7 @@ watch(visibleTasks, pruneSelection)
                       class="mode-select inline"
                       :class="cacheModeClass[t.cacheMode]"
                       :value="t.cacheMode"
+                      :data-tv-focus-key="`mode-${t.id}`"
                       title="切换缓存模式，已暂停的任务可手动启动"
                       :disabled="!!busy"
                       @change="onSetCacheMode(t, $event)"
