@@ -1835,7 +1835,7 @@ onBeforeUnmount(() => {
           <div class="tv-group">
             <div class="tv-group-head">
               <h3>更新源与通道</h3>
-              <p>更新源为 GitHub Releases；直连不通时按镜像通道逐个降级，成功的通道会被记住</p>
+              <p>更新源为 GitHub Releases；自动探测最快可用代理通道，断流自动断点续传并退避重试，成功通道会被记住</p>
             </div>
             <button type="button" class="tv-row" @click="editUpdateRepo">
               <span class="tv-row-main">

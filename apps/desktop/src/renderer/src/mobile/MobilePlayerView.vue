@@ -502,15 +502,10 @@ function showControls(): void {
   if (controlsTimer) window.clearTimeout(controlsTimer)
   const tick = (): void => {
     if (pausedNow.value || sheet.value) return
-    // 电视/投影仪：焦点仍在控制条上时保持显示，避免操作中途控制条自动消失
-    if (document.documentElement.dataset.tv === '1') {
-      const active = document.activeElement as HTMLElement | null
-      if (active && active !== document.body && active.closest('.m-player-controls')) {
-        controlsTimer = window.setTimeout(tick, 1500)
-        return
-      }
-    }
     controlsVisible.value = false
+    // 隐藏时释放控制条内焦点，避免下一次遥控按键仍落在不可见控件上
+    const active = document.activeElement as HTMLElement | null
+    if (active && active.closest('.m-player-controls')) active.blur()
   }
   controlsTimer = window.setTimeout(tick, 3600)
 }
@@ -814,6 +809,7 @@ function onPipEvent(ev: Event): void {
 let pipListener: ((ev: Event) => void) | null = null
 let tvKeyListener: ((ev: Event) => void) | null = null
 let tvBackListener: ((ev: Event) => void) | null = null
+let tvActivityListener: (() => void) | null = null
 
 /** P76：遥控器按键（非控制条聚焦态）——左右快进快退、OK 播放/暂停、上下唤出控制条 */
 function onTvKey(ev: Event): void {
@@ -890,6 +886,11 @@ onMounted(() => {
   window.addEventListener('pf-tv-key', tvKeyListener)
   tvBackListener = onTvBack
   window.addEventListener('pf-back-request', tvBackListener)
+  // 遥控焦点在控制条内操作时持续重置自动隐藏计时
+  tvActivityListener = () => {
+    if (controlsVisible.value) showControls()
+  }
+  window.addEventListener('pf-player-activity', tvActivityListener)
   void nextTick(() => {
     scheduleRect()
     if (isExo.value) void syncRectNow()
@@ -910,6 +911,7 @@ onBeforeUnmount(() => {
   if (pipListener) window.removeEventListener('pf-pip', pipListener)
   if (tvKeyListener) window.removeEventListener('pf-tv-key', tvKeyListener)
   if (tvBackListener) window.removeEventListener('pf-back-request', tvBackListener)
+  if (tvActivityListener) window.removeEventListener('pf-player-activity', tvActivityListener)
   stageRo?.disconnect()
   stageRo = null
   if (rectRaf) cancelAnimationFrame(rectRaf)
@@ -973,7 +975,12 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 覆盖控制层 -->
-      <div class="m-player-controls" :class="{ 'hidden-ui': !controlsVisible || sheet }">
+      <div
+        class="m-player-controls"
+        :class="{ 'hidden-ui': !controlsVisible || sheet }"
+        @focusin="showControls"
+        @click="showControls"
+      >
         <div class="m-stage-top">
           <button class="m-icon-btn" aria-label="返回" @click="emit('back')">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">

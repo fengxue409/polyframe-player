@@ -1,7 +1,7 @@
 //! P60 Android 应用内更新（GitHub Release APK）：
 //! 检查最新 Release → 选择 arm64/universal APK → 流式下载并校验 SHA256 →
 //! 调起系统安装器（Kotlin PolyframePlugin.installApk）。
-use futures_util::StreamExt;
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -42,7 +42,20 @@ impl Default for Config {
     }
 }
 
-const MIRRORS: [&str; 4] = ["gh-proxy.com", "ghfast.top", "ghproxy.net", "gh.llkk.cc"];
+/// 内置 GitHub 代理候选：下载前会并发探测可用性与延迟，自动选用最快通道
+const MIRRORS: [&str; 8] = [
+    "gh-proxy.com",
+    "gh-proxy.org",
+    "ghfast.top",
+    "ghproxy.net",
+    "ghfile.geekertao.top",
+    "gh.llkk.cc",
+    "github.moeyy.xyz",
+    "ghproxy.cc",
+];
+/// 连续 15 秒平均速度低于 16KB/s 视为该通道过慢，自动切换到下一个通道继续断点续传
+const SLOW_WINDOW: Duration = Duration::from_secs(15);
+const SLOW_MIN_BYTES: u64 = 240 * 1024;
 
 #[derive(Clone)]
 struct Asset {
@@ -151,6 +164,7 @@ pub struct AndroidUpdate {
     config_path: PathBuf,
     pending_path: PathBuf,
     lock: tokio::sync::Mutex<()>,
+    reschedule: tokio::sync::Notify,
     cancel: AtomicBool,
 }
 
@@ -257,6 +271,7 @@ impl AndroidUpdate {
             config_path,
             pending_path,
             lock: tokio::sync::Mutex::new(()),
+            reschedule: tokio::sync::Notify::new(),
             cancel: AtomicBool::new(false),
         }
     }
@@ -462,24 +477,154 @@ impl AndroidUpdate {
         list
     }
 
+    /// 元数据请求：直连 + 内置/自定义代理并发竞速，谁先返回有效 JSON 用谁（官方 API 慢或被墙时自动走代理）
+    async fn fetch_json<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        url: &str,
+        config: &Config,
+    ) -> Result<T, String> {
+        let mut tasks = FuturesUnordered::new();
+        for (id, prefix) in Self::channels(config) {
+            let client = self.client.clone();
+            let target = if prefix.is_empty() {
+                url.to_string()
+            } else {
+                format!("{prefix}{url}")
+            };
+            tasks.push(async move {
+                let resp = client
+                    .get(&target)
+                    .header("Accept", "application/vnd.github+json")
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                    .map_err(|e| format!("{id}：{e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("{id}：HTTP {}", resp.status().as_u16()));
+                }
+                let value = resp
+                    .json::<T>()
+                    .await
+                    .map_err(|e| format!("{id}：解析失败 {e}"))?;
+                Ok((id, value))
+            });
+        }
+        let mut last = String::new();
+        while let Some(result) = tasks.next().await {
+            match result {
+                Ok((_id, value)) => return Ok(value),
+                Err(err) => last = err,
+            }
+        }
+        Err(if last.is_empty() {
+            "更新源不可用".into()
+        } else {
+            format!("更新源不可用（{last}）")
+        })
+    }
+
+    /// 小文本资源（如 .sha256）同样支持代理并发回退
+    async fn fetch_text(&self, url: &str, config: &Config) -> Option<String> {
+        let mut tasks = FuturesUnordered::new();
+        for (_id, prefix) in Self::channels(config) {
+            let client = self.client.clone();
+            let target = if prefix.is_empty() {
+                url.to_string()
+            } else {
+                format!("{prefix}{url}")
+            };
+            tasks.push(async move {
+                let resp = client
+                    .get(&target)
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                resp.text().await.ok()
+            });
+        }
+        while let Some(result) = tasks.next().await {
+            if let Some(text) = result {
+                return Some(text);
+            }
+        }
+        None
+    }
+
+    /// 并发探测各通道对当前 APK 的可用性与延迟，按「可用且快」优先排序，失败通道保留兜底
+    async fn ranked_channels(&self, config: &Config, asset_url: &str) -> Vec<(String, String)> {
+        let list = Self::channels(config);
+        if list.len() <= 1 {
+            return list;
+        }
+        let mut tasks = FuturesUnordered::new();
+        for (id, prefix) in &list {
+            let client = self.client.clone();
+            let target = format!("{prefix}{asset_url}");
+            let id = id.clone();
+            tasks.push(async move {
+                let started = Instant::now();
+                let ok = match client
+                    .get(&target)
+                    .header("Range", "bytes=0-1023")
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status == reqwest::StatusCode::PARTIAL_CONTENT || status.is_success() {
+                            resp.bytes().await.is_ok_and(|b| !b.is_empty())
+                        } else {
+                            false
+                        }
+                    }
+                    Err(_) => false,
+                };
+                (id, ok, started.elapsed())
+            });
+        }
+        let mut ok_list: Vec<(String, String, Duration)> = Vec::new();
+        let mut bad: Vec<(String, String)> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        let collect = async {
+            while let Some((id, ok, elapsed)) = tasks.next().await {
+                seen.push(id.clone());
+                let Some((_, prefix)) = list.iter().find(|(cid, _)| *cid == id) else {
+                    continue;
+                };
+                if ok {
+                    ok_list.push((id, prefix.clone(), elapsed));
+                } else {
+                    bad.push((id, prefix.clone()));
+                }
+            }
+        };
+        // 最多等 2.5 秒：已返回的按延迟排序，仍未响应的通道放到最后兜底，避免个别死代理拖慢开始下载
+        let _ = tokio::time::timeout(Duration::from_millis(2500), collect).await;
+        for (id, prefix) in &list {
+            if !seen.iter().any(|s| s == id) {
+                bad.push((id.clone(), prefix.clone()));
+            }
+        }
+        ok_list.sort_by_key(|(_, _, elapsed)| *elapsed);
+        let mut ranked: Vec<(String, String)> = ok_list
+            .into_iter()
+            .map(|(id, prefix, _)| (id, prefix))
+            .collect();
+        ranked.extend(bad);
+        ranked
+    }
+
     /// 近 5 期带 APK 的正式版本（含各版本更新说明）
     pub async fn history(&self, app: &AppHandle) -> Result<Value, String> {
-        let repo = self.inner.lock().unwrap().config.repo.clone();
+        let config = self.inner.lock().unwrap().config.clone();
+        let repo = config.repo.clone();
         let url = format!("https://api.github.com/repos/{repo}/releases?per_page=25");
-        let resp = self
-            .client
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await
-            .map_err(|e| format!("请求版本记录失败：{e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("版本记录返回 HTTP {}", resp.status().as_u16()));
-        }
-        let list: Vec<Value> = resp
-            .json()
-            .await
-            .map_err(|e| format!("解析版本记录失败：{e}"))?;
+        let list: Vec<Value> = self.fetch_json(&url, &config).await?;
         let history: Vec<Value> = list
             .iter()
             .map(Self::parse_release)
@@ -528,17 +673,8 @@ impl AndroidUpdate {
             Some(tag) => format!("https://api.github.com/repos/{repo}/releases/tags/{tag}"),
             None => format!("https://api.github.com/repos/{repo}/releases/latest"),
         };
-        let resp = self
-            .client
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await
-            .map_err(|e| format!("请求更新源失败：{e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("更新源返回 HTTP {}", resp.status().as_u16()));
-        }
-        let v: Value = resp.json().await.map_err(|e| format!("解析发布信息失败：{e}"))?;
+        let config = self.inner.lock().unwrap().config.clone();
+        let v: Value = self.fetch_json(&url, &config).await?;
         Ok(Self::parse_release(&v))
     }
 
@@ -634,7 +770,7 @@ impl AndroidUpdate {
         self.emit(app);
         drop(_guard);
         if auto_download || resume {
-            return self.download(app, None).await;
+            return self.run_download(app, None, true).await;
         }
         snap
     }
@@ -642,8 +778,15 @@ impl AndroidUpdate {
     /// 启动后自动检查 + 周期检查（与桌面端一致，默认开启）
     pub async fn auto_check(&self, app: &AppHandle) {
         let mut delay = Duration::from_secs(10);
+        let mut retries = 0u32;
         loop {
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                _ = self.reschedule.notified() => {
+                    delay = Duration::from_secs(2);
+                    continue;
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
             let (enabled, interval) = {
                 let inner = self.inner.lock().unwrap();
                 (inner.config.enabled, inner.config.interval_hours.clamp(1, 72))
@@ -652,26 +795,38 @@ impl AndroidUpdate {
                 self.check(app).await;
             }
             let mut next = interval * 3600;
-            // 下载因断网失败且 .part 断点仍在：30 秒后自动再检查并续传
+            // 检查/下载失败：按 5s→10s→20s→40s→60s 退避自动重试；
+            // 已有 .part 断点时一直保持 60 秒内自动续传，直到成功或被用户暂停。
             if enabled {
-                let pending = {
+                let (failed, partial) = {
                     let inner = self.inner.lock().unwrap();
-                    inner.phase == "error"
-                        && inner.config.enabled
-                        && inner.release.as_ref().is_some_and(|r| self.has_partial(r))
+                    (
+                        inner.phase == "error",
+                        inner.release.as_ref().is_some_and(|r| self.has_partial(r)),
+                    )
                 };
-                if pending {
-                    next = 30;
+                if failed && (partial || retries < 10) {
+                    retries = retries.saturating_add(1);
+                    next = (5u64 << (retries - 1).min(4)).min(60);
+                } else {
+                    retries = 0;
                 }
+            } else {
+                retries = 0;
             }
             delay = Duration::from_secs(next);
         }
     }
 
     pub async fn download(&self, app: &AppHandle, tag: Option<String>) -> Value {
+        self.run_download(app, tag, false).await
+    }
+
+    async fn run_download(&self, app: &AppHandle, tag: Option<String>, from_check: bool) -> Value {
         let _guard = self.lock.lock().await;
         self.cancel.store(false, Ordering::SeqCst);
-        let repo = self.inner.lock().unwrap().config.repo.clone();
+        let config = self.inner.lock().unwrap().config.clone();
+        let repo = config.repo.clone();
         // 复用已下载的包（需与目标版本一致，避免新版本发布后误用旧包）
         {
             let inner = self.inner.lock().unwrap();
@@ -697,6 +852,9 @@ impl AndroidUpdate {
             Err(err) => {
                 let snap = self.set_phase("error", Some(err));
                 self.emit(app);
+                if !from_check {
+                    self.reschedule.notify_one();
+                }
                 return snap;
             }
         };
@@ -709,16 +867,8 @@ impl AndroidUpdate {
         let mut expected = asset.digest.as_deref().and_then(hex_digest);
         if expected.is_none() {
             if let Some(side) = release.checksum_asset(&asset) {
-                if let Ok(resp) = self
-                    .client
-                    .get(&side.url)
-                    .header("Accept", "application/octet-stream")
-                    .send()
-                    .await
-                {
-                    if let Ok(text) = resp.text().await {
-                        expected = text.split_whitespace().next().and_then(hex_digest);
-                    }
+                if let Some(text) = self.fetch_text(&side.url, &config).await {
+                    expected = text.split_whitespace().next().and_then(hex_digest);
                 }
             }
         }
@@ -745,18 +895,13 @@ impl AndroidUpdate {
         }
         self.emit(app);
 
-        let channels = {
-            let inner = self.inner.lock().unwrap();
-            let list = Self::channels(&inner.config);
-            if list.is_empty() {
-                vec![("direct".to_string(), String::new())]
-            } else {
-                list
-            }
-        };
-
         let result: Result<bool, String> = async {
             let _ = tokio::fs::create_dir_all(&self.dir).await;
+            // 自动探测：并发测试各通道对当前 APK 的可用性与延迟，优先使用最快的镜像
+            let mut channels = self.ranked_channels(&config, &asset.url).await;
+            if channels.is_empty() {
+                channels = vec![("direct".to_string(), String::new())];
+            }
             let existing = tokio::fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
             let total = asset.size;
             let mut received = if existing > 0 && existing <= total { existing } else { 0 };
@@ -868,6 +1013,11 @@ impl AndroidUpdate {
                         waited += step;
                     }
                     channel_idx = 0;
+                    // 每轮重试前重新探测，网络恢复/镜像变化后自动切到最快通道
+                    channels = self.ranked_channels(&config, &asset.url).await;
+                    if channels.is_empty() {
+                        channels = vec![("direct".to_string(), String::new())];
+                    }
                     continue 'download;
                 }
                 let (channel_id, prefix) = channels[channel_idx].clone();
@@ -901,6 +1051,9 @@ impl AndroidUpdate {
                             .await
                             .map_err(|e| AttemptError::Retry(format!("下载失败：{e}")))?;
                         let status = resp.status();
+                        // 断点续传：支持 Range 的通道直接 206 追加；不支持 Range 返回 200 时跳过已下载前缀再追加，
+                        // 避免每次断线都从头重下。
+                        let mut skip = 0u64;
                         if received > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
                             let expected_range =
                                 format!("bytes {received}-{}/{}", total - 1, total);
@@ -927,15 +1080,7 @@ impl AndroidUpdate {
                             ));
                         } else if status.is_success() {
                             if received > 0 {
-                                // 服务端忽略 Range：从头重新下载
-                                file = Some(
-                                    tokio::fs::File::create(&part_path).await.map_err(|e| {
-                                        AttemptError::Abort(format!("创建临时文件失败：{e}"))
-                                    })?,
-                                );
-                                hasher = Sha256::new();
-                                received = 0;
-                                last_bytes = 0;
+                                skip = received;
                             }
                         } else {
                             let code = status.as_u16();
@@ -946,6 +1091,8 @@ impl AndroidUpdate {
                                 AttemptError::Fatal(msg)
                             });
                         }
+                        let mut window_start = Instant::now();
+                        let mut window_bytes = received;
                         let mut stream = resp.bytes_stream();
                         while let Some(chunk) = stream.next().await {
                             if self.cancel.load(Ordering::SeqCst) {
@@ -954,8 +1101,20 @@ impl AndroidUpdate {
                                 }
                                 return Err(AttemptError::Retry("已暂停下载".into()));
                             }
-                            let bytes = chunk
+                            let mut bytes = chunk
                                 .map_err(|e| AttemptError::Retry(format!("下载中断：{e}")))?;
+                            if skip > 0 {
+                                let cut = skip.min(bytes.len() as u64) as usize;
+                                skip -= cut as u64;
+                                if cut == bytes.len() {
+                                    continue;
+                                }
+                                bytes = bytes.slice(cut..);
+                                if skip == 0 {
+                                    window_start = Instant::now();
+                                    window_bytes = received;
+                                }
+                            }
                             if received + bytes.len() as u64 > total {
                                 return Err(AttemptError::Fatal(
                                     "安装包大小超过发布清单中的值".into(),
@@ -984,6 +1143,22 @@ impl AndroidUpdate {
                                     }));
                                 }
                                 self.emit(app);
+                            }
+                            if received < total
+                                && skip == 0
+                                && window_start.elapsed() >= SLOW_WINDOW
+                            {
+                                if received.saturating_sub(window_bytes) < SLOW_MIN_BYTES {
+                                    if let Some(f) = file.as_mut() {
+                                        let _ = f.flush().await;
+                                    }
+                                    return Err(AttemptError::Fatal(format!(
+                                        "通道速度过慢（{} KB/s），已切换",
+                                        (received.saturating_sub(window_bytes) / 1024).max(1)
+                                    )));
+                                }
+                                window_start = Instant::now();
+                                window_bytes = received;
                             }
                         }
                         if received >= total {
@@ -1151,6 +1326,10 @@ impl AndroidUpdate {
                     };
                     let snap = self.set_phase("error", Some(msg));
                     self.emit(app);
+                    // 手动下载失败时唤醒自动检查循环，尽快进入退避重试/断点续传
+                    if !from_check {
+                        self.reschedule.notify_one();
+                    }
                     snap
                 }
             }

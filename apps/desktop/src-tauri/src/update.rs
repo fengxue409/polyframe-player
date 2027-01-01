@@ -15,6 +15,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::{
     fs,
@@ -25,7 +26,17 @@ use tokio::{
 };
 
 const REPO: &str = "fengxue409/polyframe-player";
-const MIRRORS: [&str; 4] = ["gh-proxy.com", "ghfast.top", "ghproxy.net", "gh.llkk.cc"];
+/// 内置 GitHub 代理候选：启动下载前会并发探测可用性与延迟，自动选用最快通道
+const MIRRORS: [&str; 8] = [
+    "gh-proxy.com",
+    "gh-proxy.org",
+    "ghfast.top",
+    "ghproxy.net",
+    "ghfile.geekertao.top",
+    "gh.llkk.cc",
+    "github.moeyy.xyz",
+    "ghproxy.cc",
+];
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -123,14 +134,18 @@ pub struct Updater {
 
 type Result<T> = std::result::Result<T, String>;
 
-/// 单次传输失败：区分可自动重试（网络抖动/5xx/断流）与不可重试（4xx/磁盘/校验类）
+/// 单次传输失败：区分可自动重试（网络抖动/5xx/断流）、应换通道（过慢）与不可重试（4xx/磁盘/校验类）
 struct TransferError {
     message: String,
     retryable: bool,
+    switch: bool,
 }
 
 const TRANSFER_MAX_ATTEMPTS: u32 = 20;
 const TRANSFER_MAX_NO_PROGRESS: u32 = 3;
+/// 连续 15 秒平均速度低于 16KB/s 视为该通道过慢，自动切换到下一个通道继续断点续传
+const SLOW_WINDOW: Duration = Duration::from_secs(15);
+const SLOW_MIN_BYTES: u64 = 240 * 1024;
 
 fn error(err: impl std::fmt::Display) -> String {
     err.to_string()
@@ -453,6 +468,7 @@ impl Updater {
             return;
         }
         let mut delay = Duration::from_secs(10);
+        let mut retries = 0u32;
         loop {
             tokio::select! {
                 _ = self.reschedule.notified() => delay = Duration::from_secs(2),
@@ -460,19 +476,27 @@ impl Updater {
                     let config = self.state().config.clone();
                     if config.enabled { self.check(app).await; }
                     let mut next = config.interval_hours.clamp(1, 72) * 3600;
-                    // 下载因断网失败且 .part 断点仍在：30 秒后自动再检查并续传
+                    // 检查/下载失败：按 5s→10s→20s→40s→60s 退避自动重试；
+                    // 已有 .part 断点时一直保持 60 秒内自动续传，直到成功或被用户暂停。
                     if config.enabled {
-                        let pending = {
+                        let (failed, partial) = {
                             let state = self.state();
-                            state.phase == "error"
-                                && state
+                            (
+                                state.phase == "error",
+                                state
                                     .latest
                                     .clone()
-                                    .is_some_and(|latest| self.has_partial(&config, &latest))
+                                    .is_some_and(|latest| self.has_partial(&config, &latest)),
+                            )
                         };
-                        if pending {
-                            next = 30;
+                        if failed && (partial || retries < 10) {
+                            retries = retries.saturating_add(1);
+                            next = (5u64 << (retries - 1).min(4)).min(60);
+                        } else {
+                            retries = 0;
                         }
+                    } else {
+                        retries = 0;
                     }
                     delay = Duration::from_secs(next);
                 }
@@ -509,21 +533,51 @@ impl Updater {
         Url::parse(&format!("https://api.github.com/repos/{repo}/releases")).map_err(error)
     }
 
-    async fn official<T: serde::de::DeserializeOwned>(&self, url: Url) -> Result<T> {
-        let response = self
-            .client
-            .get(url)
-            .header(ACCEPT, "application/vnd.github+json")
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(error)?
-            .error_for_status()
-            .map_err(error)?;
-        if response.url().host_str() != Some("api.github.com") {
-            return Err("更新元数据重定向到未知站点".into());
+    /// 元数据请求：直连 + 内置/自定义代理并发竞速，谁先返回有效 JSON 用谁（官方 API 慢或被墙时自动走代理）
+    async fn fetch_json<T: serde::de::DeserializeOwned + Send + 'static>(
+        &self,
+        url: Url,
+        config: &Config,
+    ) -> Result<T> {
+        let mut tasks = FuturesUnordered::new();
+        for (id, prefix) in Self::channels(config) {
+            let client = self.client.clone();
+            let target = if prefix.is_empty() {
+                url.to_string()
+            } else {
+                format!("{prefix}{url}")
+            };
+            tasks.push(async move {
+                let resp = client
+                    .get(&target)
+                    .header(ACCEPT, "application/vnd.github+json")
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                    .map_err(|e| format!("{id}：{e}"))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    return Err(format!("{id}：HTTP {}", status.as_u16()));
+                }
+                let value = resp
+                    .json::<T>()
+                    .await
+                    .map_err(|e| format!("{id}：解析失败 {e}"))?;
+                Ok((id, value))
+            });
         }
-        response.json().await.map_err(error)
+        let mut last = String::new();
+        while let Some(result) = tasks.next().await {
+            match result {
+                Ok((_id, value)) => return Ok(value),
+                Err(err) => last = err,
+            }
+        }
+        Err(if last.is_empty() {
+            "更新源不可用".into()
+        } else {
+            format!("更新源不可用（{last}）")
+        })
     }
 
     async fn release(&self, repo: &str, tag: Option<&str>) -> Result<Release> {
@@ -533,11 +587,77 @@ impl Updater {
         } else {
             url.path_segments_mut().unwrap().push("latest");
         }
-        let release: Release = self.official(url).await?;
+        let config = self.state().config.clone();
+        let release: Release = self.fetch_json(url, &config).await?;
         if tag.is_some_and(|tag| tag != release.tag_name) {
             return Err("更新源返回了不同的版本".into());
         }
         Ok(release)
+    }
+
+    /// 并发探测各通道对当前安装包的可用性与延迟，按「可用且快」优先排序，失败通道保留兜底
+    async fn ranked_channels(&self, config: &Config, asset_url: &str) -> Vec<(String, String)> {
+        let list = Self::channels(config);
+        if list.len() <= 1 {
+            return list;
+        }
+        let mut tasks = FuturesUnordered::new();
+        for (id, prefix) in &list {
+            let client = self.client.clone();
+            let target = format!("{prefix}{asset_url}");
+            let id = id.clone();
+            tasks.push(async move {
+                let started = Instant::now();
+                let ok = match client
+                    .get(&target)
+                    .header(RANGE, "bytes=0-1023")
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status == StatusCode::PARTIAL_CONTENT || status.is_success() {
+                            resp.bytes().await.is_ok_and(|b| !b.is_empty())
+                        } else {
+                            false
+                        }
+                    }
+                    Err(_) => false,
+                };
+                (id, ok, started.elapsed())
+            });
+        }
+        let mut ok_list: Vec<(String, String, Duration)> = Vec::new();
+        let mut bad: Vec<(String, String)> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        let collect = async {
+            while let Some((id, ok, elapsed)) = tasks.next().await {
+                seen.push(id.clone());
+                let Some((_, prefix)) = list.iter().find(|(cid, _)| *cid == id) else {
+                    continue;
+                };
+                if ok {
+                    ok_list.push((id, prefix.clone(), elapsed));
+                } else {
+                    bad.push((id, prefix.clone()));
+                }
+            }
+        };
+        // 最多等 2.5 秒：已返回的按延迟排序，仍未响应的通道放到最后兜底，避免个别死代理拖慢开始下载
+        let _ = tokio::time::timeout(Duration::from_millis(2500), collect).await;
+        for (id, prefix) in &list {
+            if !seen.iter().any(|s| s == id) {
+                bad.push((id.clone(), prefix.clone()));
+            }
+        }
+        ok_list.sort_by_key(|(_, _, elapsed)| *elapsed);
+        let mut ranked: Vec<(String, String)> = ok_list
+            .into_iter()
+            .map(|(id, prefix, _)| (id, prefix))
+            .collect();
+        ranked.extend(bad);
+        ranked
     }
 
     pub async fn check(&self, app: &AppHandle) -> Value {
@@ -554,7 +674,7 @@ impl Updater {
             let ver = version(&release.tag_name).ok_or("发布版本号无效")?;
             self.change(app, |state| {
                 state.latest = Some(release.clone());
-                state.channel = "direct".into();
+                state.channel = String::new();
             });
             if ver <= self.version {
                 self.phase(app, "uptodate", String::new());
@@ -637,6 +757,8 @@ impl Updater {
                     format!("下载更新失败：{err}")
                 };
                 self.phase(app, "error", msg);
+                // 唤醒自动检查循环，尽快进入退避重试/断点续传
+                self.reschedule.notify_one();
             }
         }
         self.snapshot()
@@ -667,9 +789,16 @@ impl Updater {
         fs::create_dir_all(&self.dir).await.map_err(error)?;
         let file = self.dir.join(format!("{}-{}", &expected[..16], asset.name));
         let part = suffix(&file, ".part");
+        // 断点续传：初始进度直接显示已有 .part 大小，探测通道期间也不会掉回 0
+        let mut existing = fs::metadata(&part).await.map_or(0, |m| m.len());
+        if existing > asset.size {
+            let _ = fs::remove_file(&part).await;
+            existing = 0;
+        }
         self.change(app, |data| {
             data.phase = "downloading";
-            data.progress = Some(json!({ "received": 0, "total": asset.size, "speed": 0 }));
+            data.channel = String::new();
+            data.progress = Some(json!({ "received": existing, "total": asset.size, "speed": 0 }));
         });
         if !fs::metadata(&file)
             .await
@@ -686,7 +815,8 @@ impl Updater {
                     // 多轮通道尝试之间留出退避，覆盖瞬时断网；每轮都会从当前 .part 断点续传
                     sleep(Duration::from_secs(1u64 << round)).await;
                 }
-                for (id, prefix) in Self::channels(config) {
+                // 每轮重新探测，自动挑选当前最快可用通道（官方直连慢/被墙时自动走代理）
+                for (id, prefix) in self.ranked_channels(config, &asset.browser_download_url).await {
                     if self.cancel.load(Ordering::SeqCst) {
                         return Err("已暂停下载".into());
                     }
@@ -787,7 +917,8 @@ impl Updater {
                     } else {
                         no_progress += 1;
                     }
-                    if !err.retryable
+                    if err.switch
+                        || !err.retryable
                         || no_progress >= TRANSFER_MAX_NO_PROGRESS
                         || attempts >= TRANSFER_MAX_ATTEMPTS
                     {
@@ -827,10 +958,12 @@ impl Updater {
         let fatal = |message: String| TransferError {
             message,
             retryable: false,
+            switch: false,
         };
         let retry = |message: String| TransferError {
             message,
             retryable: true,
+            switch: false,
         };
         let mut offset = fs::metadata(file).await.map_or(0, |m| m.len());
         if offset == total {
@@ -845,6 +978,9 @@ impl Updater {
         }
         let mut resp: Response = request.send().await.map_err(|e| retry(error(e)))?;
         let status = resp.status();
+        // 断点续传：支持 Range 的通道直接 206 追加；不支持 Range 返回 200 时跳过已下载前缀再追加，
+        // 避免每次断线都从头重下。
+        let mut skip = 0u64;
         if status == StatusCode::PARTIAL_CONTENT {
             let valid = resp
                 .headers()
@@ -859,13 +995,18 @@ impl Updater {
             let _ = fs::remove_file(file).await;
             return Err(retry("服务器拒绝断点范围，已清空断点重下".into()));
         } else if status.is_success() {
-            offset = 0;
+            if offset > 0 {
+                skip = offset;
+            } else {
+                offset = 0;
+            }
         } else {
             let retryable =
                 status.as_u16() == 408 || status.as_u16() == 429 || status.is_server_error();
             return Err(TransferError {
                 message: format!("下载失败：HTTP {}", status.as_u16()),
                 retryable,
+                switch: false,
             });
         }
         let mut output = fs::OpenOptions::new()
@@ -879,8 +1020,10 @@ impl Updater {
         let mut received = offset;
         let mut last = Instant::now();
         let mut last_bytes = offset;
+        let mut window_start = Instant::now();
+        let mut window_bytes = offset;
         loop {
-            let chunk = match resp.chunk().await {
+            let mut chunk = match resp.chunk().await {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(err) => {
@@ -891,6 +1034,18 @@ impl Updater {
             if self.cancel.load(Ordering::SeqCst) {
                 let _ = output.flush().await;
                 return Err(fatal("已暂停下载".into()));
+            }
+            if skip > 0 {
+                let cut = skip.min(chunk.len() as u64) as usize;
+                skip -= cut as u64;
+                if cut == chunk.len() {
+                    continue;
+                }
+                chunk = chunk.slice(cut..);
+                if skip == 0 {
+                    window_start = Instant::now();
+                    window_bytes = received;
+                }
             }
             received += chunk.len() as u64;
             if received > total {
@@ -913,6 +1068,25 @@ impl Updater {
                 last = Instant::now();
                 last_bytes = received;
             }
+            if received < total
+                && skip == 0
+                && window_start.elapsed() >= SLOW_WINDOW
+            {
+                if received.saturating_sub(window_bytes) < SLOW_MIN_BYTES {
+                    let _ = output.flush().await;
+                    return Err(TransferError {
+                        message: format!(
+                            "通道速度过慢（{} KB/s），已切换",
+                            (received.saturating_sub(window_bytes) / 1024)
+                                .max(1)
+                        ),
+                        retryable: true,
+                        switch: true,
+                    });
+                }
+                window_start = Instant::now();
+                window_bytes = received;
+            }
         }
         if let Err(err) = output.sync_all().await {
             return Err(fatal(error(err)));
@@ -928,7 +1102,7 @@ impl Updater {
         let config = self.state().config.clone();
         let mut url = Self::api_url(&config.repo)?;
         url.query_pairs_mut().append_pair("per_page", "25");
-        let releases: Vec<Release> = self.official(url).await?;
+        let releases: Vec<Release> = self.fetch_json(url, &config).await?;
         let history: Vec<_> = releases
             .iter()
             .filter(|r| r.asset(&config.repo, self.form == "portable").is_some())
@@ -947,18 +1121,39 @@ impl Updater {
         let config = self.state().config.clone();
         let mut url = Self::api_url(&config.repo)?;
         url.path_segments_mut().unwrap().push("latest");
-        let mut probes = Vec::new();
-        for (id, prefix) in Self::channels(&config) {
-            let start = Instant::now();
-            let result = self
-                .client
-                .get(format!("{prefix}{url}"))
-                .timeout(Duration::from_secs(8))
-                .send()
-                .await
-                .and_then(Response::error_for_status);
-            probes.push(json!({ "id": id, "prefix": prefix, "ok": result.is_ok(), "ms": start.elapsed().as_millis(), "error": result.err().map(error) }));
+        let channels = Self::channels(&config);
+        let mut tasks = FuturesUnordered::new();
+        for (id, prefix) in channels.clone() {
+            let client = self.client.clone();
+            let target = format!("{prefix}{url}");
+            tasks.push(async move {
+                let start = Instant::now();
+                let result = client
+                    .get(&target)
+                    .timeout(Duration::from_secs(6))
+                    .send()
+                    .await
+                    .and_then(Response::error_for_status);
+                let ms = start.elapsed().as_millis();
+                json!({
+                    "id": id,
+                    "prefix": prefix,
+                    "ok": result.is_ok(),
+                    "ms": ms,
+                    "error": result.err().map(error)
+                })
+            });
         }
+        let mut probes = Vec::new();
+        while let Some(item) = tasks.next().await {
+            probes.push(item);
+        }
+        probes.sort_by_key(|p| {
+            (
+                !p["ok"].as_bool().unwrap_or(false),
+                p["ms"].as_u64().unwrap_or(u64::MAX),
+            )
+        });
         Ok(probes)
     }
 

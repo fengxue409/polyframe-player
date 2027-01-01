@@ -1590,8 +1590,8 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
             <section class="card">
               <h3>更新源与通道</h3>
               <p class="note">
-                更新源为 GitHub Releases；直连不通时按下方通道逐个降级（镜像前缀 + 完整 GitHub URL），
-                成功的通道会被记住、下次优先使用。
+                更新源为 GitHub Releases；下载前自动并发探测直连与镜像代理，优先选用最快可用通道；
+                断流后自动从断点续传并退避重试，成功的通道会被记住、下次优先使用。
               </p>
               <div class="upd-src">
                 <input v-model="repoDraft" class="w-repo mono" placeholder="owner/repo（GitHub 仓库）" spellcheck="false" />

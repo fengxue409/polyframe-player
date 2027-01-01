@@ -391,6 +391,8 @@ function handleKey(key: string, repeat: number): void {
     }
     const inControls = activeOk && !!active!.closest('.m-player-controls')
     if (inControls) {
+      // 通知播放页重置控制条自动隐藏计时
+      window.dispatchEvent(new CustomEvent('pf-player-activity'))
       if (key === 'up' || key === 'down' || key === 'left' || key === 'right') {
         move(key)
         return
