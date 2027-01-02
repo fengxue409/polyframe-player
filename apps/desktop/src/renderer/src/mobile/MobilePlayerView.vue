@@ -67,6 +67,18 @@ const seekFlash = ref('')
 let seekFlashTimer: number | null = null
 const tvHint = ref('')
 let tvHintTimer: number | null = null
+/** 打开播放页时在上方提示 5 秒：视频内的广告不可信 */
+const AD_WARNING_MS = 5000
+const adWarning = ref(false)
+let adWarningTimer: number | null = null
+function showAdWarning(): void {
+  adWarning.value = true
+  if (adWarningTimer !== null) window.clearTimeout(adWarningTimer)
+  adWarningTimer = window.setTimeout(() => {
+    adWarningTimer = null
+    adWarning.value = false
+  }, AD_WARNING_MS)
+}
 
 const ctx = computed(() => catalog.playCtx)
 const queue = computed(() => catalog.queue)
@@ -1001,6 +1013,7 @@ onMounted(() => {
     if (isExo.value) void syncRectNow()
   })
   if (store.engine === 'exo') void syncRectNow()
+  showAdWarning()
   showControls()
   landscape.value = window.innerWidth > window.innerHeight
   if (document.documentElement.dataset.tv === '1') {
@@ -1024,6 +1037,7 @@ onBeforeUnmount(() => {
   if (tapTimer) window.clearTimeout(tapTimer)
   if (seekFlashTimer) window.clearTimeout(seekFlashTimer)
   if (tvHintTimer) window.clearTimeout(tvHintTimer)
+  if (adWarningTimer !== null) window.clearTimeout(adWarningTimer)
   flushProgress()
   store.stop()
   void detachSurface()
@@ -1054,6 +1068,16 @@ onBeforeUnmount(() => {
       ></video>
 
       <DanmakuLayer ref="dmLayer" :video="isExo ? null : videoEl" :duration="mediaDuration" />
+
+      <!-- 打开播放页时在上方提示 5 秒：视频内的广告不可信 -->
+      <div v-if="adWarning" class="m-ad-warning" role="alert">
+        <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+          <path d="M12 2.6 2.2 20.2h19.6L12 2.6Z" fill="currentColor" />
+          <path d="M12 9v5.2" stroke="#2b1b00" stroke-width="2.2" stroke-linecap="round" />
+          <circle cx="12" cy="17.1" r="1.2" fill="#2b1b00" />
+        </svg>
+        <span>视频内所有广告均不可信，请勿轻信</span>
+      </div>
 
       <!-- 手势层 -->
       <div class="m-tap-layer" @pointerdown="onPointerDown" @pointerup="onPointerUp"></div>

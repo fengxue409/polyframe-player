@@ -844,6 +844,11 @@ html[data-tv='1'] .m-stage-hint.is-tv-hint {
   font-size: 15px;
   line-height: 1.5;
 }
+html[data-tv='1'] .m-ad-warning {
+  top: calc(env(safe-area-inset-top) + 18px);
+  padding: 11px 20px;
+  font-size: 15px;
+}
 
 html[data-tv='1'] .m-player-error {
   width: min(760px, 82%);

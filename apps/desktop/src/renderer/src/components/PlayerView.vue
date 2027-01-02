@@ -527,6 +527,26 @@ const gapHint = ref('')
 let gapHintTimer: number | null = null
 let lastGapLogAt = 0
 
+/** 打开播放页时在画面上方提示 5 秒：视频内的广告不可信 */
+const AD_WARNING_MS = 5000
+const adWarning = ref(false)
+let adWarningTimer: number | null = null
+function showAdWarning(): void {
+  adWarning.value = true
+  if (adWarningTimer !== null) window.clearTimeout(adWarningTimer)
+  adWarningTimer = window.setTimeout(() => {
+    adWarningTimer = null
+    adWarning.value = false
+  }, AD_WARNING_MS)
+}
+watch(
+  () => store.route === 'player',
+  (active) => {
+    if (active) showAdWarning()
+  },
+  { immediate: true }
+)
+
 function jumpBufferedGap(): boolean {
   const v = videoEl.value
   if (!v || store.engine !== 'hls' || store.miniActive || !store.playing || v.seeking || v.paused) return false
@@ -2278,6 +2298,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   if (seekTimer !== null) window.clearTimeout(seekTimer)
   if (seekHintTimer !== null) window.clearTimeout(seekHintTimer)
+  if (adWarningTimer !== null) window.clearTimeout(adWarningTimer)
   // P56 空闲收起的心跳 / 音量推送的计时器
   if (fsIdleTick !== null) window.clearInterval(fsIdleTick)
   if (volPushTimer !== null) window.clearTimeout(volPushTimer)
@@ -2898,6 +2919,20 @@ function pct(x: number): string {
           ></video>
           <!-- P11 弹幕层：pointer-events:none，不挡控制条 -->
           <DanmakuLayer ref="dmLayer" :video="videoEl" :duration="mediaDuration" />
+          <!-- 打开播放页时在画面上方提示 5 秒：视频内的广告不可信 -->
+          <div
+            v-if="adWarning && !store.miniActive"
+            class="ad-warning"
+            :class="{ 'below-topbar': winMaximized || isFullscreen }"
+            role="alert"
+          >
+            <svg class="ad-warning-ico" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+              <path d="M12 2.6 2.2 20.2h19.6L12 2.6Z" fill="currentColor" />
+              <path d="M12 9v5.2" stroke="#2b1b00" stroke-width="2.2" stroke-linecap="round" />
+              <circle cx="12" cy="17.1" r="1.2" fill="#2b1b00" />
+            </svg>
+            <span>视频内所有广告均不可信，请勿轻信</span>
+          </div>
           <!-- P48：← → 跳转的即时反馈（1.1s 后自动消失，不占布局、不挡控制条） -->
           <div v-if="seekHint" class="seek-hint">{{ seekHint }}</div>
           <!-- 失败分片兜底：自动跨过缓冲缺口时给一句反馈（2.6s 自动消失） -->
@@ -4142,6 +4177,50 @@ video {
   white-space: nowrap;
   pointer-events: none;
   z-index: 7;
+}
+/* 打开播放页时的广告可信度提示：画面上方居中，5 秒后自动消失，不拦截点击 */
+.ad-warning {
+  position: absolute;
+  left: 50%;
+  top: 14px;
+  transform: translateX(-50%);
+  z-index: 8;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 32px);
+  padding: 9px 16px;
+  border: 1px solid rgb(255 196 0 / 0.55);
+  border-radius: 999px;
+  background: rgb(38 26 4 / 0.9);
+  color: #fff0c2;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.45);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  animation: ad-warning-in 200ms var(--ease);
+}
+/* 最大化/全屏时顶部有标题信息条，提示条下移避免重叠 */
+.ad-warning.below-topbar {
+  top: 84px;
+}
+.ad-warning-ico {
+  flex: none;
+  color: #ffc24b;
+}
+@keyframes ad-warning-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -8px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
 }
 /*
  * 片头/片尾跳过按钮：压在画面右下角、控制条上方，与控制条自动收起无关（fsIdle 时也显示）。
