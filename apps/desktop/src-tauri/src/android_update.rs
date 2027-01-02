@@ -2,6 +2,7 @@
 //! 检查最新 Release → 选择 arm64/universal APK → 流式下载并校验 SHA256 →
 //! 调起系统安装器（Kotlin PolyframePlugin.installApk）。
 use futures_util::{stream::FuturesUnordered, StreamExt};
+use reqwest::header::{ACCEPT, CONTENT_RANGE, RANGE};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -42,20 +43,25 @@ impl Default for Config {
     }
 }
 
-/// 内置 GitHub 代理候选：下载前会并发探测可用性与延迟，自动选用最快通道
-const MIRRORS: [&str; 8] = [
-    "gh-proxy.com",
+/// 内置 GitHub 代理候选：下载前会并发实测吞吐与断点续传能力，自动选用最快通道
+const MIRRORS: [&str; 10] = [
+    "edgeone.gh-proxy.org",
+    "cdn.gh-proxy.org",
     "gh-proxy.org",
-    "ghfast.top",
-    "ghproxy.net",
-    "ghfile.geekertao.top",
-    "gh.llkk.cc",
-    "github.moeyy.xyz",
-    "ghproxy.cc",
+    "gh-proxy.com",
+    "wget.la",
+    "ghm.078465.xyz",
+    "fastgit.cc",
+    "gh.nxnow.top",
+    "tvv.tw",
+    "ghproxy.monkeyray.net",
 ];
-/// 连续 15 秒平均速度低于 16KB/s 视为该通道过慢，自动切换到下一个通道继续断点续传
+/// 连续 15 秒平均速度低于 16KB/s 或不足最快通道测速的 1/4，视为该通道过慢，自动切换并继续断点续传
 const SLOW_WINDOW: Duration = Duration::from_secs(15);
 const SLOW_MIN_BYTES: u64 = 240 * 1024;
+/// 通道测速：并发拉取安装包中段真实数据，按实测吞吐排序（响应快不代表下载快）
+const PROBE_SAMPLE_BYTES: u64 = 256 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Clone)]
 struct Asset {
@@ -199,6 +205,32 @@ enum AttemptError {
     Retry(String),
     Fatal(String),
     Abort(String),
+}
+
+/// 单个下载通道的测速与断点续传能力探测结果
+#[derive(Clone)]
+struct ChannelProbe {
+    id: String,
+    prefix: String,
+    ok: bool,
+    range: bool,
+    speed: u64,
+    ms: u128,
+    error: String,
+}
+
+impl ChannelProbe {
+    fn direct() -> Self {
+        Self {
+            id: "direct".into(),
+            prefix: String::new(),
+            ok: true,
+            range: true,
+            speed: 0,
+            ms: 0,
+            error: String::new(),
+        }
+    }
 }
 
 impl AndroidUpdate {
@@ -572,69 +604,152 @@ impl AndroidUpdate {
         None
     }
 
-    /// 并发探测各通道对当前 APK 的可用性与延迟，按「可用且快」优先排序，失败通道保留兜底
-    async fn ranked_channels(&self, config: &Config, asset_url: &str) -> Vec<(String, String)> {
+    /// 并发测速：向每个通道请求 APK 中段的一段真实数据（开放 Range，同时验证断点续传能力），
+    /// 按实测吞吐排序；优先只保留支持断点续传的可用通道，全部不支持时才降级。
+    async fn probe_channels(&self, config: &Config, asset_url: &str, total: u64) -> Vec<ChannelProbe> {
         let list = Self::channels(config);
-        if list.len() <= 1 {
-            return list;
-        }
         let mut tasks = FuturesUnordered::new();
-        for (id, prefix) in &list {
+        for (id, prefix) in list {
             let client = self.client.clone();
             let target = format!("{prefix}{asset_url}");
-            let id = id.clone();
             tasks.push(async move {
                 let started = Instant::now();
-                let ok = match client
-                    .get(&target)
-                    .header("Range", "bytes=0-1023")
-                    .timeout(Duration::from_secs(5))
-                    .send()
-                    .await
-                {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        if status == reqwest::StatusCode::PARTIAL_CONTENT || status.is_success() {
-                            resp.bytes().await.is_ok_and(|b| !b.is_empty())
-                        } else {
-                            false
+                let sample = PROBE_SAMPLE_BYTES.min(total.max(1));
+                // 从文件中间发起开放 Range 请求，验证服务器确实支持任意偏移续传
+                let start = if total > sample * 2 { total / 3 } else { 0 };
+                let target_bytes = sample.min(total.saturating_sub(start));
+                let expected_range = format!("bytes {start}-{}/{total}", total.saturating_sub(1));
+                let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
+                let mut range_ok = false;
+                let mut bytes = 0u64;
+                let mut body_started = started;
+                let result: std::result::Result<(), String> = async {
+                    let request = client
+                        .get(&target)
+                        .header(RANGE, format!("bytes={start}-"))
+                        .header(ACCEPT, "application/octet-stream");
+                    let resp = tokio::time::timeout_at(deadline, request.send())
+                        .await
+                        .map_err(|_| "连接超时".to_string())?
+                        .map_err(|e| e.to_string())?;
+                    let status = resp.status();
+                    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                        let content_range = resp
+                            .headers()
+                            .get(CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok());
+                        if content_range != Some(expected_range.as_str()) {
+                            return Err(format!(
+                                "断点范围无效（{}）",
+                                content_range.unwrap_or_default()
+                            ));
+                        }
+                        range_ok = true;
+                    } else if status.is_success() {
+                        // 服务器忽略 Range：仍可用，但不支持断点续传
+                        range_ok = false;
+                    } else {
+                        return Err(format!("HTTP {}", status.as_u16()));
+                    }
+                    body_started = Instant::now();
+                    let mut resp = resp;
+                    while bytes < target_bytes {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match tokio::time::timeout(remaining, resp.chunk()).await {
+                            Ok(Ok(Some(chunk))) => bytes += chunk.len() as u64,
+                            Ok(Ok(None)) => break,
+                            Ok(Err(err)) => {
+                                if bytes == 0 {
+                                    return Err(err.to_string());
+                                }
+                                break;
+                            }
+                            Err(_) => break,
                         }
                     }
-                    Err(_) => false,
+                    if bytes == 0 {
+                        return Err("未收到数据".into());
+                    }
+                    Ok(())
+                }
+                .await;
+                let elapsed = started.elapsed();
+                let body_elapsed = body_started.elapsed();
+                let speed = if result.is_ok() {
+                    (bytes as f64 / body_elapsed.as_secs_f64().max(0.001)) as u64
+                } else {
+                    0
                 };
-                (id, ok, started.elapsed())
+                ChannelProbe {
+                    id,
+                    prefix,
+                    ok: result.is_ok(),
+                    range: range_ok,
+                    speed,
+                    ms: elapsed.as_millis(),
+                    error: result.err().unwrap_or_default(),
+                }
             });
         }
-        let mut ok_list: Vec<(String, String, Duration)> = Vec::new();
-        let mut bad: Vec<(String, String)> = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
-        let collect = async {
-            while let Some((id, ok, elapsed)) = tasks.next().await {
-                seen.push(id.clone());
-                let Some((_, prefix)) = list.iter().find(|(cid, _)| *cid == id) else {
-                    continue;
-                };
-                if ok {
-                    ok_list.push((id, prefix.clone(), elapsed));
-                } else {
-                    bad.push((id, prefix.clone()));
-                }
-            }
-        };
-        // 最多等 2.5 秒：已返回的按延迟排序，仍未响应的通道放到最后兜底，避免个别死代理拖慢开始下载
-        let _ = tokio::time::timeout(Duration::from_millis(2500), collect).await;
-        for (id, prefix) in &list {
-            if !seen.iter().any(|s| s == id) {
-                bad.push((id.clone(), prefix.clone()));
-            }
+        let mut probes = Vec::new();
+        while let Some(probe) = tasks.next().await {
+            probes.push(probe);
         }
-        ok_list.sort_by_key(|(_, _, elapsed)| *elapsed);
-        let mut ranked: Vec<(String, String)> = ok_list
-            .into_iter()
-            .map(|(id, prefix, _)| (id, prefix))
-            .collect();
-        ranked.extend(bad);
-        ranked
+        probes
+    }
+
+    fn sort_probes(probes: &mut [ChannelProbe], last_good: &str) {
+        probes.sort_by(|a, b| {
+            let rank = |p: &ChannelProbe| {
+                if p.ok && p.range {
+                    0u8
+                } else if p.ok {
+                    1
+                } else {
+                    2
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| b.speed.cmp(&a.speed))
+                .then_with(|| (a.id != last_good).cmp(&(b.id != last_good)))
+                .then_with(|| a.ms.cmp(&b.ms))
+        });
+    }
+
+    /// 按实测吞吐选源：只返回支持断点续传的可用通道（按速度降序）；
+    /// 若没有任何通道支持 Range，再降级返回普通可用通道，最后才尝试失败通道。
+    async fn ranked_channels(&self, config: &Config, asset_url: &str, total: u64) -> Vec<ChannelProbe> {
+        let list = Self::channels(config);
+        if list.len() <= 1 {
+            return list
+                .into_iter()
+                .map(|(id, prefix)| ChannelProbe {
+                    id,
+                    prefix,
+                    ok: true,
+                    range: true,
+                    speed: 0,
+                    ms: 0,
+                    error: String::new(),
+                })
+                .collect();
+        }
+        let mut probes = self.probe_channels(config, asset_url, total).await;
+        Self::sort_probes(&mut probes, &config.last_good_channel);
+        let resumable: Vec<_> = probes.iter().filter(|p| p.ok && p.range).cloned().collect();
+        if !resumable.is_empty() {
+            return resumable;
+        }
+        let fallback: Vec<_> = probes.iter().filter(|p| p.ok).cloned().collect();
+        if !fallback.is_empty() {
+            return fallback;
+        }
+        probes
     }
 
     /// 近 5 期带 APK 的正式版本（含各版本更新说明）
@@ -916,11 +1031,12 @@ impl AndroidUpdate {
 
         let result: Result<bool, String> = async {
             let _ = tokio::fs::create_dir_all(&self.dir).await;
-            // 自动探测：并发测试各通道对当前 APK 的可用性与延迟，优先使用最快的镜像
-            let mut channels = self.ranked_channels(&config, &asset.url).await;
+            // 自动测速：并发实测各通道吞吐与断点续传能力，优先使用最快且支持续传的镜像
+            let mut channels = self.ranked_channels(&config, &asset.url, asset.size).await;
             if channels.is_empty() {
-                channels = vec![("direct".to_string(), String::new())];
+                channels = vec![ChannelProbe::direct()];
             }
+            let mut best_speed = channels.iter().map(|c| c.speed).max().unwrap_or(0);
             let existing = tokio::fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
             let total = asset.size;
             let mut received = if existing > 0 && existing <= total { existing } else { 0 };
@@ -1032,14 +1148,17 @@ impl AndroidUpdate {
                         waited += step;
                     }
                     channel_idx = 0;
-                    // 每轮重试前重新探测，网络恢复/镜像变化后自动切到最快通道
-                    channels = self.ranked_channels(&config, &asset.url).await;
+                    // 每轮重试前重新测速，网络恢复/镜像变化后自动切到最快且支持续传的通道
+                    channels = self.ranked_channels(&config, &asset.url, asset.size).await;
                     if channels.is_empty() {
-                        channels = vec![("direct".to_string(), String::new())];
+                        channels = vec![ChannelProbe::direct()];
                     }
+                    best_speed = channels.iter().map(|c| c.speed).max().unwrap_or(0);
                     continue 'download;
                 }
-                let (channel_id, prefix) = channels[channel_idx].clone();
+                let channel = channels[channel_idx].clone();
+                let channel_id = channel.id.clone();
+                let prefix = channel.prefix.clone();
                 let url = format!("{prefix}{}", asset.url);
                 {
                     let mut inner = self.inner.lock().unwrap();
@@ -1167,7 +1286,10 @@ impl AndroidUpdate {
                                 && skip == 0
                                 && window_start.elapsed() >= SLOW_WINDOW
                             {
-                                if received.saturating_sub(window_bytes) < SLOW_MIN_BYTES {
+                                let min_bytes = SLOW_MIN_BYTES.max(
+                                    (best_speed / 4).saturating_mul(SLOW_WINDOW.as_secs()),
+                                );
+                                if received.saturating_sub(window_bytes) < min_bytes {
                                     if let Some(f) = file.as_mut() {
                                         let _ = f.flush().await;
                                     }
@@ -1448,15 +1570,10 @@ impl AndroidUpdate {
         self.snapshot()
     }
 
+    /// 手动测试通道：拉取最新 APK 并对各通道做真实测速与断点续传能力探测
     pub async fn probe(&self) -> Value {
-        let (repo, channels) = {
-            let inner = self.inner.lock().unwrap();
-            let mut list = Self::channels(&inner.config);
-            if list.is_empty() {
-                list.push(("direct".to_string(), String::new()));
-            }
-            (inner.config.repo.clone(), list)
-        };
+        let config = self.inner.lock().unwrap().config.clone();
+        let repo = config.repo.clone();
         let release = match self.fetch_release(&repo, None).await {
             Ok(r) => r,
             Err(err) => {
@@ -1472,37 +1589,24 @@ impl AndroidUpdate {
                 "error": "未找到 Android APK 资源"
             }]);
         };
-        let mut probes = Vec::new();
-        for (id, prefix) in channels {
-            let url = format!("{prefix}{}", asset.url);
-            let begin = Instant::now();
-            let result = self
-                .client
-                .get(&url)
-                .header("Range", "bytes=0-0")
-                .header("Accept", "application/octet-stream")
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await;
-            let ms = begin.elapsed().as_millis() as u64;
-            match result {
-                Ok(resp)
-                    if resp.status().is_success()
-                        || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT =>
-                {
-                    probes.push(json!({ "id": id, "prefix": prefix, "ok": true, "ms": ms }));
-                }
-                Ok(resp) => probes.push(json!({
-                    "id": id, "prefix": prefix, "ok": false, "ms": ms,
-                    "error": format!("HTTP {}", resp.status().as_u16())
-                })),
-                Err(err) => probes.push(json!({
-                    "id": id, "prefix": prefix, "ok": false, "ms": ms,
-                    "error": err.to_string()
-                })),
-            }
-        }
-        Value::Array(probes)
+        let mut probes = self.probe_channels(&config, &asset.url, asset.size).await;
+        Self::sort_probes(&mut probes, &config.last_good_channel);
+        Value::Array(
+            probes
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "prefix": p.prefix,
+                        "ok": p.ok,
+                        "ms": p.ms,
+                        "speed": p.speed,
+                        "range": p.range,
+                        "error": if p.error.is_empty() { None } else { Some(p.error) }
+                    })
+                })
+                .collect(),
+        )
     }
 
     pub fn last_check_iso(&self) -> String {

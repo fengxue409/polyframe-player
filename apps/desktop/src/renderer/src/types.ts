@@ -239,6 +239,10 @@ export interface ChannelProbe {
   prefix: string
   ok: boolean
   ms: number
+  /** 实测下载速度（字节/秒） */
+  speed?: number
+  /** 是否支持 Range 断点续传 */
+  range?: boolean
   error?: string
 }
 

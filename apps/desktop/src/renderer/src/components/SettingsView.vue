@@ -1689,8 +1689,8 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
             <section class="card">
               <h3>更新源与通道</h3>
               <p class="note">
-                更新源为 GitHub Releases；下载前自动并发探测直连与镜像代理，优先选用最快可用通道；
-                断流后自动从断点续传并退避重试，成功的通道会被记住、下次优先使用。
+                更新源为 GitHub Releases；下载前并发实测直连与镜像代理的真实下载速度，优先选用速度最快且支持断点续传的通道；
+                断流或降速会自动切换通道并从断点续传，成功的通道会被记住、下次优先使用。
               </p>
               <div class="upd-src">
                 <input v-model="repoDraft" class="w-repo mono" placeholder="owner/repo（GitHub 仓库）" spellcheck="false" />
@@ -1708,12 +1708,14 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
                 @blur="onSaveUpdateSource"
               ></textarea>
               <div v-if="upd.probes.length" class="table-wrap mt-3">
-                <table>
+                <table class="upd-probe-table">
                   <thead>
                     <tr>
                       <th>通道</th>
                       <th>前缀</th>
-                      <th>延迟</th>
+                      <th>耗时</th>
+                      <th>速度</th>
+                      <th>断点续传</th>
                       <th>结果</th>
                     </tr>
                   </thead>
@@ -1722,6 +1724,8 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
                       <td class="mono">{{ p.id }}</td>
                       <td class="mono dim small">{{ p.prefix || '（直连）' }}</td>
                       <td class="mono">{{ p.ok ? `${p.ms}ms` : '—' }}</td>
+                      <td class="mono">{{ p.ok ? `${Math.round((p.speed ?? 0) / 1024)} KB/s` : '—' }}</td>
+                      <td class="mono">{{ p.ok ? (p.range ? '支持' : '不支持') : '—' }}</td>
                       <td :class="p.ok ? 'good-text' : 'bad-text'">{{ p.ok ? '可用' : p.error ?? '不可用' }}</td>
                     </tr>
                   </tbody>
@@ -3152,6 +3156,9 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
 .table-wrap table {
   min-width: 420px;
   table-layout: fixed;
+}
+.table-wrap table.upd-probe-table {
+  min-width: 680px;
 }
 .col-name {
   width: 130px;

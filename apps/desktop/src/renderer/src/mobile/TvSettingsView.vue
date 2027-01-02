@@ -1944,7 +1944,7 @@ onBeforeUnmount(() => {
           <div class="tv-group">
             <div class="tv-group-head">
               <h3>更新源与通道</h3>
-              <p>更新源为 GitHub Releases；自动探测最快可用代理通道，断流自动断点续传并退避重试，成功通道会被记住</p>
+              <p>更新源为 GitHub Releases；下载前实测各通道速度，优先使用最快且支持断点续传的通道，断流自动续传并退避重试</p>
             </div>
             <button type="button" class="tv-row" @click="editUpdateRepo">
               <span class="tv-row-main">
@@ -1961,7 +1961,7 @@ onBeforeUnmount(() => {
               <span class="tv-row-ctl"><span class="tv-row-val">修改</span><svg class="tv-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7" /></svg></span>
             </button>
             <button type="button" class="tv-row" :disabled="upd.probing" @click="testUpdateChannels">
-              <span class="tv-row-main"><span class="tv-row-label">测试通道</span><span class="tv-row-desc">逐个探测下载通道的可用性与延迟</span></span>
+              <span class="tv-row-main"><span class="tv-row-label">测试通道</span><span class="tv-row-desc">探测下载通道的可用性、速度与断点续传支持</span></span>
               <span class="tv-row-ctl"><span class="tv-row-val">{{ upd.probing ? '探测中…' : '执行' }}</span></span>
             </button>
             <template v-if="upd.probes.length">
@@ -1971,7 +1971,7 @@ onBeforeUnmount(() => {
                   <span class="tv-row-desc mono">{{ p.prefix || '（直连）' }}</span>
                 </span>
                 <span class="tv-row-ctl">
-                  <span class="tv-row-val mono" :class="p.ok ? 'ok' : 'bad-text'">{{ p.ok ? `${p.ms}ms · 可用` : p.error ?? '不可用' }}</span>
+                  <span class="tv-row-val mono" :class="p.ok ? 'ok' : 'bad-text'">{{ p.ok ? `${Math.round((p.speed ?? 0) / 1024)}KB/s · ${p.range ? '可续传' : '不可续传'}` : p.error ?? '不可用' }}</span>
                 </span>
               </div>
             </template>

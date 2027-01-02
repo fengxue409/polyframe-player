@@ -26,16 +26,18 @@ use tokio::{
 };
 
 const REPO: &str = "fengxue409/polyframe-player";
-/// 内置 GitHub 代理候选：启动下载前会并发探测可用性与延迟，自动选用最快通道
-const MIRRORS: [&str; 8] = [
-    "gh-proxy.com",
+/// 内置 GitHub 代理候选：启动下载前会并发实测吞吐与断点续传能力，自动选用最快通道
+const MIRRORS: [&str; 10] = [
+    "edgeone.gh-proxy.org",
+    "cdn.gh-proxy.org",
     "gh-proxy.org",
-    "ghfast.top",
-    "ghproxy.net",
-    "ghfile.geekertao.top",
-    "gh.llkk.cc",
-    "github.moeyy.xyz",
-    "ghproxy.cc",
+    "gh-proxy.com",
+    "wget.la",
+    "ghm.078465.xyz",
+    "fastgit.cc",
+    "gh.nxnow.top",
+    "tvv.tw",
+    "ghproxy.monkeyray.net",
 ];
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -143,9 +145,24 @@ struct TransferError {
 
 const TRANSFER_MAX_ATTEMPTS: u32 = 20;
 const TRANSFER_MAX_NO_PROGRESS: u32 = 3;
-/// 连续 15 秒平均速度低于 16KB/s 视为该通道过慢，自动切换到下一个通道继续断点续传
+/// 连续 15 秒平均速度低于 16KB/s 或不足最快通道测速的 1/4，视为该通道过慢，自动切换并继续断点续传
 const SLOW_WINDOW: Duration = Duration::from_secs(15);
 const SLOW_MIN_BYTES: u64 = 240 * 1024;
+/// 通道测速：并发拉取安装包中段真实数据，按实测吞吐排序（响应快不代表下载快）
+const PROBE_SAMPLE_BYTES: u64 = 256 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// 单个下载通道的测速与断点续传能力探测结果
+#[derive(Clone)]
+struct ChannelProbe {
+    id: String,
+    prefix: String,
+    ok: bool,
+    range: bool,
+    speed: u64,
+    ms: u128,
+    error: String,
+}
 
 fn error(err: impl std::fmt::Display) -> String {
     err.to_string()
@@ -595,69 +612,152 @@ impl Updater {
         Ok(release)
     }
 
-    /// 并发探测各通道对当前安装包的可用性与延迟，按「可用且快」优先排序，失败通道保留兜底
-    async fn ranked_channels(&self, config: &Config, asset_url: &str) -> Vec<(String, String)> {
+    /// 并发测速：向每个通道请求安装包中段的一段真实数据（开放 Range，同时验证断点续传能力），
+    /// 按实测吞吐排序；优先只保留支持断点续传的可用通道，全部不支持时才降级。
+    async fn probe_channels(&self, config: &Config, asset_url: &str, total: u64) -> Vec<ChannelProbe> {
         let list = Self::channels(config);
-        if list.len() <= 1 {
-            return list;
-        }
         let mut tasks = FuturesUnordered::new();
-        for (id, prefix) in &list {
+        for (id, prefix) in list {
             let client = self.client.clone();
             let target = format!("{prefix}{asset_url}");
-            let id = id.clone();
             tasks.push(async move {
                 let started = Instant::now();
-                let ok = match client
-                    .get(&target)
-                    .header(RANGE, "bytes=0-1023")
-                    .timeout(Duration::from_secs(5))
-                    .send()
-                    .await
-                {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        if status == StatusCode::PARTIAL_CONTENT || status.is_success() {
-                            resp.bytes().await.is_ok_and(|b| !b.is_empty())
-                        } else {
-                            false
+                let sample = PROBE_SAMPLE_BYTES.min(total.max(1));
+                // 从文件中间发起开放 Range 请求，验证服务器确实支持任意偏移续传
+                let start = if total > sample * 2 { total / 3 } else { 0 };
+                let target_bytes = sample.min(total.saturating_sub(start));
+                let expected_range = format!("bytes {start}-{}/{total}", total.saturating_sub(1));
+                let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
+                let mut range_ok = false;
+                let mut bytes = 0u64;
+                let mut body_started = started;
+                let result: std::result::Result<(), String> = async {
+                    let request = client
+                        .get(&target)
+                        .header(RANGE, format!("bytes={start}-"))
+                        .header(ACCEPT, "application/octet-stream");
+                    let resp = tokio::time::timeout_at(deadline, request.send())
+                        .await
+                        .map_err(|_| "连接超时".to_string())?
+                        .map_err(error)?;
+                    let status = resp.status();
+                    if status == StatusCode::PARTIAL_CONTENT {
+                        let content_range = resp
+                            .headers()
+                            .get(CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok());
+                        if content_range != Some(expected_range.as_str()) {
+                            return Err(format!(
+                                "断点范围无效（{}）",
+                                content_range.unwrap_or_default()
+                            ));
+                        }
+                        range_ok = true;
+                    } else if status.is_success() {
+                        // 服务器忽略 Range：仍可用，但不支持断点续传
+                        range_ok = false;
+                    } else {
+                        return Err(format!("HTTP {}", status.as_u16()));
+                    }
+                    body_started = Instant::now();
+                    let mut resp = resp;
+                    while bytes < target_bytes {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match tokio::time::timeout(remaining, resp.chunk()).await {
+                            Ok(Ok(Some(chunk))) => bytes += chunk.len() as u64,
+                            Ok(Ok(None)) => break,
+                            Ok(Err(err)) => {
+                                if bytes == 0 {
+                                    return Err(error(err));
+                                }
+                                break;
+                            }
+                            Err(_) => break,
                         }
                     }
-                    Err(_) => false,
+                    if bytes == 0 {
+                        return Err("未收到数据".into());
+                    }
+                    Ok(())
+                }
+                .await;
+                let elapsed = started.elapsed();
+                let body_elapsed = body_started.elapsed();
+                let speed = if result.is_ok() {
+                    (bytes as f64 / body_elapsed.as_secs_f64().max(0.001)) as u64
+                } else {
+                    0
                 };
-                (id, ok, started.elapsed())
+                ChannelProbe {
+                    id,
+                    prefix,
+                    ok: result.is_ok(),
+                    range: range_ok,
+                    speed,
+                    ms: elapsed.as_millis(),
+                    error: result.err().unwrap_or_default(),
+                }
             });
         }
-        let mut ok_list: Vec<(String, String, Duration)> = Vec::new();
-        let mut bad: Vec<(String, String)> = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
-        let collect = async {
-            while let Some((id, ok, elapsed)) = tasks.next().await {
-                seen.push(id.clone());
-                let Some((_, prefix)) = list.iter().find(|(cid, _)| *cid == id) else {
-                    continue;
-                };
-                if ok {
-                    ok_list.push((id, prefix.clone(), elapsed));
-                } else {
-                    bad.push((id, prefix.clone()));
-                }
-            }
-        };
-        // 最多等 2.5 秒：已返回的按延迟排序，仍未响应的通道放到最后兜底，避免个别死代理拖慢开始下载
-        let _ = tokio::time::timeout(Duration::from_millis(2500), collect).await;
-        for (id, prefix) in &list {
-            if !seen.iter().any(|s| s == id) {
-                bad.push((id.clone(), prefix.clone()));
-            }
+        let mut probes = Vec::new();
+        while let Some(probe) = tasks.next().await {
+            probes.push(probe);
         }
-        ok_list.sort_by_key(|(_, _, elapsed)| *elapsed);
-        let mut ranked: Vec<(String, String)> = ok_list
-            .into_iter()
-            .map(|(id, prefix, _)| (id, prefix))
-            .collect();
-        ranked.extend(bad);
-        ranked
+        probes
+    }
+
+    fn sort_probes(probes: &mut [ChannelProbe], last_good: &str) {
+        probes.sort_by(|a, b| {
+            let rank = |p: &ChannelProbe| {
+                if p.ok && p.range {
+                    0u8
+                } else if p.ok {
+                    1
+                } else {
+                    2
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| b.speed.cmp(&a.speed))
+                .then_with(|| (a.id != last_good).cmp(&(b.id != last_good)))
+                .then_with(|| a.ms.cmp(&b.ms))
+        });
+    }
+
+    /// 按实测吞吐选源：只返回支持断点续传的可用通道（按速度降序）；
+    /// 若没有任何通道支持 Range，再降级返回普通可用通道，最后才尝试失败通道。
+    async fn ranked_channels(&self, config: &Config, asset_url: &str, total: u64) -> Vec<ChannelProbe> {
+        let list = Self::channels(config);
+        if list.len() <= 1 {
+            return list
+                .into_iter()
+                .map(|(id, prefix)| ChannelProbe {
+                    id,
+                    prefix,
+                    ok: true,
+                    range: true,
+                    speed: 0,
+                    ms: 0,
+                    error: String::new(),
+                })
+                .collect();
+        }
+        let mut probes = self.probe_channels(config, asset_url, total).await;
+        Self::sort_probes(&mut probes, &config.last_good_channel);
+        let resumable: Vec<_> = probes.iter().filter(|p| p.ok && p.range).cloned().collect();
+        if !resumable.is_empty() {
+            return resumable;
+        }
+        let fallback: Vec<_> = probes.iter().filter(|p| p.ok).cloned().collect();
+        if !fallback.is_empty() {
+            return fallback;
+        }
+        probes
     }
 
     pub async fn check(&self, app: &AppHandle) -> Value {
@@ -815,18 +915,23 @@ impl Updater {
                     // 多轮通道尝试之间留出退避，覆盖瞬时断网；每轮都会从当前 .part 断点续传
                     sleep(Duration::from_secs(1u64 << round)).await;
                 }
-                // 每轮重新探测，自动挑选当前最快可用通道（官方直连慢/被墙时自动走代理）
-                for (id, prefix) in self.ranked_channels(config, &asset.browser_download_url).await {
+                // 每轮重新测速，自动挑选当前最快且支持断点续传的通道（官方直连慢时自动走更快的镜像）
+                let ranked = self
+                    .ranked_channels(config, &asset.browser_download_url, asset.size)
+                    .await;
+                let best_speed = ranked.iter().map(|c| c.speed).max().unwrap_or(0);
+                for channel in ranked {
                     if self.cancel.load(Ordering::SeqCst) {
                         return Err("已暂停下载".into());
                     }
                     match self
                         .transfer(
                             app,
-                            &id,
-                            &format!("{prefix}{}", asset.browser_download_url),
+                            &channel.id,
+                            &format!("{}{}", channel.prefix, asset.browser_download_url),
                             asset.size,
                             &part,
+                            best_speed,
                         )
                         .await
                     {
@@ -834,7 +939,7 @@ impl Updater {
                             if hash_file(&part).await? == expected {
                                 fs::rename(&part, &file).await.map_err(error)?;
                                 self.change(app, |data| {
-                                    data.config.last_good_channel = id;
+                                    data.config.last_good_channel = channel.id;
                                     let _ = self.save_config(&data.config);
                                 });
                                 downloaded = true;
@@ -847,7 +952,7 @@ impl Updater {
                             if self.cancel.load(Ordering::SeqCst) {
                                 return Err("已暂停下载".into());
                             }
-                            last = format!("{id}：{err}");
+                            last = format!("{}：{err}", channel.id);
                         }
                     }
                 }
@@ -892,6 +997,7 @@ impl Updater {
         url: &str,
         total: u64,
         file: &Path,
+        best_speed: u64,
     ) -> Result<()> {
         let mut attempts = 0u32;
         let mut no_progress = 0u32;
@@ -901,7 +1007,7 @@ impl Updater {
             }
             attempts += 1;
             let before = fs::metadata(file).await.map_or(0, |m| m.len());
-            match self.transfer_once(app, channel, url, total, file).await {
+            match self.transfer_once(app, channel, url, total, file, best_speed).await {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     if self.cancel.load(Ordering::SeqCst) {
@@ -954,6 +1060,7 @@ impl Updater {
         url: &str,
         total: u64,
         file: &Path,
+        best_speed: u64,
     ) -> std::result::Result<(), TransferError> {
         let fatal = |message: String| TransferError {
             message,
@@ -1072,7 +1179,10 @@ impl Updater {
                 && skip == 0
                 && window_start.elapsed() >= SLOW_WINDOW
             {
-                if received.saturating_sub(window_bytes) < SLOW_MIN_BYTES {
+                let min_bytes = SLOW_MIN_BYTES.max(
+                    (best_speed / 4).saturating_mul(SLOW_WINDOW.as_secs()),
+                );
+                if received.saturating_sub(window_bytes) < min_bytes {
                     let _ = output.flush().await;
                     return Err(TransferError {
                         message: format!(
@@ -1117,44 +1227,31 @@ impl Updater {
         Ok(history)
     }
 
+    /// 手动测试通道：拉取最新安装包并对各通道做真实测速与断点续传能力探测
     pub async fn probe(&self) -> Result<Vec<Value>> {
         let config = self.state().config.clone();
-        let mut url = Self::api_url(&config.repo)?;
-        url.path_segments_mut().unwrap().push("latest");
-        let channels = Self::channels(&config);
-        let mut tasks = FuturesUnordered::new();
-        for (id, prefix) in channels.clone() {
-            let client = self.client.clone();
-            let target = format!("{prefix}{url}");
-            tasks.push(async move {
-                let start = Instant::now();
-                let result = client
-                    .get(&target)
-                    .timeout(Duration::from_secs(6))
-                    .send()
-                    .await
-                    .and_then(Response::error_for_status);
-                let ms = start.elapsed().as_millis();
+        let release = self.release(&config.repo, None).await?;
+        let (asset, _) = release
+            .asset(&config.repo, self.form == "portable")
+            .ok_or("未找到带官方 SHA256 摘要的适用安装包")?;
+        let mut probes = self
+            .probe_channels(&config, &asset.browser_download_url, asset.size)
+            .await;
+        Self::sort_probes(&mut probes, &config.last_good_channel);
+        Ok(probes
+            .into_iter()
+            .map(|p| {
                 json!({
-                    "id": id,
-                    "prefix": prefix,
-                    "ok": result.is_ok(),
-                    "ms": ms,
-                    "error": result.err().map(error)
+                    "id": p.id,
+                    "prefix": p.prefix,
+                    "ok": p.ok,
+                    "ms": p.ms,
+                    "speed": p.speed,
+                    "range": p.range,
+                    "error": if p.error.is_empty() { None } else { Some(p.error) }
                 })
-            });
-        }
-        let mut probes = Vec::new();
-        while let Some(item) = tasks.next().await {
-            probes.push(item);
-        }
-        probes.sort_by_key(|p| {
-            (
-                !p["ok"].as_bool().unwrap_or(false),
-                p["ms"].as_u64().unwrap_or(u64::MAX),
-            )
-        });
-        Ok(probes)
+            })
+            .collect())
     }
 
     pub fn open_dir(&self) -> bool {
