@@ -25,6 +25,7 @@ import { useDanmakuStore } from '../stores/danmaku'
 import { useThemeStore } from '../stores/theme'
 import { formatVersion, useUpdateStore } from '../stores/update'
 import { useLanStore } from '../stores/lan'
+import { useSkipStore } from '../stores/skip'
 import ReleaseNotes from '../components/ReleaseNotes.vue'
 import VersionHistory from '../components/VersionHistory.vue'
 
@@ -35,6 +36,7 @@ const dm = useDanmakuStore()
 const theme = useThemeStore()
 const upd = useUpdateStore()
 const lan = useLanStore()
+const skip = useSkipStore()
 upd.init()
 
 // ---- 分类 ----
@@ -492,6 +494,64 @@ function openProcessesChoice(): void {
       return saveDownload()
     }
   )
+}
+
+// 片头片尾跳过（全局默认值；单剧覆盖在播放页设置）
+function fmtSkipSec(v: number): string {
+  if (!(v > 0)) return '关闭'
+  const m = Math.floor(v / 60)
+  const s = v % 60
+  return m > 0 ? `${m} 分${s ? ` ${s} 秒` : ''}` : `${s} 秒`
+}
+function toggleSkipEnabled(): void {
+  const next = !skip.settings.enabled
+  skip.saveGlobal({ enabled: next })
+  notify(next ? '已开启片头片尾跳过' : '已关闭片头片尾跳过')
+}
+function toggleSkipAuto(): void {
+  const next = !skip.settings.auto
+  skip.saveGlobal({ auto: next })
+  notify(next ? '已开启自动跳过' : '已改为显示跳过按钮')
+}
+function openSkipIntroForm(): void {
+  openForm({
+    title: '默认片头结束',
+    desc: '从 0 播到该秒数之间算片头；0 = 不跳过片头',
+    fields: [
+      {
+        key: 'sec',
+        label: '秒数（0–3600）',
+        value: String(skip.settings.intro),
+        type: 'number',
+        inputmode: 'numeric'
+      }
+    ],
+    onSubmit: (v) => {
+      const n = Math.max(0, Math.min(3600, Math.round(Number(v.sec) || 0)))
+      skip.saveGlobal({ intro: n })
+      notify(`默认片头结束已设为 ${fmtSkipSec(n)}`)
+    }
+  })
+}
+function openSkipOutroForm(): void {
+  openForm({
+    title: '默认片尾时长',
+    desc: '距结尾多少秒开始算片尾；0 = 不跳过片尾',
+    fields: [
+      {
+        key: 'sec',
+        label: '秒数（0–3600）',
+        value: String(skip.settings.outro),
+        type: 'number',
+        inputmode: 'numeric'
+      }
+    ],
+    onSubmit: (v) => {
+      const n = Math.max(0, Math.min(3600, Math.round(Number(v.sec) || 0)))
+      skip.saveGlobal({ outro: n })
+      notify(`默认片尾时长已设为 ${fmtSkipSec(n)}`)
+    }
+  })
 }
 
 // 网络出口 / 站点提取
@@ -1099,7 +1159,7 @@ function openAddSourceForm(): void {
 function openSourceActions(s: CatalogSource): void {
   openChoice({
     title: s.name,
-    desc: `${s.builtin ? '内置源站 · ' : ''}${s.enabled ? '已启用' : '已停用'} · 延迟 ${s.latencyMs != null ? `${s.latencyMs}ms` : '—'}\n${s.api}`,
+    desc: `${s.builtin ? '内置源站 · ' : ''}${s.enabled ? '已启用' : '已停用'} · 视频 ${s.videoCount != null ? s.videoCount.toLocaleString() : '—'} · 延迟 ${s.latencyMs != null ? `${s.latencyMs}ms` : '—'}\n${s.api}`,
     value: null,
     options: [
       { value: 'toggle', label: s.enabled ? '停用该源站' : '启用该源站' },
@@ -1573,6 +1633,46 @@ onBeforeUnmount(() => {
                 <svg class="tv-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7" /></svg>
               </span>
             </button>
+            <button type="button" class="tv-row" @click="toggleSkipEnabled">
+              <span class="tv-row-main">
+                <span class="tv-row-label">跳过片头片尾</span>
+                <span class="tv-row-desc">全局默认开关；播放页可按当前剧单独设置并记住。</span>
+              </span>
+              <span class="tv-row-ctl">
+                <span class="tv-switch" :class="{ on: skip.settings.enabled }"><i></i></span>
+                <span class="tv-row-val">{{ skip.settings.enabled ? '启用' : '关闭' }}</span>
+              </span>
+            </button>
+            <button v-if="skip.settings.enabled" type="button" class="tv-row" @click="toggleSkipAuto">
+              <span class="tv-row-main">
+                <span class="tv-row-label">自动跳过</span>
+                <span class="tv-row-desc">进入片头/片尾区间直接跳过；关闭则只显示跳过按钮。</span>
+              </span>
+              <span class="tv-row-ctl">
+                <span class="tv-switch" :class="{ on: skip.settings.auto }"><i></i></span>
+                <span class="tv-row-val">{{ skip.settings.auto ? '自动跳过' : '显示按钮' }}</span>
+              </span>
+            </button>
+            <button v-if="skip.settings.enabled" type="button" class="tv-row" @click="openSkipIntroForm">
+              <span class="tv-row-main">
+                <span class="tv-row-label">默认片头结束</span>
+                <span class="tv-row-desc">从 0 播到该秒数之间算片头；0 = 不跳过片头。</span>
+              </span>
+              <span class="tv-row-ctl">
+                <span class="tv-row-val">{{ fmtSkipSec(skip.settings.intro) }}</span>
+                <svg class="tv-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7" /></svg>
+              </span>
+            </button>
+            <button v-if="skip.settings.enabled" type="button" class="tv-row" @click="openSkipOutroForm">
+              <span class="tv-row-main">
+                <span class="tv-row-label">默认片尾时长</span>
+                <span class="tv-row-desc">距结尾多少秒开始算片尾；0 = 不跳过片尾。</span>
+              </span>
+              <span class="tv-row-ctl">
+                <span class="tv-row-val">{{ fmtSkipSec(skip.settings.outro) }}</span>
+                <svg class="tv-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7" /></svg>
+              </span>
+            </button>
           </div>
         </template>
 
@@ -1783,12 +1883,21 @@ onBeforeUnmount(() => {
               <span class="tv-row-ctl"><span class="tv-row-val">执行</span></span>
             </button>
             <button
-              v-if="upd.st.phase === 'error'"
+              v-if="upd.st.needPermission"
+              type="button"
+              class="tv-row"
+              @click="upd.openPermission()"
+            >
+              <span class="tv-row-main"><span class="tv-row-label">去开启权限</span><span class="tv-row-desc">允许安装未知应用 / 存储权限后返回重新安装</span></span>
+              <span class="tv-row-ctl"><span class="tv-row-val">打开</span></span>
+            </button>
+            <button
+              v-if="upd.st.phase === 'error' && !upd.st.needPermission"
               type="button"
               class="tv-row"
               @click="upd.st.pkg ? upd.install() : upd.st.error.includes('下载') ? upd.download() : checkUpdate()"
             >
-              <span class="tv-row-main"><span class="tv-row-label">重试</span></span>
+              <span class="tv-row-main"><span class="tv-row-label">{{ upd.st.pkg ? '重试安装' : '重试' }}</span></span>
               <span class="tv-row-ctl"><span class="tv-row-val">执行</span></span>
             </button>
             <button v-if="upd.st.latest?.notes && ['available', 'paused', 'downloaded', 'restart-required'].includes(upd.st.phase)" type="button" class="tv-row" @click="openUpdateNotes">
@@ -2034,7 +2143,7 @@ onBeforeUnmount(() => {
                   <span v-if="s.builtin" class="tv-inline-tag">内置</span>
                   <span v-if="!s.enabled" class="tv-inline-tag is-off">已停用</span>
                 </span>
-                <span class="tv-row-desc mono">{{ s.api }}</span>
+                <span class="tv-row-desc mono">视频 {{ s.videoCount != null ? s.videoCount.toLocaleString() : '—' }} · {{ s.api }}</span>
               </span>
               <span class="tv-row-ctl">
                 <span class="tv-row-val">延迟 {{ s.latencyMs != null ? `${s.latencyMs}ms` : '—' }}</span>

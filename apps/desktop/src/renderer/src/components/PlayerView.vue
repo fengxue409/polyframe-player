@@ -7,6 +7,13 @@ import { usePlayerStore } from '../stores/player'
 import { useCatalogStore, formatSourceResolution, parseSeason, type PlaySeasonRef } from '../stores/catalog'
 import { useHistoryStore } from '../stores/history'
 import { useDanmakuStore } from '../stores/danmaku'
+import {
+  armSkipAuto,
+  computeSkipPrompt,
+  createSkipAutoState,
+  nextAutoSkip,
+  useSkipStore
+} from '../stores/skip'
 import DanmakuLayer from './DanmakuLayer.vue'
 import { overlayAvailable, overlayRect } from '../danmaku/overlay'
 import type { MiniAction } from '../mini/protocol'
@@ -15,6 +22,11 @@ const store = usePlayerStore()
 const catalog = useCatalogStore()
 const history = useHistoryStore()
 const dm = useDanmakuStore()
+const skip = useSkipStore()
+/** 片头片尾自动跳过状态（每集重置，见 stores/skip.ts） */
+const skipAuto = createSkipAutoState()
+/** 已按续播位置登记过起播点的 playSeq（避免被 playSeq 监听里的重置覆盖） */
+let skipArmedSeq = -1
 const videoEl = ref<HTMLVideoElement | null>(null)
 const videoWrapEl = ref<HTMLDivElement | null>(null)
 const dmLayer = ref<InstanceType<typeof DanmakuLayer> | null>(null)
@@ -263,6 +275,13 @@ function sourceResolutionLabel(source: { api: string; vodId: string }): string {
   return formatSourceResolution(p)
 }
 
+/** 片源下拉里的视频数量标签（探测到的该片源剧集/视频数） */
+function sourceEpisodeLabel(source: { api: string; vodId: string }): string {
+  const p = sourceProbeOf(source)
+  if (!p?.ok || !p.episodeCount) return ''
+  return `${p.episodeCount} 集`
+}
+
 /** 下拉跨站换源：拉目标站详情后按集名对齐续播 */
 async function onPickSource(ev: Event): Promise<void> {
   const el = ev.target as HTMLSelectElement
@@ -356,6 +375,10 @@ watch(
   () => {
     // 新一轮起播：自动重试额度重置（每轮只救一次）
     autoRetried = false
+    // 新一轮起播：片头/片尾自动跳过状态归零（每集各跳一次）；
+    // 已由续播路径登记过起播点（skipArmedSeq）的不覆盖，避免丢掉续播位置保护
+    if (skipArmedSeq !== store.playSeq) Object.assign(skipAuto, createSkipAutoState())
+    skipArmedSeq = -1
     recordPlaybackHistory()
     // 起播后补一次片源列表：收藏/历史/本地任务起播时上下文里往往只有 1 个片源
     void catalog.syncPlaySources()
@@ -421,7 +444,12 @@ onMounted(() => {
       if (v && videoEl.value) {
         store.pendingPlay = false
         const startAt = store.engine === 'mpv' ? catalog.pendingSeek : 0
-        if (startAt > 0) catalog.pendingSeek = 0
+        if (startAt > 0) {
+          catalog.pendingSeek = 0
+          // 续播起播：登记起播位置，避免自动跳过把续播位置覆盖掉
+          armSkipAuto(skipAuto, startAt)
+          skipArmedSeq = store.playSeq
+        }
         void store.play(videoEl.value, startAt)
       }
     }
@@ -479,6 +507,7 @@ function onTimeUpdate(ev: Event): void {
   // 续播定位/跳转进行中不碰时间轴，避免和 pendingSeek 抢
   if (catalog.pendingSeek > 0 || v.seeking) return
   jumpBufferedGap()
+  if (!v.paused) runAutoSkip(v.currentTime, v.duration)
   store.flushWatchProgress(false)
   const now = Date.now()
   if (now - lastReport < 5000) return
@@ -562,6 +591,8 @@ function onCanplay(): void {
   if (catalog.pendingSeek > 0 && videoEl.value) {
     const target = catalog.pendingSeek
     catalog.pendingSeek = 0
+    // 续播/换档定位：登记起播位置，续播落在片头之后时不自动跳片头
+    if (target > 0) armSkipAuto(skipAuto, target)
     if (target < videoEl.value.duration) videoEl.value.currentTime = target
   }
   // P15：src 变化会重置 playbackRate，媒体就绪后补一次
@@ -812,6 +843,10 @@ watch(
     // 侧栏进度条跟随 mpv 状态泵（mpv 没有 timeupdate 事件）
     if (s.timePos != null) playPos.value = s.timePos
     if (s.duration) playDur.value = s.duration
+    // 片头/片尾自动跳过（暂停/跳转/eof 时不判定，避免误触发）
+    if (s.playing && !s.pause && !s.seeking && !s.eof && s.timePos != null && s.duration) {
+      runAutoSkip(s.timePos, s.duration)
+    }
     const now = Date.now()
     if (now - lastReport >= 5000 && s.timePos != null && !s.pause) {
       lastReport = now
@@ -1196,7 +1231,7 @@ const fsEpOpen = ref(false)
  * 且与选集面板互斥 —— 它们都挂在控制条上方同一片区域，叠起来谁也点不准。
  * 窗口 / 最大化 / 全屏共用这一套状态（三态共用同一条控制条）。
  */
-const vcMenu = ref<'speed' | 'quality' | 'volume' | null>(null)
+const vcMenu = ref<'speed' | 'quality' | 'volume' | 'skip' | null>(null)
 const fsEpListEl = ref<HTMLElement | null>(null)
 /**
  * 控制条占用的高度（px）。窗口与全屏共用同一条 `.wc-bar`（P58 起两态统一），
@@ -1351,7 +1386,7 @@ function swallowNextVideoClick(): void {
   window.setTimeout(() => (fsSwallowClick = false), 400)
 }
 
-function toggleVcMenu(which: 'speed' | 'quality' | 'volume'): void {
+function toggleVcMenu(which: 'speed' | 'quality' | 'volume' | 'skip'): void {
   const next = vcMenu.value === which ? null : which
   vcMenu.value = next
   // 同一时刻只开一个弹层：开档位就收起选集
@@ -2398,6 +2433,102 @@ function fmtDur(sec: number): string {
   return h > 0 ? `${h}:${mmss}` : mmss
 }
 
+// ---- 片头片尾跳过 ----
+
+/**
+ * 当前播放内容的「剧名」：有剧集队列或采集站标识时按剧名记忆（同一部剧换集/换源共用）；
+ * 手动直链没有剧名，返回空串 —— 此时读写全局默认值。
+ */
+const skipSeriesTitle = computed(() => {
+  const ctx = catalog.playCtx
+  if (!ctx) return ''
+  if (!catalog.queue.length && !ctx.api && !ctx.vodId && !ctx.historyKey) return ''
+  return ctx.title || ''
+})
+const skipRule = computed(() => skip.ruleFor(skipSeriesTitle.value))
+/** 当前是否落在片头/片尾区间（画面内跳过按钮 / mpv 控制条按钮共用） */
+const skipPrompt = computed(() =>
+  skip.settings.enabled ? computeSkipPrompt(playPos.value, playDur.value, skipRule.value) : null
+)
+const skipActionLabel = computed(() => (skipPrompt.value?.kind === 'outro' ? '跳过片尾' : '跳过片头'))
+const skipMenuTip = computed(() => {
+  const r = skipRule.value
+  if (!skip.settings.enabled) return '跳过片头片尾（已关闭）'
+  if (!r.intro && !r.outro) return '跳过片头片尾（未设置时长）'
+  const parts: string[] = []
+  if (r.intro) parts.push(`片头 ${fmtDur(r.intro)}`)
+  if (r.outro) parts.push(`片尾 ${fmtDur(r.outro)}`)
+  return `跳过片头片尾 · ${parts.join(' / ')}`
+})
+const skipCanCaptureIntro = computed(
+  () => fsReady.value && playPos.value >= 1 && playPos.value < fsDur.value - 1
+)
+const skipCanCaptureOutro = computed(() => {
+  if (!fsReady.value) return false
+  const remain = fsDur.value - playPos.value
+  return remain >= 1 && remain < fsDur.value
+})
+
+function onSkipInput(kind: 'intro' | 'outro', ev: Event): void {
+  const raw = Number((ev.target as HTMLInputElement).value)
+  const val = Number.isFinite(raw) ? Math.min(3600, Math.max(0, Math.round(raw))) : 0
+  skip.setRule(skipSeriesTitle.value || undefined, { [kind]: val })
+}
+
+function onSkipToggle(key: 'enabled' | 'auto', ev: Event): void {
+  const checked = (ev.target as HTMLInputElement).checked
+  skip.saveGlobal({ [key]: checked })
+}
+
+/** 以当前播放位置为界：片头 = 当前点作为片头结束；片尾 = 当前点到结尾的时长 */
+function captureSkip(kind: 'intro' | 'outro'): void {
+  const dur = fsDur.value
+  if (!(dur > 0)) return
+  const pos = Math.max(0, playPos.value)
+  if (kind === 'intro') {
+    const v = Math.round(pos)
+    if (v < 1 || v >= dur - 1) return
+    skip.setRule(skipSeriesTitle.value || undefined, { intro: v })
+    showSeekText(`片头结束已设为 ${fmtDur(v)}`)
+  } else {
+    const remain = Math.round(dur - pos)
+    if (remain < 1 || remain >= dur) return
+    skip.setRule(skipSeriesTitle.value || undefined, { outro: remain })
+    showSeekText(`片尾时长已设为 ${fmtDur(remain)}`)
+  }
+}
+
+/** 真正执行跳过：片头跳到结束点；片尾有下一集切下一集，否则跳到结尾 */
+function performSkip(kind: 'intro' | 'outro'): void {
+  const dur = fsDur.value
+  if (!(dur > 0)) return
+  if (kind === 'intro') {
+    const target = Math.min(skipRule.value.intro, Math.max(0, dur - SEEK_TAIL_GUARD))
+    if (target <= 0) return
+    commitSeek(target, `已跳过片头 · 从 ${fmtDur(target)} 继续`)
+    return
+  }
+  if (catalog.nextEpisode && picking.value < 0) {
+    showSeekText('已跳过片尾 · 播放下一集')
+    onFsNext()
+    return
+  }
+  commitSeek(Math.max(0, dur - SEEK_TAIL_GUARD), '已跳过片尾')
+}
+
+function onSkipClick(): void {
+  const p = skipPrompt.value
+  if (p) performSkip(p.kind)
+}
+
+/** 自动跳过（进度回调调用）：仅开关都开时判定，每集各触发一次 */
+function runAutoSkip(pos: number, dur: number): void {
+  if (!skip.settings.enabled || !skip.settings.auto) return
+  if (store.miniActive) return
+  const action = nextAutoSkip(skipAuto, pos, dur, skipRule.value)
+  if (action) performSkip(action.kind)
+}
+
 // ---- P48 键盘快进/快退（← / →） ----
 
 /**
@@ -2771,6 +2902,20 @@ function pct(x: number): string {
           <div v-if="seekHint" class="seek-hint">{{ seekHint }}</div>
           <!-- 失败分片兜底：自动跨过缓冲缺口时给一句反馈（2.6s 自动消失） -->
           <div v-if="gapHint" class="gap-hint">{{ gapHint }}</div>
+          <!--
+            片头/片尾跳过：手动模式在片头/片尾区间显示；自动模式会直接跳过。
+            mpv 是原生子窗口、DOM 浮层压不住它，改在控制条里给按钮（见 .wc-bar）。
+          -->
+          <button
+            v-if="skipPrompt && store.engine !== 'mpv' && !store.miniActive && !store.playerError"
+            class="skip-prompt"
+            :class="skipPrompt.kind"
+            @pointerdown.stop
+            @click.stop="onSkipClick"
+          >
+            <span class="skip-prompt-label">{{ skipActionLabel }}</span>
+            <span class="skip-prompt-time">{{ fmtDur(skipPrompt.remain) }}</span>
+          </button>
           <div v-if="!store.playing && !store.playerError" class="placeholder">
             <p>输入 HLS / MP4 直链后点击「播放」</p>
             <p class="dim small">双内核：hls.js 页内播放 / libmpv 子窗口渲染 · 经本地代理分片缓存</p>
@@ -2888,6 +3033,102 @@ function pct(x: number): string {
                   <div class="fs-rail-knob" :style="{ left: fsPct }"></div>
                 </div>
                 <span v-if="fsTipLabel" class="fs-track-tip" :style="{ left: fsTipPct }">{{ fsTipLabel }}</span>
+              </div>
+              <!-- 片头/片尾跳过：mpv 下浮层压不住原生子窗口，动作按钮放到控制条里 -->
+              <div v-if="skipPrompt && store.engine === 'mpv' && !store.playerError" class="fs-menu-wrap">
+                <button class="fs-chip skip-go" @click="onSkipClick">
+                  <b>{{ skipActionLabel }} {{ fmtDur(skipPrompt.remain) }}</b>
+                </button>
+              </div>
+              <div class="fs-menu-wrap">
+                <button
+                  class="fs-chip"
+                  :class="{ open: vcMenu === 'skip' }"
+                  :data-tip="skipMenuTip"
+                  aria-label="跳过片头片尾"
+                  :aria-expanded="vcMenu === 'skip'"
+                  @click="toggleVcMenu('skip')"
+                >
+                  <b>跳过</b>
+                </button>
+                <Transition name="pf-fs-pop">
+                  <div v-if="vcMenu === 'skip'" class="fs-menu skip-menu" role="dialog" aria-label="跳过片头片尾">
+                    <p class="fs-menu-head">跳过片头片尾</p>
+                    <label class="skip-check">
+                      <input
+                        type="checkbox"
+                        :checked="skip.settings.enabled"
+                        @change="onSkipToggle('enabled', $event)"
+                      />
+                      <span>启用跳过</span>
+                    </label>
+                    <label class="skip-check">
+                      <input
+                        type="checkbox"
+                        :checked="skip.settings.auto"
+                        :disabled="!skip.settings.enabled"
+                        @change="onSkipToggle('auto', $event)"
+                      />
+                      <span>自动跳过（关闭则显示跳过按钮）</span>
+                    </label>
+                    <div class="skip-field">
+                      <span>片头结束</span>
+                      <input
+                        type="number"
+                        min="0"
+                        max="3600"
+                        step="1"
+                        placeholder="0"
+                        :disabled="!skip.settings.enabled"
+                        :value="skipRule.intro"
+                        @change="onSkipInput('intro', $event)"
+                      />
+                      <span class="skip-unit">秒</span>
+                      <button
+                        class="skip-capture"
+                        :disabled="!skip.settings.enabled || !skipCanCaptureIntro"
+                        @click="captureSkip('intro')"
+                      >
+                        取当前
+                      </button>
+                    </div>
+                    <div class="skip-field">
+                      <span>片尾时长</span>
+                      <input
+                        type="number"
+                        min="0"
+                        max="3600"
+                        step="1"
+                        placeholder="0"
+                        :disabled="!skip.settings.enabled"
+                        :value="skipRule.outro"
+                        @change="onSkipInput('outro', $event)"
+                      />
+                      <span class="skip-unit">秒</span>
+                      <button
+                        class="skip-capture"
+                        :disabled="!skip.settings.enabled || !skipCanCaptureOutro"
+                        @click="captureSkip('outro')"
+                      >
+                        取当前
+                      </button>
+                    </div>
+                    <p class="fs-menu-foot">
+                      {{
+                        skipSeriesTitle
+                          ? '按剧名记住，换集 / 换源自动沿用。'
+                          : '当前为直链播放，使用全局默认值。'
+                      }}片头结束 = 开始播放后跳到的时间；片尾时长 = 距结束多少秒算片尾。
+                    </p>
+                    <button
+                      v-if="skip.hasSeries(skipSeriesTitle)"
+                      class="skip-reset"
+                      @click="skip.resetSeries(skipSeriesTitle)"
+                    >
+                      清除本剧设置
+                    </button>
+                  </div>
+                </Transition>
               </div>
               <div class="fs-menu-wrap">
                 <button
@@ -3506,6 +3747,7 @@ function pct(x: number): string {
                   >
                     {{ sourceLabel(s) }}{{
                       sourceResolutionLabel(s) ? ` · ${sourceResolutionLabel(s)}` : ''
+                    }}{{ sourceEpisodeLabel(s) ? ` · ${sourceEpisodeLabel(s)}` : ''
                     }}{{ si === playCtx.sourceIndex ? '（当前）' : '' }}
                   </option>
                 </select>
@@ -3900,6 +4142,46 @@ video {
   white-space: nowrap;
   pointer-events: none;
   z-index: 7;
+}
+/*
+ * 片头/片尾跳过按钮：压在画面右下角、控制条上方，与控制条自动收起无关（fsIdle 时也显示）。
+ * 只做视觉与点击，不参与布局；z-index 高于控制条（6）以便始终可点。
+ */
+.skip-prompt {
+  position: absolute;
+  right: 16px;
+  bottom: 64px;
+  z-index: 7;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  min-height: 0;
+  padding: 0 14px;
+  border: 1px solid rgb(255 255 255 / 0.28);
+  border-radius: 999px;
+  background: rgb(0 0 0 / 0.62);
+  color: #fff;
+  font-family: inherit;
+  font-size: var(--fs-sm);
+  line-height: 1;
+  cursor: pointer;
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.35);
+  transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
+}
+.skip-prompt:hover {
+  background: rgb(0 0 0 / 0.78);
+  border-color: rgb(255 255 255 / 0.45);
+}
+.skip-prompt.outro {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.skip-prompt-time {
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  opacity: 0.82;
 }
 .placeholder {
   position: absolute;
@@ -5328,6 +5610,9 @@ h4 {
   /* 原生控制条已交给自研控制条（P55），提示只需要避开底部这一条 */
   bottom: calc(var(--pf-fs-bar) + 20px);
 }
+.video-wrap:fullscreen .skip-prompt {
+  bottom: calc(var(--pf-fs-bar) + 20px);
+}
 /* 居中浮层（.placeholder / .stall-hint / .video-error）不再需要全屏专用偏移：
    P57 画面恢复满幅后它们自带的 `inset:0` / `top:50%` 就是正确居中。
    旧版本这里有一条 `top: calc((100% - 72px) / 2)`，是给「画面让出 72px」补偿的。 */
@@ -5806,6 +6091,111 @@ button.fs-chip.open:not(:disabled) {
   /* 脚注是「会用得上」的说明（不是装饰），比标题行再亮一档；
      faint 在深玻璃上只有 ~2.6:1，一行小字会读不出来 */
   color: var(--fs-ink-dim);
+}
+/* ---- 片头片尾跳过面板 ---- */
+.skip-menu {
+  width: 272px;
+  max-width: min(304px, calc(100vw - 24px));
+  padding: 8px;
+  gap: 5px;
+  overflow: visible;
+}
+.skip-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: var(--r-sm);
+  font-size: var(--fs-2xs);
+  line-height: 1.35;
+  color: var(--fs-ink-dim);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+.skip-check:hover {
+  background: color-mix(in srgb, #fff 8%, transparent);
+  color: var(--fs-ink);
+}
+.skip-check input {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.skip-field {
+  display: grid;
+  grid-template-columns: 58px minmax(0, 1fr) 16px auto;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  font-size: var(--fs-2xs);
+  color: var(--fs-ink-dim);
+  white-space: nowrap;
+}
+.skip-field input {
+  width: 100%;
+  height: 26px;
+  min-height: 0;
+  padding: 0 6px;
+  border: 1px solid color-mix(in srgb, #fff 16%, transparent);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, #000 32%, transparent);
+  color: var(--fs-ink);
+  font-family: inherit;
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+}
+.skip-field input:focus {
+  outline: none;
+  border-color: color-mix(in srgb, #fff 42%, transparent);
+}
+.skip-field input:disabled {
+  opacity: 0.45;
+}
+.skip-unit {
+  color: var(--fs-ink-faint);
+}
+.skip-capture {
+  height: 26px;
+  min-height: 0;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, #fff 18%, transparent);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--fs-ink-dim);
+  font-family: inherit;
+  font-size: var(--fs-2xs);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+.skip-capture:hover:not(:disabled) {
+  background: var(--fs-hover-wash);
+  color: var(--fs-ink);
+}
+.skip-capture:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.skip-reset {
+  align-self: flex-start;
+  margin: 0 6px 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fs-ink-faint);
+  font-family: inherit;
+  font-size: var(--fs-2xs);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.skip-reset:hover {
+  color: var(--fs-ink);
+}
+.fs-chip.skip-go {
+  color: var(--accent-ink);
 }
 .fs-menu-item {
   display: flex;

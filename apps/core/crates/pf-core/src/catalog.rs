@@ -137,7 +137,14 @@ struct Probe {
     ok: bool,
     latency_ms: Option<i64>,
     samples: Option<u32>,
+    /// 源站影片总数（CMS 返回的 total；站未提供时为 None）
+    total: Option<u32>,
     error: Option<String>,
+}
+
+/// 源站显示名带「（无广）」标注即视为无广源（兼容旧标注）
+fn is_ad_free_site(site_name: &str) -> bool {
+    site_name.contains("无广") || site_name.contains("无插播广告")
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -250,16 +257,17 @@ async fn probe_source(api: &str) -> Probe {
     let url = cms::list_url(api);
     let t0 = Instant::now();
     match fetch_text(&url).await {
-        Ok(body) => match cms::parse_vod_list(&body) {
-            Ok(list) => Probe {
+        Ok(body) => match cms::parse_vod_page(&body) {
+            Ok(page) => Probe {
                 ok: true,
                 latency_ms: Some(t0.elapsed().as_millis() as i64),
-                samples: Some(list.len() as u32),
+                samples: Some(page.items.len() as u32),
+                total: (page.total > 0).then_some(page.total),
                 error: None,
             },
-            Err(e) => Probe { ok: false, latency_ms: None, samples: None, error: Some(e) },
+            Err(e) => Probe { ok: false, latency_ms: None, samples: None, total: None, error: Some(e) },
         },
-        Err(e) => Probe { ok: false, latency_ms: None, samples: None, error: Some(e) },
+        Err(e) => Probe { ok: false, latency_ms: None, samples: None, total: None, error: Some(e) },
     }
 }
 
@@ -315,6 +323,7 @@ async fn probe_source_playback(
             last_err = "该片源没有可播放剧集".into();
             continue;
         };
+        let episode_count = groups.iter().map(|g| g.episodes.len()).max().unwrap_or(0);
         match tokio::time::timeout(
             std::time::Duration::from_secs(15),
             pf_parser::resolution::probe_media(http, &ep_url),
@@ -332,6 +341,7 @@ async fn probe_source_playback(
                     "resolution": p.resolution,
                     "kind": p.kind,
                     "episodeName": ep_name,
+                    "episodeCount": episode_count,
                     "resolvedUrl": p.resolved_url,
                     "latencyMs": t0.elapsed().as_millis() as u64,
                 });
@@ -817,6 +827,9 @@ fn coalesce_catalog(map: &mut std::collections::BTreeMap<String, Acc>) {
 fn acc_to_card(key: String, a: Acc) -> Card {
     let key = key.strip_suffix("|movie").map(str::to_string).unwrap_or(key);
     let source_count = a.entries.iter().map(|entry| &entry.api).collect::<HashSet<_>>().len() as u32;
+    // 视频源优先使用无广源：稳定排序，无广源排在最前，其余保持原有顺序
+    let mut entries = a.entries;
+    entries.sort_by_key(|entry| !is_ad_free_site(&entry.site_name));
     Card {
         key,
         name: a.name,
@@ -832,7 +845,7 @@ fn acc_to_card(key: String, a: Acc) -> Card {
         site_score: a.site_score,
         hits: a.hits,
         source_count,
-        entries: a.entries,
+        entries,
     }
 }
 
@@ -912,7 +925,15 @@ pub async fn handle(
                         return Some(error_response(id, -32000, &e));
                     }
                     // 探测已成功，回写延迟/时间戳
-                    let row = match store.update_catalog_source(&sid, None, None, None, probe.latency_ms, true) {
+                    let row = match store.update_catalog_source(
+                        &sid,
+                        None,
+                        None,
+                        None,
+                        probe.latency_ms,
+                        probe.total.map(|v| v as i64),
+                        true,
+                    ) {
                         Ok(r) => r,
                         Err(e) => return Some(error_response(id, -32000, &e)),
                     };
@@ -929,7 +950,7 @@ pub async fn handle(
             let name = str_param(params, "name").map(str::to_string);
             let api = str_param(params, "api").map(normalize_api);
             store
-                .update_catalog_source(&sid, name.as_deref(), api.as_deref(), enabled, None, false)
+                .update_catalog_source(&sid, name.as_deref(), api.as_deref(), enabled, None, None, false)
                 .map(|row| json!({ "source": row }))
                 .map_err(|e| (-32000, e))
         }
@@ -957,11 +978,25 @@ pub async fn handle(
                     Ok(Some(row)) => {
                         let p = probe_source(&row.api).await;
                         if p.ok {
-                            let _ = store.update_catalog_source(sid, None, None, None, p.latency_ms, true);
+                            let _ = store.update_catalog_source(
+                                sid,
+                                None,
+                                None,
+                                None,
+                                p.latency_ms,
+                                p.total.map(|v| v as i64),
+                                true,
+                            );
                         }
                         p
                     }
-                    _ => Probe { ok: false, latency_ms: None, samples: None, error: Some("源站不存在".into()) },
+                    _ => Probe {
+                        ok: false,
+                        latency_ms: None,
+                        samples: None,
+                        total: None,
+                        error: Some("源站不存在".into()),
+                    },
                 }
             } else {
                 return Some(error_response(id, -32602, "invalid params: id / api required"));
@@ -1115,14 +1150,21 @@ pub async fn handle(
                             }));
                             continue;
                         }
-                        match insert_imported(store, &c, enabled, builtin, p.latency_ms) {
+                        match insert_imported(
+                            store,
+                            &c,
+                            enabled,
+                            builtin,
+                            p.latency_ms,
+                            p.total.map(|v| v as i64),
+                        ) {
                             Ok(v) => imported.push(v),
                             Err(e) => failed.push(json!({ "name": c.name, "api": c.api, "error": e })),
                         }
                     }
                 } else {
                     for c in chunk {
-                        match insert_imported(store, &c, enabled, builtin, None) {
+                        match insert_imported(store, &c, enabled, builtin, None, None) {
                             Ok(v) => imported.push(v),
                             Err(e) => failed.push(json!({ "name": c.name, "api": c.api, "error": e })),
                         }
@@ -1164,11 +1206,20 @@ pub async fn handle(
                         ok: false,
                         latency_ms: None,
                         samples: None,
+                        total: None,
                         error: Some("探测任务异常".into()),
                     });
                     if p.ok {
                         ok_n += 1;
-                        let _ = store.update_catalog_source(&s.id, None, None, None, p.latency_ms, true);
+                        let _ = store.update_catalog_source(
+                            &s.id,
+                            None,
+                            None,
+                            None,
+                            p.latency_ms,
+                            p.total.map(|v| v as i64),
+                            true,
+                        );
                     } else {
                         fail_n += 1;
                     }
@@ -1179,6 +1230,7 @@ pub async fn handle(
                         "ok": p.ok,
                         "latencyMs": p.latency_ms,
                         "samples": p.samples,
+                        "videoCount": p.total,
                         "error": p.error,
                     }));
                 }
@@ -1237,7 +1289,16 @@ pub async fn handle(
                 match r {
                     Ok((vp, mark)) if !vp.items.is_empty() => {
                         summary.record(mark);
-                        let _ = store.update_catalog_source(&sid, None, None, None, Some(ms), true);
+                        let video_count = (vp.total > 0).then_some(vp.total as i64);
+                        let _ = store.update_catalog_source(
+                            &sid,
+                            None,
+                            None,
+                            None,
+                            Some(ms),
+                            video_count,
+                            true,
+                        );
                         // 任一源站还有下一页 ⇒ 全局还有更多（多站聚合是并集）
                         if page_has_more(&vp, pg) {
                             has_more = true;
@@ -1368,7 +1429,16 @@ pub async fn handle(
                         Ok((vp, mark)) => {
                             got_any = true;
                             summary.record(mark);
-                            let _ = store.update_catalog_source(&s.id, None, None, None, Some(ms), true);
+                            let video_count = (vp.total > 0).then_some(vp.total as i64);
+                            let _ = store.update_catalog_source(
+                                &s.id,
+                                None,
+                                None,
+                                None,
+                                Some(ms),
+                                video_count,
+                                true,
+                            );
                             if !page_has_more(&vp, pg_cur) {
                                 done[i] = true;
                             }
@@ -2038,10 +2108,19 @@ fn insert_imported(
     enabled: bool,
     builtin: bool,
     latency: Option<i64>,
+    video_count: Option<i64>,
 ) -> Result<Value, String> {
     let sid = rand_id();
     store.insert_catalog_source(&sid, &c.name, &c.api, enabled, builtin)?;
-    let row = store.update_catalog_source(&sid, None, None, None, latency, latency.is_some())?;
+    let row = store.update_catalog_source(
+        &sid,
+        None,
+        None,
+        None,
+        latency,
+        video_count,
+        latency.is_some(),
+    )?;
     serde_json::to_value(row).map_err(|e| e.to_string())
 }
 

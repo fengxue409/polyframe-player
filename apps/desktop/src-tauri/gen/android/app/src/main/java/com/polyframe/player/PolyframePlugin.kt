@@ -3,6 +3,7 @@ package com.polyframe.player
 import android.app.Activity
 import android.app.PictureInPictureParams
 import android.app.UiModeManager
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -19,6 +20,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Rational
 import android.view.Gravity
 import android.view.View
@@ -116,6 +118,7 @@ class ExportArgs {
 @InvokeArg
 class InstallArgs {
     var path: String = ""
+    var openSettings: Boolean = true
 }
 
 @InvokeArg
@@ -911,34 +914,99 @@ class PolyframePlugin(private val activity: Activity) : Plugin(activity) {
 
     // ---- 系统安装器 ----
 
+    private fun openUnknownSourcesSettings() {
+        try {
+            val settings = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${activity.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            activity.startActivity(settings)
+        } catch (_: Exception) {
+            openAppDetailsSettings()
+        }
+    }
+
+    private fun openAppDetailsSettings() {
+        try {
+            val details = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:${activity.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            activity.startActivity(details)
+        } catch (_: Exception) {
+        }
+    }
+
     @Command
     fun installApk(invoke: Invoke) {
         val args = invoke.parseArgs(InstallArgs::class.java)
         ui {
             try {
                 val file = File(args.path)
-                if (!file.isFile) throw IllegalStateException("APK 文件不存在")
+                if (!file.isFile) throw IllegalStateException("安装包文件不存在，请重新下载")
+                if (!file.canRead()) throw IllegalStateException("无法读取安装包文件，请检查存储权限或重新下载")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                     !activity.packageManager.canRequestPackageInstalls()
                 ) {
-                    val settings = Intent(
-                        android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:${activity.packageName}")
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    activity.startActivity(settings)
-                    invoke.reject("请先允许本应用「安装未知应用」，返回后重试安装", null, null as Exception?)
+                    if (args.openSettings) openUnknownSourcesSettings()
+                    invoke.reject(
+                        "需要「安装未知应用」权限：请在系统设置中允许本应用安装应用，返回后点击「重新安装」",
+                        null,
+                        null as Exception?
+                    )
                     return@ui
                 }
-                val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
+                val uri = try {
+                    FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
+                } catch (e: Exception) {
+                    throw IllegalStateException("安装包文件共享失败（${e.message ?: "FileProvider 未配置该路径"}）")
+                }
                 val intent = Intent(Intent.ACTION_VIEW).apply {
                     setDataAndType(uri, "application/vnd.android.package-archive")
+                    // Android 11+ 部分 ROM 只认 ClipData 上的 URI 授权，否则系统安装器读不到安装包
+                    clipData = ClipData.newRawUri("apk", uri)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                // 显式授权给常见系统安装器，兜底部分厂商 ROM 不解析临时 URI 授权的问题
+                for (pkg in listOf(
+                    "com.android.packageinstaller",
+                    "com.google.android.packageinstaller",
+                    "com.samsung.android.packageinstaller",
+                    "com.miui.packageinstaller",
+                    "com.huawei.packageinstaller",
+                    "com.coloros.packageinstaller",
+                    "com.oplus.packageinstaller",
+                    "com.vivo.packageinstaller"
+                )) {
+                    try {
+                        activity.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    } catch (_: Exception) {
+                    }
                 }
                 activity.startActivity(intent)
                 invoke.resolve()
             } catch (e: Exception) {
                 invoke.reject(e.message ?: "调起安装器失败", null, e)
+            }
+        }
+    }
+
+    /** 打开与升级相关的系统权限页：未允许「安装未知应用」时优先去开该权限，否则进入应用详情页 */
+    @Command
+    fun openUpdatePermission(invoke: Invoke) {
+        ui {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    !activity.packageManager.canRequestPackageInstalls()
+                ) {
+                    openUnknownSourcesSettings()
+                } else {
+                    openAppDetailsSettings()
+                }
+                invoke.resolve()
+            } catch (e: Exception) {
+                invoke.reject(e.message ?: "打开权限设置失败", null, e)
             }
         }
     }

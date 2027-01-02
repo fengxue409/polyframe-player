@@ -20,9 +20,26 @@ use windows::{
     },
 };
 
-const NAME: &str = "PolyFrame Player（绿色版）.lnk";
-const LEGACY_DESCRIPTION: &str = "PolyFrame Player 绿色版";
-const VERSIONED_DESCRIPTION: &str = "PolyFrame Player 绿色版 v";
+const NAME: &str = "聚影播放器（绿色版）.lnk";
+const LEGACY_NAME: &str = "PolyFrame Player（绿色版）.lnk";
+const DESCRIPTION_PREFIX: &str = "聚影播放器 绿色版 v";
+const LEGACY_DESCRIPTION: &str = "聚影播放器 绿色版";
+/// 改名前（PolyFrame Player 时期）应用创建过的描述，用于识别并迁移旧快捷方式
+const OLD_DESCRIPTION: &str = "PolyFrame Player 绿色版";
+const OLD_VERSIONED_PREFIX: &str = "PolyFrame Player 绿色版 v";
+
+/// 识别描述是否由应用维护：None = 手动创建（不能动）；Some(version) = 应用创建，附带可解析版本
+fn managed_version(description: &str) -> Option<Option<Version>> {
+    if description == LEGACY_DESCRIPTION || description == OLD_DESCRIPTION {
+        return Some(None);
+    }
+    for prefix in [DESCRIPTION_PREFIX, OLD_VERSIONED_PREFIX] {
+        if let Some(rest) = description.strip_prefix(prefix) {
+            return Some(Version::parse(rest).ok());
+        }
+    }
+    None
+}
 
 struct ComApartment;
 
@@ -113,18 +130,60 @@ pub fn ensure(desktop: &Path, target: &Path, version: &Version) -> Result<(), St
     std::fs::create_dir_all(desktop).map_err(crate::error)?;
     let _apartment = ComApartment::new().map_err(crate::error)?;
     let path = desktop.join(NAME);
-    let description = format!("{VERSIONED_DESCRIPTION}{version}");
+    let legacy_path = desktop.join(LEGACY_NAME);
+    let description = format!("{DESCRIPTION_PREFIX}{version}");
+    // 改名为「聚影播放器」后，把应用创建过的旧名字快捷方式迁到新文件名
+    if !path.exists() && legacy_path.exists() {
+        let link = shell_link().map_err(crate::error)?;
+        if let Ok((previous_description, previous_target)) = read_link(&link, &legacy_path) {
+            if let Some(tagged_version) = managed_version(&previous_description) {
+                let previous_version = tagged_version
+                    .or_else(|| executable_version(&previous_target))
+                    .or_else(|| release_filename_version(&previous_target));
+                // 旧快捷方式指向更新的便携版时，保留它的目标，只换成新名字/新描述
+                if previous_target.is_file() {
+                    if let Some(previous) =
+                        previous_version.filter(|p| p.cmp_precedence(version).is_gt())
+                    {
+                        write_link(
+                            &path,
+                            &previous_target,
+                            &format!("{DESCRIPTION_PREFIX}{previous}"),
+                        )
+                        .map_err(crate::error)?;
+                    }
+                }
+            }
+        }
+    }
+    let result = ensure_named(&path, target, version, &description);
+    // 新快捷方式就绪后清理旧名字的「应用创建」快捷方式；手动创建的旧快捷方式不动
+    if result.is_ok() && legacy_path.exists() {
+        if let Ok(link) = shell_link() {
+            if let Ok((previous_description, _)) = read_link(&link, &legacy_path) {
+                if managed_version(&previous_description).is_some() {
+                    let _ = std::fs::remove_file(&legacy_path);
+                }
+            }
+        }
+    }
+    result
+}
+
+fn ensure_named(
+    path: &Path,
+    target: &Path,
+    version: &Version,
+    description: &str,
+) -> Result<(), String> {
     if path.exists() {
         let link = shell_link().map_err(crate::error)?;
         let (previous_description, previous_target) =
-            read_link(&link, &path).map_err(crate::error)?;
-        let tagged_version = previous_description
-            .strip_prefix(VERSIONED_DESCRIPTION)
-            .and_then(|value| Version::parse(value).ok());
-        // 只维护应用创建的绿色版快捷方式，识别迁移前使用的描述。
-        if previous_description != LEGACY_DESCRIPTION && tagged_version.is_none() {
+            read_link(&link, path).map_err(crate::error)?;
+        // 只维护应用创建的绿色版快捷方式，兼容改名前的旧描述。
+        let Some(tagged_version) = managed_version(&previous_description) else {
             return Ok(());
-        }
+        };
         let same_target = previous_target
             .to_string_lossy()
             .eq_ignore_ascii_case(&target.to_string_lossy());
@@ -136,12 +195,19 @@ pub fn ensure(desktop: &Path, target: &Path, version: &Version) -> Result<(), St
             let previous_version = tagged_version
                 .or_else(|| executable_version(&previous_target))
                 .or_else(|| release_filename_version(&previous_target));
-            if previous_version.is_some_and(|previous| previous.cmp_precedence(version).is_ge()) {
-                return Ok(());
+            if let Some(previous) = previous_version {
+                if previous.cmp_precedence(version).is_ge() {
+                    // 旧目标版本不低：保留目标，但把旧品牌描述刷新成新名字
+                    let refreshed = format!("{DESCRIPTION_PREFIX}{previous}");
+                    if previous_description != refreshed {
+                        write_link(path, &previous_target, &refreshed).map_err(crate::error)?;
+                    }
+                    return Ok(());
+                }
             }
         }
     }
-    write_link(&path, target, &description).map_err(crate::error)
+    write_link(path, target, description).map_err(crate::error)
 }
 
 #[cfg(test)]
@@ -173,13 +239,13 @@ mod tests {
         ensure(&desktop, &old, &older).unwrap();
         assert_eq!(
             read(),
-            (format!("{VERSIONED_DESCRIPTION}{older}"), old.clone())
+            (format!("{DESCRIPTION_PREFIX}{older}"), old.clone())
         );
         write_link(&link_path, &old, LEGACY_DESCRIPTION).unwrap();
         ensure(&desktop, &current, &newer).unwrap();
         assert_eq!(
             read(),
-            (format!("{VERSIONED_DESCRIPTION}{newer}"), current.clone())
+            (format!("{DESCRIPTION_PREFIX}{newer}"), current.clone())
         );
         let saved_at = fs::metadata(&link_path).unwrap().modified().unwrap();
         ensure(&desktop, &current, &newer).unwrap();
@@ -200,7 +266,7 @@ mod tests {
         write_link(
             &link_path,
             &current,
-            &format!("{VERSIONED_DESCRIPTION}{newer}"),
+            &format!("{DESCRIPTION_PREFIX}{newer}"),
         )
         .unwrap();
         fs::remove_file(&current).unwrap();
@@ -214,6 +280,77 @@ mod tests {
         fs::remove_file(&link_path).unwrap();
         fs::remove_file(&old).unwrap();
         fs::remove_file(&another).unwrap();
+        fs::remove_dir(&desktop).unwrap();
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn migrates_legacy_named_shortcut() {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("polyframe-shortcut-legacy-{nonce}"));
+        fs::create_dir(&root).unwrap();
+        let desktop = root.join("测试桌面");
+        let link_path = desktop.join(NAME);
+        let legacy_path = desktop.join(LEGACY_NAME);
+        let old = root.join("PolyFrame.Player.0.2.0.exe");
+        let current = root.join("PolyFrame.Player.exe");
+        let another = root.join("PolyFrame Player copy.exe");
+        for target in [&old, &current, &another] {
+            fs::write(target, []).unwrap();
+        }
+        let older = Version::new(0, 2, 0);
+        let newer = Version::new(0, 2, 1);
+        let _apartment = ComApartment::new().unwrap();
+        let read = || read_link(&shell_link().unwrap(), &link_path).unwrap();
+
+        // 旧名字 + 旧品牌描述的快捷方式：迁移为新名字，并删除旧快捷方式。
+        ensure(&desktop, &current, &older).unwrap();
+        fs::remove_file(&link_path).unwrap();
+        write_link(&legacy_path, &current, &format!("{OLD_VERSIONED_PREFIX}{older}")).unwrap();
+        ensure(&desktop, &current, &newer).unwrap();
+        assert_eq!(
+            read(),
+            (format!("{DESCRIPTION_PREFIX}{newer}"), current.clone())
+        );
+        assert!(!legacy_path.exists());
+        assert_eq!(fs::read_dir(&desktop).unwrap().count(), 1);
+
+        // 旧名字指向更高版本：保留旧目标，换成新名字与新描述。
+        fs::remove_file(&link_path).unwrap();
+        write_link(&legacy_path, &current, &format!("{OLD_VERSIONED_PREFIX}{newer}")).unwrap();
+        ensure(&desktop, &old, &older).unwrap();
+        assert_eq!(
+            read(),
+            (format!("{DESCRIPTION_PREFIX}{newer}"), current.clone())
+        );
+        assert!(!legacy_path.exists());
+
+        // 同名旧品牌描述：仅刷新描述，保留不低于当前版本的目标。
+        write_link(&link_path, &old, OLD_DESCRIPTION).unwrap();
+        ensure(&desktop, &current, &older).unwrap();
+        assert_eq!(
+            read(),
+            (format!("{DESCRIPTION_PREFIX}{older}"), old.clone())
+        );
+
+        // 旧名字但描述不是应用维护的（手动创建）：保留旧快捷方式不动。
+        write_link(&legacy_path, &another, "手动创建的快捷方式").unwrap();
+        ensure(&desktop, &current, &newer).unwrap();
+        assert_eq!(
+            read(),
+            (format!("{DESCRIPTION_PREFIX}{newer}"), current.clone())
+        );
+        assert_eq!(
+            read_link(&shell_link().unwrap(), &legacy_path).unwrap(),
+            ("手动创建的快捷方式".into(), another.clone())
+        );
+
+        for path in [&link_path, &legacy_path, &old, &current, &another] {
+            let _ = fs::remove_file(path);
+        }
         fs::remove_dir(&desktop).unwrap();
         fs::remove_dir(&root).unwrap();
     }

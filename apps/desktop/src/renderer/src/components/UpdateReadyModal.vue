@@ -19,9 +19,18 @@ const isAndroid = __PLATFORM__ === 'android'
 const showHistory = ref(false)
 /** 用户在弹窗内点击「立即下载」后跟踪该版本，用于展示下载进度 / 暂停 / 失败 */
 const trackingTag = ref('')
+/** 安卓权限提示被用户关闭的版本 tag（避免同一版本反复弹窗） */
+const permissionDismissedTag = ref('')
 
 const ready = computed(() => upd.readyPrompt)
 const available = computed(() => upd.availablePrompt)
+const needPermission = computed(
+  () => isAndroid && upd.st.phase === 'error' && !!upd.st.needPermission
+)
+const permissionTag = computed(() => upd.st.pkg?.tag || upd.st.latest?.tag || '')
+const showPermissionPrompt = computed(
+  () => needPermission.value && permissionDismissedTag.value !== permissionTag.value
+)
 const tracking = computed(() => {
   if (!trackingTag.value) return false
   const tag = upd.st.latest?.tag || upd.st.pkg?.tag || ''
@@ -29,6 +38,7 @@ const tracking = computed(() => {
 })
 const mode = computed<ModalMode>(() => {
   if (ready.value) return 'ready'
+  if (showPermissionPrompt.value) return 'error'
   if (tracking.value) {
     if (upd.st.phase === 'downloading') return 'downloading'
     if (upd.st.phase === 'paused') return 'paused'
@@ -38,7 +48,15 @@ const mode = computed<ModalMode>(() => {
   return 'hidden'
 })
 const visible = computed(() => mode.value !== 'hidden')
-const release = computed(() => ready.value || available.value || (tracking.value ? upd.st.latest : null))
+const release = computed(() => {
+  if (ready.value || available.value) return ready.value || available.value
+  if (tracking.value || showPermissionPrompt.value) {
+    if (upd.st.latest) return upd.st.latest
+    const tag = upd.st.pkg?.tag || ''
+    if (tag) return { tag, name: tag, notes: '', publishedAt: '', url: '' }
+  }
+  return null
+})
 const versionText = computed(() => formatVersion(release.value?.tag || trackingTag.value))
 const published = computed(() => {
   const iso = release.value?.publishedAt ?? ''
@@ -63,7 +81,7 @@ const title = computed(() => {
     case 'paused':
       return `已暂停下载 ${versionText.value}`
     case 'error':
-      return `下载 ${versionText.value} 失败`
+      return needPermission.value ? '需要开启权限' : `下载 ${versionText.value} 失败`
     default:
       return ''
   }
@@ -87,7 +105,9 @@ const subtitle = computed(() => {
     case 'paused':
       return '已下载的部分会保留，可随时继续。'
     case 'error':
-      return upd.st.error || '下载过程中出现异常，请重试。'
+      return needPermission.value
+        ? '安装升级包需要系统授权，请开启权限后重试。'
+        : upd.st.error || '下载过程中出现异常，请重试。'
     default:
       return ''
   }
@@ -111,8 +131,20 @@ watch(visible, (value) => {
     showHistory.value = false
   }
 })
+// 重新发起安装时清除上次的权限提示关闭记录，失败后再次提示
+watch(
+  () => upd.st.phase,
+  (phase) => {
+    if (phase === 'applying') permissionDismissedTag.value = ''
+  }
+)
 
 function closeOrLater(): void {
+  if (showPermissionPrompt.value) {
+    permissionDismissedTag.value = permissionTag.value
+    trackingTag.value = ''
+    return
+  }
   if (mode.value === 'ready') upd.dismissReadyPrompt()
   else if (mode.value === 'available') upd.dismissAvailablePrompt()
   else {
@@ -212,6 +244,9 @@ onBeforeUnmount(() => {
         </template>
         <template v-else-if="mode === 'error'">
           <div class="ur-error" role="alert">{{ upd.st.error || '下载过程中出现异常，请重试。' }}</div>
+          <p v-if="needPermission" class="dim small ur-perm-hint">
+            开启「安装未知应用」或存储权限后返回本应用，点击「重新安装」即可完成更新；若已开启仍失败，请同时检查设备剩余存储空间。
+          </p>
         </template>
         <template v-else>
           <p class="ur-label">{{ showHistory ? '近 5 期版本与更新内容' : '本次更新内容' }}</p>
@@ -252,7 +287,14 @@ onBeforeUnmount(() => {
         <template v-else>
           <button class="ur-link" type="button" @click="closeOrLater()">关闭</button>
           <div class="ur-actions">
-            <AButton type="primary" size="small" @click="startDownload()">重试下载</AButton>
+            <template v-if="needPermission">
+              <AButton size="small" @click="upd.openPermission()">去开启权限</AButton>
+              <AButton v-if="upd.st.pkg" type="primary" size="small" @click="upd.install()">重新安装</AButton>
+            </template>
+            <template v-else>
+              <AButton v-if="upd.st.pkg" type="primary" size="small" @click="upd.install()">重试安装</AButton>
+              <AButton v-else type="primary" size="small" @click="startDownload()">重试下载</AButton>
+            </template>
           </div>
         </template>
       </footer>
@@ -365,6 +407,10 @@ onBeforeUnmount(() => {
   font-size: var(--fs-xs);
   line-height: 1.6;
   overflow-wrap: anywhere;
+}
+.ur-perm-hint {
+  margin: var(--sp-3) 0 0;
+  line-height: 1.6;
 }
 .ur-foot {
   display: flex;

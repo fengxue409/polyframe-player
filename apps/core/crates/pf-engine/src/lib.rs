@@ -446,6 +446,8 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE play_history ADD COLUMN hlc TEXT",
     "ALTER TABLE play_history ADD COLUMN origin_device TEXT",
     "ALTER TABLE play_history ADD COLUMN deleted_at INTEGER",
+    // 源站影片总数（CMS ac=list 返回的 total；用于内容源列表展示视频数量）
+    "ALTER TABLE catalog_sources ADD COLUMN video_count INTEGER",
 ];
 
 /// 分片缓存存储：SQLite 索引 + 幂等文件命名 `{task_id}/{seq:08}.bin`

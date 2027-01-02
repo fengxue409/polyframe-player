@@ -983,3 +983,75 @@ html[data-tv='1'] .m-sheet-mask .tv-focused,
 html[data-tv='1'] .tv-mask .tv-focused {
   outline-offset: -3px;
 }
+
+/* ---------- 按钮焦点态：统一「高亮底 + 清晰描边 + 轻抬升」的选中效果 ---------- */
+html[data-tv='1'] button.tv-focused {
+  position: relative;
+  z-index: 4;
+  outline: 2px solid color-mix(in srgb, var(--accent) 86%, #fff);
+  outline-offset: 2px;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel));
+  color: var(--text);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 16%, transparent),
+    0 12px 26px -14px rgb(0 0 0 / 0.85);
+  transform: scale(1.045);
+}
+/* 整行 / 列表项类按钮不缩放，保持列表稳定 */
+html[data-tv='1'] .tv-row.tv-focused,
+html[data-tv='1'] .tv-choice.tv-focused,
+html[data-tv='1'] .tv-set-cat.tv-focused,
+html[data-tv='1'] .mobile-app .m-nav button.tv-focused,
+html[data-tv='1'] .mobile-app .history-view .item.tv-focused,
+html[data-tv='1'] .c-menu-item.tv-focused {
+  transform: none;
+  z-index: 2;
+}
+/* 主按钮 / 已激活按钮：强调色底上改用白描边，选中更清晰 */
+html[data-tv='1'] button.primary.tv-focused,
+html[data-tv='1'] .btn.primary.tv-focused,
+html[data-tv='1'] .tv-btn.primary.tv-focused,
+html[data-tv='1'] .mobile-app .qb-types .type-chip.active.tv-focused,
+html[data-tv='1'] .m-chip-btn.on.tv-focused {
+  background: var(--accent);
+  color: #fff;
+  border-color: color-mix(in srgb, var(--accent) 45%, #fff);
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 45%, transparent),
+    0 12px 28px -12px rgb(0 0 0 / 0.9);
+}
+/* 侧边导航：选中项整体提亮 + 图标填充强调色 */
+html[data-tv='1'] .mobile-app .m-nav button.tv-focused {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-color: transparent;
+  background: color-mix(in srgb, var(--accent) 24%, var(--panel));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--text);
+}
+html[data-tv='1'] .mobile-app .m-nav button.tv-focused .m-nav-ico {
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 7px 16px -8px color-mix(in srgb, var(--accent) 85%, transparent);
+}
+/* 播放页圆形控制按钮：强调色高亮 + 白色内环，圆形轮廓更干净 */
+html[data-tv='1'] .m-player-controls button.tv-focused {
+  outline: 2px solid color-mix(in srgb, var(--accent) 72%, #fff);
+  outline-offset: 2px;
+  background: color-mix(in srgb, var(--accent) 34%, rgb(0 0 0 / 0.55));
+  color: #fff;
+  border-color: transparent;
+  box-shadow: inset 0 0 0 2px rgb(255 255 255 / 0.9),
+    0 0 0 5px color-mix(in srgb, var(--accent) 28%, transparent),
+    0 12px 26px -12px rgb(0 0 0 / 0.9);
+  transform: scale(1.08);
+}
+html[data-tv='1'] .m-player-controls .m-big-btn.play.tv-focused {
+  background: var(--accent);
+  outline-color: #fff;
+  box-shadow: inset 0 0 0 2px rgb(255 255 255 / 0.95),
+    0 0 0 6px color-mix(in srgb, var(--accent) 48%, transparent),
+    0 14px 30px -12px rgb(0 0 0 / 0.9);
+  transform: scale(1.09);
+}

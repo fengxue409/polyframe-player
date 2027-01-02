@@ -139,6 +139,7 @@ export function connectDesktop(): void {
     updateDownload: () => command<UpdateState>('update-download'),
     updatePause: () => command<UpdateState>('update-pause'),
     updateInstall: () => command<UpdateState>('update-install'),
+    updateOpenPermission: () => command<UpdateState>('update-permission'),
     updateSetConfig: (patch: unknown) => command<UpdateState>('update-config', patch),
     updateHistory: () => command<ReleaseInfo[]>('update-history'),
     updateInstallVersion: (tag: string) => command<UpdateState>('update-version', { tag }),

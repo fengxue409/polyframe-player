@@ -461,6 +461,38 @@ html[data-route='player'] .mobile-app {
   pointer-events: none;
 }
 
+/* 片头/片尾跳过：独立于控制条显隐（z-index 高于控制层），压在舞台右上、顶栏下方 */
+.m-skip-prompt {
+  position: absolute;
+  right: 12px;
+  top: calc(env(safe-area-inset-top) + 52px);
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 14px;
+  border: 1px solid rgb(255 255 255 / 0.3);
+  border-radius: 999px;
+  background: rgb(0 0 0 / 0.62);
+  color: #fff;
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1;
+  box-shadow: 0 4px 14px rgb(0 0 0 / 0.35);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+.m-skip-prompt b {
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.82;
+}
+.m-skip-prompt.outro {
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+}
+
 .m-player-body {
   flex: 1;
   min-height: 0;
@@ -593,6 +625,25 @@ html[data-route='player'] .mobile-app {
 }
 .m-sheet-row input {
   flex: 1;
+}
+
+/* 跳过片头片尾面板：两行时长输入 + 取当前 */
+.m-skip-row {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) 22px auto;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+.m-skip-row input {
+  width: 100%;
+  min-width: 0;
+}
+.m-skip-unit {
+  color: var(--text-faint);
+  font-size: 11px;
 }
 
 .m-dm-quick {

@@ -20,6 +20,8 @@ pub struct CatalogSourceRow {
     pub enabled: bool,
     pub builtin: bool,
     pub latency_ms: Option<i64>,
+    /// 源站影片总数（最近一次探测/搜索返回的 CMS total；未知为 None）
+    pub video_count: Option<i64>,
     pub last_ok_at: Option<i64>,
     pub created_at: String,
 }
@@ -128,6 +130,7 @@ CREATE TABLE IF NOT EXISTS catalog_sources(
   enabled INTEGER NOT NULL DEFAULT 1,
   builtin INTEGER NOT NULL DEFAULT 0,
   latency_ms INTEGER,
+  video_count INTEGER,
   last_ok_at INTEGER,
   created_at TEXT NOT NULL
 );
@@ -196,8 +199,9 @@ impl CacheStore {
     pub fn list_catalog_sources(&self) -> Result<Vec<CatalogSourceRow>, String> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         let mut stmt = conn
-            .prepare("SELECT id,name,api,enabled,builtin,latency_ms,last_ok_at,created_at \
-                      FROM catalog_sources ORDER BY builtin DESC, created_at ASC")
+            .prepare("SELECT id,name,api,enabled,builtin,latency_ms,video_count,last_ok_at,created_at \
+                      FROM catalog_sources \
+                      ORDER BY (name LIKE '%（无广）%') DESC, builtin DESC, created_at ASC")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
@@ -208,8 +212,9 @@ impl CacheStore {
                     enabled: r.get::<_, i64>(3)? != 0,
                     builtin: r.get::<_, i64>(4)? != 0,
                     latency_ms: r.get(5)?,
-                    last_ok_at: r.get(6)?,
-                    created_at: r.get(7)?,
+                    video_count: r.get(6)?,
+                    last_ok_at: r.get(7)?,
+                    created_at: r.get(8)?,
                 })
             })
             .map_err(|e| e.to_string())?
@@ -221,7 +226,7 @@ impl CacheStore {
     pub fn get_catalog_source_by_api(&self, api: &str) -> Result<Option<CatalogSourceRow>, String> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         conn.query_row(
-            "SELECT id,name,api,enabled,builtin,latency_ms,last_ok_at,created_at \
+            "SELECT id,name,api,enabled,builtin,latency_ms,video_count,last_ok_at,created_at \
              FROM catalog_sources WHERE api=?1",
             [api],
             |r| {
@@ -232,8 +237,9 @@ impl CacheStore {
                     enabled: r.get::<_, i64>(3)? != 0,
                     builtin: r.get::<_, i64>(4)? != 0,
                     latency_ms: r.get(5)?,
-                    last_ok_at: r.get(6)?,
-                    created_at: r.get(7)?,
+                    video_count: r.get(6)?,
+                    last_ok_at: r.get(7)?,
+                    created_at: r.get(8)?,
                 })
             },
         )
@@ -244,7 +250,7 @@ impl CacheStore {
     pub fn get_catalog_source(&self, id: &str) -> Result<Option<CatalogSourceRow>, String> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         conn.query_row(
-            "SELECT id,name,api,enabled,builtin,latency_ms,last_ok_at,created_at \
+            "SELECT id,name,api,enabled,builtin,latency_ms,video_count,last_ok_at,created_at \
              FROM catalog_sources WHERE id=?1",
             [id],
             |r| {
@@ -255,8 +261,9 @@ impl CacheStore {
                     enabled: r.get::<_, i64>(3)? != 0,
                     builtin: r.get::<_, i64>(4)? != 0,
                     latency_ms: r.get(5)?,
-                    last_ok_at: r.get(6)?,
-                    created_at: r.get(7)?,
+                    video_count: r.get(6)?,
+                    last_ok_at: r.get(7)?,
+                    created_at: r.get(8)?,
                 })
             },
         )
@@ -290,6 +297,7 @@ impl CacheStore {
         api: Option<&str>,
         enabled: Option<bool>,
         latency_ms: Option<i64>,
+        video_count: Option<i64>,
         ok: bool,
     ) -> Result<CatalogSourceRow, String> {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
@@ -311,6 +319,13 @@ impl CacheStore {
         if let Some(v) = latency_ms {
             conn.execute(
                 "UPDATE catalog_sources SET latency_ms=?2 WHERE id=?1",
+                rusqlite::params![id, v],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(v) = video_count {
+            conn.execute(
+                "UPDATE catalog_sources SET video_count=?2 WHERE id=?1",
                 rusqlite::params![id, v],
             )
             .map_err(|e| e.to_string())?;
@@ -931,11 +946,12 @@ mod tests {
         assert!(s.get_catalog_source_by_api("https://x/api").unwrap().is_none());
 
         let updated = s
-            .update_catalog_source("s1", Some("改名"), None, Some(false), Some(123), true)
+            .update_catalog_source("s1", Some("改名"), None, Some(false), Some(123), Some(4567), true)
             .unwrap();
         assert_eq!(updated.name, "改名");
         assert!(!updated.enabled);
         assert_eq!(updated.latency_ms, Some(123));
+        assert_eq!(updated.video_count, Some(4567));
         assert!(updated.last_ok_at.is_some());
 
         assert!(s.delete_catalog_source("s1").unwrap());

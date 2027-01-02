@@ -126,6 +126,7 @@ declare global {
       updateDownload?(): Promise<UpdateState>
       updatePause?(): Promise<UpdateState>
       updateInstall?(): Promise<UpdateState>
+      updateOpenPermission?(): Promise<UpdateState>
       updateSetConfig?(patch: Partial<UpdateConfig>): Promise<UpdateState>
       updateHistory?(): Promise<ReleaseInfo[]>
       updateInstallVersion?(tag: string): Promise<UpdateState>
@@ -229,6 +230,8 @@ export interface UpdateState {
   replaceOnExit: boolean
   channel: string
   error: string
+  /** 安卓：当前错误需要用户开启系统权限（安装未知应用 / 存储权限） */
+  needPermission?: boolean
 }
 
 export interface ChannelProbe {

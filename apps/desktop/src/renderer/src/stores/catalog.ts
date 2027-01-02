@@ -189,7 +189,7 @@ export function mergeCards(base: CatalogCard[], extra: CatalogCard[]): CatalogCa
     }
     out[index] = {
       ...previous,
-      entries,
+      entries: orderSourcesAdFreeFirst(entries),
       sourceCount: new Set(entries.map((entry) => entry.api)).size,
       poster: previous.poster || c.poster,
       remarks: previous.remarks || c.remarks
@@ -270,8 +270,33 @@ export function parseHistoryGroups(raw: string): CatalogEpisodeGroup[] {
   }
 }
 
+/** 源站显示名带「（无广）」标注即视为无广源（兼容旧标注「无插播广告」） */
+export function isAdFreeSource(siteName?: string | null): boolean {
+  return !!siteName && (siteName.includes('无广') || siteName.includes('无插播广告'))
+}
+
+/**
+ * 视频源优先使用无广源：稳定排序，无广源排前、其余保持原顺序；
+ * pinned 指定的当前源固定排第一（播放页切换列表用，不能因为重排把当前源挤走）。
+ */
+export function orderSourcesAdFreeFirst<T extends { siteName?: string | null }>(
+  list: T[],
+  pinned?: T
+): T[] {
+  const rest = pinned ? list.filter((item) => item !== pinned) : list
+  const adFree = rest.filter((item) => isAdFreeSource(item.siteName))
+  const others = rest.filter((item) => !isAdFreeSource(item.siteName))
+  return pinned ? [pinned, ...adFree, ...others] : [...adFree, ...others]
+}
+
 function cardSources(card: CatalogCard): PlaySourceRef[] {
-  return (card.entries ?? []).map(({ siteName, api, vodId, sourceId }) => ({ siteName, api, vodId, sourceId }))
+  const list = (card.entries ?? []).map(({ siteName, api, vodId, sourceId }) => ({
+    siteName,
+    api,
+    vodId,
+    sourceId
+  }))
+  return orderSourcesAdFreeFirst(list)
 }
 
 /* ==========================================================================
@@ -1305,6 +1330,10 @@ export const useCatalogStore = defineStore('catalog', {
     async openCardDetail(card: CatalogCard) {
       // Vue reactive Proxy 过不了 IPC，先深拷贝
       this.detailCard = JSON.parse(JSON.stringify(card)) as CatalogCard
+      // 视频源优先使用无广源：详情默认打开无广源，片源 chips 也把无广源排前
+      if (this.detailCard?.entries?.length) {
+        this.detailCard.entries = orderSourcesAdFreeFirst(this.detailCard.entries)
+      }
       const e = this.detailCard?.entries?.[0]
       if (!e) return
       // 详情弹层「片源」列表自动检测：可播性 + 最高支持分辨率（不可用的 chips 不展示）
@@ -1557,8 +1586,10 @@ export const useCatalogStore = defineStore('catalog', {
       const resumeFailures: string[] = []
       const triedUrls = new Set<string>()
       const deadline = Date.now() + BOOT_BUDGET_MS
-      let sources = initialSources
-      let nextSource = 0
+      let sources = orderSourcesAdFreeFirst(initialSources)
+      let order: number[] = []
+      let cursor = 0
+      let attempted = 0
       let accepting = true
       let selectCandidate: (candidate: BootCandidate) => void
       const firstPlayable = new Promise<BootCandidate>((resolve) => { selectCandidate = resolve })
@@ -1621,16 +1652,17 @@ export const useCatalogStore = defineStore('catalog', {
         if (lineFailures.size) return [...lineFailures].join('、')
         return resume ? '未找到可用的同一集' : '没有新的可用地址'
       }
-      const trySources = async (): Promise<void> => {
-        while (canTry(deadline) && nextSource < sources.length) {
-          const index = nextSource++
+      const trySources = async (until: number): Promise<void> => {
+        while (canTry(until) && cursor < order.length) {
+          const index = order[cursor++]
           const source = sources[index]
-          this.patchBoot({ attempt: nextSource })
+          attempted += 1
+          this.patchBoot({ attempt: attempted })
           let detail: CatalogDetail
           try {
             detail = await withTimeout(
               this.fetchDetail(source.api, source.vodId, source.sourceId),
-              Math.min(BOOT_DETAIL_MS, deadline - Date.now()),
+              Math.min(BOOT_DETAIL_MS, until - Date.now()),
               '片源详情'
             )
           } catch (error) {
@@ -1643,10 +1675,33 @@ export const useCatalogStore = defineStore('catalog', {
             failures[index] = `${source.siteName}：没有可播放剧集`
             continue
           }
-          const reason = await tryGroups({ ...context, sourceIndex: index }, groups.map((_, i) => i), deadline)
+          const reason = await tryGroups({ ...context, sourceIndex: index }, groups.map((_, i) => i), until)
           if (accepting && stillCurrent()) {
             failures[index] = `${source.siteName}：${reason}`
           }
+        }
+      }
+      /** 视频源优先使用无广源：先整波尝试无广源，全部不可用再回退其它源 */
+      const runWaves = async (): Promise<void> => {
+        const all = sources.map((_, i) => i)
+        const adFree = all.filter((i) => isAdFreeSource(sources[i].siteName))
+        const others = all.filter((i) => !isAdFreeSource(sources[i].siteName))
+        const waves = adFree.length && others.length ? [adFree, others] : [all]
+        cursor = 0
+        attempted = 0
+        for (let w = 0; w < waves.length; w++) {
+          if (!canTry(deadline)) break
+          order = waves[w]
+          cursor = 0
+          // 无广源波次给 14 秒上限：超时未完成的仍可胜出，但不阻塞回退其它源
+          const waveUntil =
+            w === 0 && waves.length > 1 ? Math.min(deadline, Date.now() + 14_000) : deadline
+          await Promise.all(
+            Array.from({ length: Math.min(BOOT_SOURCE_CONCURRENCY, order.length) }, () =>
+              trySources(waveUntil)
+            )
+          )
+          if (!accepting || !stillCurrent()) break
         }
       }
 
@@ -1704,7 +1759,7 @@ export const useCatalogStore = defineStore('catalog', {
             if (!stillCurrent()) return
             this.patchBoot({ attempt: 1, attempts: sources.length })
           }
-          await Promise.all(Array.from({ length: Math.min(BOOT_SOURCE_CONCURRENCY, sources.length) }, trySources))
+          await runWaves()
         }
         const candidate = await Promise.race([firstPlayable, findCandidate().then(() => null)])
         if (!stillCurrent()) throw new BootCancelled()
@@ -1731,8 +1786,8 @@ export const useCatalogStore = defineStore('catalog', {
         const reasons = [...new Set([...resumeFailures, ...failures.filter(Boolean)])]
         const summary = reasons.slice(0, 4).join('；')
         const more = reasons.length > 4 ? `；另有 ${reasons.length - 4} 个片源不可用` : ''
-        const remaining = nextSource < sources.length ? `；${sources.length - nextSource} 个片源未能在等待时间内检查` : ''
-        const label = resume ? '原集暂时无法播放' : `起播失败（已尝试 ${nextSource}/${sources.length} 个片源）`
+        const remaining = attempted < sources.length ? `；${sources.length - attempted} 个片源未能在等待时间内检查` : ''
+        const label = resume ? '原集暂时无法播放' : `起播失败（已尝试 ${attempted}/${sources.length} 个片源）`
         throw new Error(`${label}${summary ? `：${summary}` : ''}${more}${remaining}`)
       } finally {
         accepting = false
@@ -1762,10 +1817,12 @@ export const useCatalogStore = defineStore('catalog', {
       const knownYear = year || exact.find((card) => cardSources(card).some(sameSource))?.year
       const years = new Set(exact.map((card) => card.year).filter(Boolean))
       if (!knownYear && years.size > 1) throw new Error('找到同名影片，无法确认原剧集')
-      return exact
-        .filter((card) => !knownYear || !card.year || card.year === knownYear)
-        .flatMap(cardSources)
-        .filter((source) => !sameSource(source))
+      return orderSourcesAdFreeFirst(
+        exact
+          .filter((card) => !knownYear || !card.year || card.year === knownYear)
+          .flatMap(cardSources)
+          .filter((source) => !sameSource(source))
+      )
     },
 
     /** 起播阶段推进（只改自己那一份状态，避免覆盖新一次起播） */
@@ -1846,9 +1903,16 @@ export const useCatalogStore = defineStore('catalog', {
       push(currentSource)
       ctx.sources.forEach(push)
       extras.forEach(push)
-      ctx.sources = merged
-      const hit = currentSource
+      const pinnedIdx = currentSource
         ? merged.findIndex((s) => sameApi(s.api, currentSource.api) && s.vodId === currentSource.vodId)
+        : -1
+      const pinned = pinnedIdx >= 0 ? merged[pinnedIdx] : undefined
+      ctx.sources = orderSourcesAdFreeFirst(
+        merged.filter((_, i) => i !== pinnedIdx),
+        pinned
+      )
+      const hit = currentSource
+        ? ctx.sources.findIndex((s) => sameApi(s.api, currentSource.api) && s.vodId === currentSource.vodId)
         : -1
       ctx.sourceIndex = hit >= 0 ? hit : 0
     },
@@ -1896,7 +1960,7 @@ export const useCatalogStore = defineStore('catalog', {
             normalizedLabel(card.name) === normalizedLabel(title) &&
             (!year || !card.year || card.year.slice(0, 4) === year)
         )
-        const directory = cards.flatMap(cardSources)
+        const directory = orderSourcesAdFreeFirst(cards.flatMap(cardSources))
         // 记住这部片的全部片源，下次进播放页/重启直接复用
         if (directory.length) writePlaySourcesCache(key, directory)
         const merged: PlaySourceRef[] = []
@@ -1920,9 +1984,16 @@ export const useCatalogStore = defineStore('catalog', {
         push(currentSource)
         current.sources.forEach(push)
         directory.forEach(push)
-        current.sources = merged
-        const hit = currentSource
+        const pinnedIdx = currentSource
           ? merged.findIndex((s) => sameApi(s.api, currentSource.api) && s.vodId === currentSource.vodId)
+          : -1
+        const pinned = pinnedIdx >= 0 ? merged[pinnedIdx] : undefined
+        current.sources = orderSourcesAdFreeFirst(
+          merged.filter((_, i) => i !== pinnedIdx),
+          pinned
+        )
+        const hit = currentSource
+          ? current.sources.findIndex((s) => sameApi(s.api, currentSource.api) && s.vodId === currentSource.vodId)
           : -1
         current.sourceIndex = hit >= 0 ? hit : 0
         this.playSourcesFor = key
@@ -2097,9 +2168,11 @@ export const useCatalogStore = defineStore('catalog', {
           })
         }
         const seasons = [...bySeason.values()].sort((a, b) => a.season - b.season)
-        // 点某一季优先用当前所在的站：换站等于重新找线路，没必要
-        const rank = (s: PlaySourceRef): number =>
-          curSource && sameApi(s.api, curSource.api) ? (s.vodId === curSource.vodId ? 0 : 1) : 2
+        // 点某一季优先用当前所在的站；其余来源里优先无广源
+        const rank = (s: PlaySourceRef): number => {
+          if (curSource && sameApi(s.api, curSource.api)) return s.vodId === curSource.vodId ? 0 : 1
+          return isAdFreeSource(s.siteName) ? 2 : 3
+        }
         for (const season of seasons) season.sources.sort((a, b) => rank(a) - rank(b))
         this.playSeasons = seasons
         this.playSeasonsFor = key

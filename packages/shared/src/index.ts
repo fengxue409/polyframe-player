@@ -374,6 +374,8 @@ export interface CatalogSource {
   builtin: boolean
   /** 最近一次成功请求的延迟（ms，source.test / 搜索时更新；null = 未知） */
   latencyMs?: number | null
+  /** 源站影片总数（CMS total；null = 尚未探测到） */
+  videoCount?: number | null
   /** 最近成功时刻（epoch ms；null = 从未成功） */
   lastOkAt?: number | null
   createdAt: string
@@ -386,6 +388,8 @@ export interface CatalogProbe {
   latencyMs?: number | null
   /** 响应样本条数（ac=list 返回 list 长度） */
   samples?: number
+  /** 源站影片总数（CMS 返回的 total；站未提供时为 null） */
+  total?: number | null
   error?: string
 }
 
@@ -412,6 +416,8 @@ export interface CatalogProbeAllItem {
   ok: boolean
   latencyMs?: number | null
   samples?: number
+  /** 源站影片总数（CMS total；未提供为 null） */
+  videoCount?: number | null
   error?: string | null
 }
 
@@ -429,6 +435,8 @@ export interface SourceProbeResult {
   /** hls-master / hls-media / mp4 */
   kind?: string
   episodeName?: string
+  /** 该片源可播放的视频/剧集数量（取剧集最多的线路） */
+  episodeCount?: number
   resolvedUrl?: string
   latencyMs?: number
   error?: string

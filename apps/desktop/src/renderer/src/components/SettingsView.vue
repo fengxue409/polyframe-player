@@ -16,6 +16,7 @@ import { useDanmakuStore } from '../stores/danmaku'
 import { useThemeStore } from '../stores/theme'
 import { formatVersion, useUpdateStore } from '../stores/update'
 import { useLanStore } from '../stores/lan'
+import { useSkipStore } from '../stores/skip'
 import type { LanDiscoveredHost, LanPeer } from '@polyframe/shared'
 import type { UpdatePhase } from '../types'
 import ReleaseNotes from './ReleaseNotes.vue'
@@ -29,7 +30,20 @@ const dm = useDanmakuStore()
 const theme = useThemeStore()
 const upd = useUpdateStore()
 const lan = useLanStore()
+const skip = useSkipStore()
 upd.init()
+
+// ---- 片头片尾跳过（全局默认值；单剧覆盖在播放页设置） ----
+function onSkipToggle(key: 'enabled' | 'auto', ev: Event): void {
+  const val = (ev.target as HTMLSelectElement).value
+  if (key === 'enabled') skip.saveGlobal({ enabled: val === 'on' })
+  else skip.saveGlobal({ auto: val === 'auto' })
+}
+function onSkipSeconds(key: 'intro' | 'outro', ev: Event): void {
+  const raw = Number((ev.target as HTMLInputElement).value)
+  const val = Number.isFinite(raw) ? Math.min(3600, Math.max(0, Math.round(raw))) : 0
+  skip.saveGlobal({ [key]: val })
+}
 
 // ---- 设置分区目录（长页面锚点导航） ----
 const SECTION_NAVS = [
@@ -1274,6 +1288,90 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
               </div>
             </section>
 
+            <!-- 片头片尾跳过：全局默认值；播放页可按当前剧单独覆盖 -->
+            <section class="card">
+              <div class="card-head">
+                <h3>跳过片头片尾</h3>
+              </div>
+              <div class="rows">
+                <div class="row">
+                  <div class="row-main">
+                    <p class="row-label">启用跳过</p>
+                    <p class="row-desc">播放页片头/片尾区间显示「跳过」按钮；播放页还可按剧名单独设置并记住。</p>
+                  </div>
+                  <div class="row-control">
+                    <span class="sel-box">
+                      <select
+                        class="mode-select"
+                        :value="skip.settings.enabled ? 'on' : 'off'"
+                        @change="onSkipToggle('enabled', $event)"
+                      >
+                        <option value="on">启用</option>
+                        <option value="off">关闭</option>
+                      </select>
+                    </span>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-main">
+                    <p class="row-label">自动跳过</p>
+                    <p class="row-desc">开启后进入片头/片尾区间直接跳过（片尾有下一集则切下一集）；关闭则只显示跳过按钮。</p>
+                  </div>
+                  <div class="row-control">
+                    <span class="sel-box">
+                      <select
+                        class="mode-select"
+                        :value="skip.settings.auto ? 'auto' : 'manual'"
+                        :disabled="!skip.settings.enabled"
+                        @change="onSkipToggle('auto', $event)"
+                      >
+                        <option value="auto">自动跳过</option>
+                        <option value="manual">显示跳过按钮</option>
+                      </select>
+                    </span>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-main">
+                    <p class="row-label">默认片头结束</p>
+                    <p class="row-desc">从 0 播到该秒数之间算片头；0 = 不跳过片头。</p>
+                  </div>
+                  <div class="row-control">
+                    <input
+                      class="cap-input"
+                      type="number"
+                      min="0"
+                      max="3600"
+                      step="1"
+                      :disabled="!skip.settings.enabled"
+                      :value="skip.settings.intro"
+                      @change="onSkipSeconds('intro', $event)"
+                    />
+                    <span class="unit">秒</span>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-main">
+                    <p class="row-label">默认片尾时长</p>
+                    <p class="row-desc">距结尾多少秒开始算片尾；0 = 不跳过片尾。</p>
+                  </div>
+                  <div class="row-control">
+                    <input
+                      class="cap-input"
+                      type="number"
+                      min="0"
+                      max="3600"
+                      step="1"
+                      :disabled="!skip.settings.enabled"
+                      :value="skip.settings.outro"
+                      @change="onSkipSeconds('outro', $event)"
+                    />
+                    <span class="unit">秒</span>
+                  </div>
+                </div>
+              </div>
+            </section>
+
             <!-- 存储与清理：三项策略行式排列，改完即存 -->
             <section class="card span-2">
               <div class="card-head">
@@ -1535,8 +1633,9 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
                   一键升级到 {{ formatVersion(upd.st.pkg?.tag) }}
                 </button>
                 <button v-if="upd.st.phase === 'restart-required'" class="mini primary" @click="upd.install()">立即重启</button>
-                <button v-if="upd.st.phase === 'error'" class="mini" @click="upd.st.pkg ? upd.install() : upd.st.error.includes('下载') ? upd.download() : upd.check()">
-                  重试
+                <button v-if="upd.st.needPermission" class="mini primary" @click="upd.openPermission()">去开启权限</button>
+                <button v-if="upd.st.phase === 'error' && !upd.st.needPermission" class="mini" @click="upd.st.pkg ? upd.install() : upd.st.error.includes('下载') ? upd.download() : upd.check()">
+                  {{ upd.st.pkg ? '重试安装' : '重试' }}
                 </button>
                 <button v-if="upd.st.pkg" class="mini" @click="upd.openDir()">打开缓存目录</button>
                 <button v-if="upd.st.backupAvailable" class="mini danger" :disabled="['applying', 'restart-required'].includes(upd.st.phase)" @click="upd.restoreBackup()">还原上一版</button>
@@ -2276,7 +2375,7 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
                 </div>
                 <p class="m-src-api mono">{{ s.api }}</p>
                 <div class="m-src-foot">
-                  <span class="m-src-lat mono">延迟 {{ s.latencyMs != null ? `${s.latencyMs}ms` : '—' }}</span>
+                  <span class="m-src-lat mono">视频 {{ s.videoCount != null ? s.videoCount.toLocaleString() : '—' }} · 延迟 {{ s.latencyMs != null ? `${s.latencyMs}ms` : '—' }}</span>
                   <div class="m-src-ops">
                     <button class="mini" @click="onTestSource(s.id)">测速</button>
                     <button class="mini danger" @click="onRemoveSource(s.id)">删除</button>
@@ -2290,6 +2389,7 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
                   <tr>
                     <th class="col-name">名称</th>
                     <th>API</th>
+                    <th class="col-lat">视频数</th>
                     <th class="col-lat">延迟</th>
                     <th class="col-en">启用</th>
                     <th class="col-ops">操作</th>
@@ -2299,6 +2399,7 @@ async function onLanPhoneToggle(key: 'autoSync' | 'autoCacheAccel', ev: Event): 
                   <tr v-for="s in catalog.sources" :key="s.id">
                     <td :title="s.name">{{ s.name }}<span v-if="s.builtin" class="badge builtin-tag">内置</span></td>
                     <td class="mono" :title="s.api">{{ s.api }}</td>
+                    <td class="mono">{{ s.videoCount != null ? s.videoCount.toLocaleString() : '—' }}</td>
                     <td class="mono">{{ s.latencyMs != null ? `${s.latencyMs}ms` : '—' }}</td>
                     <td>
                       <input type="checkbox" :checked="s.enabled" @change="onToggleSource(s.id, !s.enabled)" />

@@ -13,6 +13,13 @@ import { useCatalogStore } from '../stores/catalog'
 import { useHistoryStore } from '../stores/history'
 import { useDanmakuStore } from '../stores/danmaku'
 import { useLanStore } from '../stores/lan'
+import {
+  armSkipAuto,
+  computeSkipPrompt,
+  createSkipAutoState,
+  nextAutoSkip,
+  useSkipStore
+} from '../stores/skip'
 import DanmakuLayer from '../components/DanmakuLayer.vue'
 
 const emit = defineEmits<{ (e: 'back'): void }>()
@@ -22,6 +29,9 @@ const catalog = useCatalogStore()
 const history = useHistoryStore()
 const dm = useDanmakuStore()
 const lan = useLanStore()
+const skip = useSkipStore()
+/** 片头片尾自动跳过状态（每集起播重置，见 stores/skip.ts） */
+const skipAuto = createSkipAutoState()
 
 function fmtLanBytes(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0 B'
@@ -50,7 +60,7 @@ const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3]
 const landscape = ref(window.innerWidth > window.innerHeight)
 const controlsVisible = ref(true)
 let controlsTimer: number | null = null
-const sheet = ref<'episodes' | 'sources' | 'quality' | 'speed' | 'danmaku' | null>(null)
+const sheet = ref<'episodes' | 'sources' | 'quality' | 'speed' | 'danmaku' | 'skip' | null>(null)
 const switching = ref(false)
 const actionError = ref('')
 const seekFlash = ref('')
@@ -123,6 +133,91 @@ function fmtDur(sec: number): string {
   const ss = s % 60
   const mmss = `${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}`
   return h > 0 ? `${h}:${mmss}` : mmss
+}
+
+// ---- 片头片尾跳过 ----
+const skipSeriesTitle = computed(() => {
+  const c = catalog.playCtx
+  if (!c) return ''
+  if (!catalog.queue.length && !c.api && !c.vodId && !c.historyKey) return ''
+  return c.title || ''
+})
+const skipRule = computed(() => skip.ruleFor(skipSeriesTitle.value))
+const skipPrompt = computed(() =>
+  skip.settings.enabled ? computeSkipPrompt(posNow.value, durationNow.value, skipRule.value) : null
+)
+const skipActionLabel = computed(() => (skipPrompt.value?.kind === 'outro' ? '跳过片尾' : '跳过片头'))
+const skipCanCaptureIntro = computed(() => {
+  const dur = durationNow.value
+  const pos = currentTimeNow()
+  return dur > 0 && pos >= 1 && pos < dur - 1
+})
+const skipCanCaptureOutro = computed(() => {
+  const dur = durationNow.value
+  const pos = currentTimeNow()
+  return dur > 0 && dur - pos >= 1 && dur - pos < dur
+})
+
+function resetSkipAuto(startAt: number): void {
+  Object.assign(skipAuto, createSkipAutoState())
+  armSkipAuto(skipAuto, startAt)
+}
+
+function onSkipInput(kind: 'intro' | 'outro', ev: Event): void {
+  const raw = Number((ev.target as HTMLInputElement).value)
+  const val = Number.isFinite(raw) ? Math.min(3600, Math.max(0, Math.round(raw))) : 0
+  skip.setRule(skipSeriesTitle.value || undefined, { [kind]: val })
+}
+
+function onSkipToggle(key: 'enabled' | 'auto'): void {
+  skip.saveGlobal({ [key]: !skip.settings[key] })
+}
+
+function captureSkip(kind: 'intro' | 'outro'): void {
+  const dur = durationNow.value
+  if (!(dur > 0)) return
+  const pos = Math.max(0, currentTimeNow())
+  if (kind === 'intro') {
+    const v = Math.round(pos)
+    if (v < 1 || v >= dur - 1) return
+    skip.setRule(skipSeriesTitle.value || undefined, { intro: v })
+    flashSeek(`片头结束已设为 ${fmtDur(v)}`)
+  } else {
+    const remain = Math.round(dur - pos)
+    if (remain < 1 || remain >= dur) return
+    skip.setRule(skipSeriesTitle.value || undefined, { outro: remain })
+    flashSeek(`片尾时长已设为 ${fmtDur(remain)}`)
+  }
+}
+
+async function performSkip(kind: 'intro' | 'outro'): Promise<void> {
+  const dur = durationNow.value
+  if (!(dur > 0)) return
+  if (kind === 'intro') {
+    const target = Math.min(skipRule.value.intro, Math.max(0, dur - 0.05))
+    if (target <= 0) return
+    await commitSeek(target)
+    flashSeek(`已跳过片头 · ${fmtDur(target)}`)
+    return
+  }
+  if (catalog.nextEpisode && !switching.value) {
+    flashSeek('已跳过片尾 · 下一集')
+    await onNext()
+    return
+  }
+  await commitSeek(Math.max(0, dur - 0.05))
+  flashSeek('已跳过片尾')
+}
+
+function onSkipClick(): void {
+  const p = skipPrompt.value
+  if (p) void performSkip(p.kind)
+}
+
+function runAutoSkip(pos: number, dur: number): void {
+  if (!skip.settings.enabled || !skip.settings.auto) return
+  const action = nextAutoSkip(skipAuto, pos, dur, skipRule.value)
+  if (action) void performSkip(action.kind)
 }
 
 function flashSeek(text: string): void {
@@ -310,6 +405,7 @@ async function startPlayback(startAtOverride?: number): Promise<void> {
   try {
     const pending = catalog.pendingSeek > 0 ? catalog.pendingSeek : 0
     const startAt = startAtOverride ?? pending
+    resetSkipAuto(startAt)
     if (isExo.value) {
       catalog.pendingSeek = 0
       await nextTick()
@@ -380,6 +476,7 @@ watch(
       if (catalog.nextEpisode) void catalog.playNext().catch(() => {})
       return
     }
+    if (s.playing && !s.paused && !s.seeking && !s.eof) runAutoSkip(s.timePos, s.duration)
     if (s.error && exoFallbackUrl !== store.url) {
       exoFallbackUrl = store.url
       store.pushLog('warn', `ExoPlayer 播放失败（${s.error}），自动回退 hls.js 内核`)
@@ -427,6 +524,7 @@ function onTimeUpdate(ev: Event): void {
     playDur.value = v.duration
     videoDuration.value = v.duration
   }
+  if (!v.paused && !v.seeking) runAutoSkip(v.currentTime, v.duration)
   store.flushWatchProgress(false)
   const now = Date.now()
   if (now - lastReport >= 5000 && !v.paused) {
@@ -623,6 +721,13 @@ async function pickEpisode(i: number): Promise<void> {
   } finally {
     switching.value = false
   }
+}
+
+/** 片源上的视频数量标签（探测到的该片源剧集/视频数） */
+function sourceEpisodeLabel(src: { api: string; vodId: string }): string {
+  const p = catalog.sourceProbes[`${src.api}|${src.vodId}`]
+  if (!p?.ok || !p.episodeCount) return ''
+  return `${p.episodeCount} 集`
 }
 
 async function pickSource(idx: number): Promise<void> {
@@ -961,6 +1066,18 @@ onBeforeUnmount(() => {
       <div v-else-if="seekFlash" class="m-stage-hint">{{ seekFlash }}</div>
       <div v-else-if="tvHint" class="m-stage-hint is-tv-hint">{{ tvHint }}</div>
 
+      <!-- 片头/片尾跳过：手动模式在片头/片尾区间显示；自动模式会直接跳过 -->
+      <button
+        v-if="skipPrompt && !errorText"
+        class="m-skip-prompt"
+        :class="skipPrompt.kind"
+        @pointerdown.stop
+        @click.stop="onSkipClick"
+      >
+        <span>{{ skipActionLabel }}</span>
+        <b>{{ fmtDur(skipPrompt.remain) }}</b>
+      </button>
+
       <!-- 出错面板：横屏/电视下 .m-player-body 被隐藏，错误与重试必须在舞台上可见 -->
       <div v-if="errorText" class="m-player-error" role="alert">
         <strong>播放遇到问题</strong>
@@ -1062,6 +1179,13 @@ onBeforeUnmount(() => {
             <button class="m-chip-btn" @click="sheet = 'sources'">片源/线路</button>
             <button class="m-chip-btn" @click="sheet = 'quality'">{{ qualityLabel }}</button>
             <button class="m-chip-btn" @click="sheet = 'speed'">{{ rateLabel }}</button>
+            <button
+              class="m-chip-btn"
+              :class="{ on: skip.settings.enabled && (skipRule.intro > 0 || skipRule.outro > 0) }"
+              @click="sheet = 'skip'"
+            >
+              跳过片头尾
+            </button>
             <button class="m-chip-btn" @click="sheet = 'danmaku'">弹幕设置</button>
             <button class="m-chip-btn" @click="toggleOrientation">{{ landscape ? '竖屏' : '全屏' }}</button>
             <button class="m-chip-btn" @click="onEndPlayback">结束播放</button>
@@ -1099,6 +1223,7 @@ onBeforeUnmount(() => {
         <button class="btn sm ghost" @click="sheet = 'sources'">片源 / 线路</button>
         <button class="btn sm ghost" @click="sheet = 'quality'">{{ qualityLabel }}</button>
         <button class="btn sm ghost" @click="sheet = 'speed'">{{ rateLabel }}</button>
+        <button class="btn sm ghost" @click="sheet = 'skip'">跳过片头尾</button>
         <button class="btn sm ghost" @click="sheet = 'danmaku'">弹幕</button>
         <button class="btn sm ghost" :class="{ active: store.privateMode }" @click="store.togglePrivateMode()">
           私密{{ store.privateMode ? '·开' : '播放' }}
@@ -1147,7 +1272,7 @@ onBeforeUnmount(() => {
             :disabled="switching"
             @click="pickSource(si)"
           >
-            {{ src.siteName || `片源 ${si + 1}` }}
+            {{ src.siteName || `片源 ${si + 1}` }}{{ sourceEpisodeLabel(src) ? ` · ${sourceEpisodeLabel(src)}` : '' }}
           </button>
         </div>
       </section>
@@ -1219,7 +1344,7 @@ onBeforeUnmount(() => {
                 :disabled="switching"
                 @click="pickSource(si)"
               >
-                {{ src.siteName || `片源 ${si + 1}` }}
+                {{ src.siteName || `片源 ${si + 1}` }}{{ sourceEpisodeLabel(src) ? ` · ${sourceEpisodeLabel(src)}` : '' }}
               </button>
             </div>
           </template>
@@ -1369,6 +1494,82 @@ onBeforeUnmount(() => {
             <input v-model="dmColor" type="color" style="flex: none; width: 46px" aria-label="弹幕颜色" />
           </div>
           <p v-if="dmStatus" class="small dim" style="margin-top: 8px">{{ dmStatus.text }}</p>
+        </template>
+
+        <template v-else-if="sheet === 'skip'">
+          <div class="m-sheet-head">
+            <h3>跳过片头片尾</h3>
+            <button class="btn xs ghost" @click="sheet = null">关闭</button>
+          </div>
+          <div class="m-sheet-row" style="margin-top: 0">
+            <button
+              class="btn sm"
+              :class="{ primary: skip.settings.enabled }"
+              data-tv-autofocus="1"
+              @click="onSkipToggle('enabled')"
+            >
+              {{ skip.settings.enabled ? '跳过已开启' : '跳过已关闭' }}
+            </button>
+            <button
+              class="btn sm"
+              :class="{ primary: skip.settings.auto }"
+              :disabled="!skip.settings.enabled"
+              @click="onSkipToggle('auto')"
+            >
+              {{ skip.settings.auto ? '自动跳过：开' : '自动跳过：关' }}
+            </button>
+          </div>
+          <div class="m-skip-row">
+            <span>片头结束</span>
+            <input
+              type="number"
+              inputmode="numeric"
+              min="0"
+              max="3600"
+              step="1"
+              placeholder="0"
+              :disabled="!skip.settings.enabled"
+              :value="skipRule.intro"
+              @change="onSkipInput('intro', $event)"
+            />
+            <span class="m-skip-unit">秒</span>
+            <button
+              class="btn xs ghost"
+              :disabled="!skip.settings.enabled || !skipCanCaptureIntro"
+              @click="captureSkip('intro')"
+            >
+              取当前
+            </button>
+          </div>
+          <div class="m-skip-row">
+            <span>片尾时长</span>
+            <input
+              type="number"
+              inputmode="numeric"
+              min="0"
+              max="3600"
+              step="1"
+              placeholder="0"
+              :disabled="!skip.settings.enabled"
+              :value="skipRule.outro"
+              @change="onSkipInput('outro', $event)"
+            />
+            <span class="m-skip-unit">秒</span>
+            <button
+              class="btn xs ghost"
+              :disabled="!skip.settings.enabled || !skipCanCaptureOutro"
+              @click="captureSkip('outro')"
+            >
+              取当前
+            </button>
+          </div>
+          <p class="small dim" style="margin-top: 8px">
+            {{ skipSeriesTitle ? '按剧名记住，换集 / 换源自动沿用；' : '当前为直链播放，使用全局默认值；' }}
+            片头结束 = 开始播放后跳到的时间；片尾时长 = 距结束多少秒算片尾。关闭「自动跳过」时，片头/片尾区间会显示跳过按钮。
+          </p>
+          <div v-if="skip.hasSeries(skipSeriesTitle)" class="m-sheet-row">
+            <button class="btn sm ghost" @click="skip.resetSeries(skipSeriesTitle)">清除本剧设置</button>
+          </div>
         </template>
       </div>
     </div>

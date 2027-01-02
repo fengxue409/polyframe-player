@@ -96,6 +96,7 @@ fn dispatch(app: &tauri::AppHandle, method: &str, payload: Value) -> Result<Valu
         "keepAlive" => handle.run_mobile_plugin("keepAlive", payload),
         "exportMediaStore" => handle.run_mobile_plugin("exportMediaStore", payload),
         "installApk" => handle.run_mobile_plugin("installApk", payload),
+        "openUpdatePermission" => handle.run_mobile_plugin("openUpdatePermission", payload),
         "sniffPage" => handle.run_mobile_plugin("sniffPage", payload),
         "parseOpen" => handle.run_mobile_plugin("parseOpen", payload),
         "tvInfo" => handle.run_mobile_plugin("tvInfo", payload),

@@ -345,6 +345,10 @@ async fn desktop(
         "update-download" => Ok(app.state::<android_update::AndroidUpdate>().download(&app, None).await),
         "update-pause" => Ok(app.state::<android_update::AndroidUpdate>().pause(&app)),
         "update-install" => Ok(app.state::<android_update::AndroidUpdate>().install(&app).await),
+        "update-permission" => Ok(app
+            .state::<android_update::AndroidUpdate>()
+            .open_permission(&app)
+            .await),
         "update-config" => Ok(app
             .state::<android_update::AndroidUpdate>()
             .configure(&app, &payload)),
@@ -541,7 +545,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             {
                 update_handle
                     .state::<android_update::AndroidUpdate>()
-                    .install(&update_handle)
+                    .install_silent(&update_handle)
                     .await;
             }
         });

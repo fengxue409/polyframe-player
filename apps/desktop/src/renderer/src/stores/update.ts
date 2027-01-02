@@ -24,7 +24,8 @@ const EMPTY: UpdateState = {
   backupAvailable: false,
   replaceOnExit: false,
   channel: '',
-  error: ''
+  error: '',
+  needPermission: false
 }
 
 let initialized = false
@@ -136,6 +137,15 @@ export const useUpdateStore = defineStore('update', {
         if (st) this.st = st
       } catch (error) {
         this.st = { ...this.st, phase: 'error', error: String(error) }
+      }
+    },
+    /** 安卓：跳转系统权限页开启「安装未知应用」/应用存储权限 */
+    async openPermission(): Promise<void> {
+      try {
+        const st = await window.polyframe?.updateOpenPermission?.()
+        if (st) this.st = st
+      } catch (error) {
+        this.st = { ...this.st, phase: 'error', error: String(error), needPermission: true }
       }
     },
     /** 关闭本次版本的就绪提醒（「稍后」/ 遮罩 / Esc） */

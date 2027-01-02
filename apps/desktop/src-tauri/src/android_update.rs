@@ -148,6 +148,7 @@ struct Inner {
     config: Config,
     phase: &'static str,
     error: String,
+    need_permission: bool,
     latest: Option<Value>,
     history: Vec<Value>,
     progress: Option<Value>,
@@ -252,6 +253,7 @@ impl AndroidUpdate {
                 config,
                 phase,
                 error: String::new(),
+                need_permission: false,
                 latest,
                 history: Vec::new(),
                 progress: None,
@@ -338,6 +340,7 @@ impl AndroidUpdate {
             self.cancel.store(true, Ordering::SeqCst);
             inner.phase = "paused";
             inner.error.clear();
+            inner.need_permission = false;
         }
         let snap = self.snapshot_inner(&inner);
         drop(inner);
@@ -372,7 +375,8 @@ impl AndroidUpdate {
             "backupAvailable": false,
             "replaceOnExit": false,
             "channel": inner.channel,
-            "error": inner.error
+            "error": inner.error,
+            "needPermission": inner.need_permission
         })
     }
 
@@ -388,7 +392,20 @@ impl AndroidUpdate {
         } else if phase != "error" {
             inner.error.clear();
         }
+        if phase != "error" {
+            inner.need_permission = false;
+        }
         self.snapshot_inner(&inner)
+    }
+
+    /// 判断错误是否属于权限/只读类问题（需要引导用户去系统设置授权）
+    fn is_permission_error(message: &str) -> bool {
+        let lower = message.to_ascii_lowercase();
+        message.contains("权限")
+            || lower.contains("permission denied")
+            || lower.contains("eacces")
+            || lower.contains("operation not permitted")
+            || lower.contains("read-only file system")
     }
 
     pub fn configure(&self, app: &AppHandle, patch: &Value) -> Value {
@@ -413,6 +430,7 @@ impl AndroidUpdate {
                     inner.latest = None;
                     inner.phase = "idle";
                     inner.error.clear();
+                    inner.need_permission = false;
                     source_changed = true;
                 }
                 inner.config.repo = next;
@@ -890,6 +908,7 @@ impl AndroidUpdate {
             let mut inner = self.inner.lock().unwrap();
             inner.phase = "downloading";
             inner.error.clear();
+            inner.need_permission = false;
             inner.progress = Some(json!({"received": resume_from, "total": asset.size, "speed": 0u64}));
             inner.latest = Some(release.info());
         }
@@ -1294,6 +1313,7 @@ impl AndroidUpdate {
                 inner.progress = None;
                 inner.phase = "downloaded";
                 inner.error.clear();
+                inner.need_permission = false;
                 let snap = self.snapshot_inner(&inner);
                 drop(inner);
                 self.save_pending(&Pending {
@@ -1311,6 +1331,7 @@ impl AndroidUpdate {
                 if self.cancel.load(Ordering::SeqCst) {
                     inner.phase = "paused";
                     inner.error.clear();
+                    inner.need_permission = false;
                     let snap = self.snapshot_inner(&inner);
                     drop(inner);
                     self.emit(app);
@@ -1319,15 +1340,29 @@ impl AndroidUpdate {
                     inner.progress = None;
                     drop(inner);
                     let resume = self.has_partial(&release);
-                    let msg = if resume {
+                    let lower = err.to_ascii_lowercase();
+                    let need_permission = Self::is_permission_error(&err);
+                    let msg = if need_permission {
+                        format!(
+                            "保存升级包失败：应用缺少写入权限，请在系统设置中允许本应用访问存储后重试。\n{err}"
+                        )
+                    } else if lower.contains("no space left") || err.contains("空间不足") {
+                        format!("保存升级包失败：设备存储空间不足，请清理空间后重试。\n{err}")
+                    } else if resume {
                         format!("{err}（已保留断点，将自动续传）")
                     } else {
                         err
                     };
-                    let snap = self.set_phase("error", Some(msg));
+                    let snap = {
+                        let mut inner = self.inner.lock().unwrap();
+                        inner.phase = "error";
+                        inner.error = msg;
+                        inner.need_permission = need_permission;
+                        self.snapshot_inner(&inner)
+                    };
                     self.emit(app);
                     // 手动下载失败时唤醒自动检查循环，尽快进入退避重试/断点续传
-                    if !from_check {
+                    if !from_check && !need_permission {
                         self.reschedule.notify_one();
                     }
                     snap
@@ -1337,6 +1372,15 @@ impl AndroidUpdate {
     }
 
     pub async fn install(&self, app: &AppHandle) -> Value {
+        self.install_with(app, true).await
+    }
+
+    /// 启动时静默尝试安装：缺少权限时只给出提示状态，不自动跳转系统设置页
+    pub async fn install_silent(&self, app: &AppHandle) -> Value {
+        self.install_with(app, false).await
+    }
+
+    async fn install_with(&self, app: &AppHandle, open_settings: bool) -> Value {
         let pkg = self.inner.lock().unwrap().pkg.clone();
         let Some(pkg) = pkg else {
             let snap = self.set_phase("error", Some("尚未下载可安装的 APK".into()));
@@ -1352,20 +1396,56 @@ impl AndroidUpdate {
             let mut inner = self.inner.lock().unwrap();
             inner.phase = "applying";
             inner.error.clear();
+            inner.need_permission = false;
         }
         self.emit(app);
         let result = crate::mobile_plugin::call_async(
             app.clone(),
             "installApk".into(),
-            json!({ "path": pkg.path.to_string_lossy() }),
+            json!({ "path": pkg.path.to_string_lossy(), "openSettings": open_settings }),
         )
         .await;
         let snap = match result {
             Ok(_) => self.set_phase("downloaded", None),
-            Err(err) => self.set_phase("error", Some(format!("调起系统安装器失败：{err}"))),
+            Err(err) => {
+                let need_permission = Self::is_permission_error(&err);
+                let msg = if need_permission {
+                    format!("需要开启安装权限：{err}")
+                } else {
+                    format!("调起系统安装器失败：{err}")
+                };
+                let snap = {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.phase = "error";
+                    inner.error = msg;
+                    inner.need_permission = need_permission;
+                    self.snapshot_inner(&inner)
+                };
+                snap
+            }
         };
         self.emit(app);
         snap
+    }
+
+    /// 引导用户到系统设置页开启升级所需权限（安装未知应用 / 应用详情）
+    pub async fn open_permission(&self, app: &AppHandle) -> Value {
+        let result = crate::mobile_plugin::call_async(
+            app.clone(),
+            "openUpdatePermission".into(),
+            json!({}),
+        )
+        .await;
+        if let Err(err) = result {
+            let snap = {
+                let mut inner = self.inner.lock().unwrap();
+                inner.error = format!("打开权限设置失败：{err}");
+                self.snapshot_inner(&inner)
+            };
+            self.emit(app);
+            return snap;
+        }
+        self.snapshot()
     }
 
     pub async fn probe(&self) -> Value {

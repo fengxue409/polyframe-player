@@ -8,7 +8,7 @@ import { computed, ref, watch } from 'vue'
 import type { CatalogEpisode, CatalogEpisodeGroup } from '@polyframe/shared'
 import { IconCopy, IconLink, IconPlayArrow, IconStar } from '@arco-design/web-vue/es/icon'
 import CardContextMenu, { type CardMenuAction } from './CardContextMenu.vue'
-import { useCatalogStore, formatSourceResolution } from '../stores/catalog'
+import { useCatalogStore, formatSourceResolution, orderSourcesAdFreeFirst } from '../stores/catalog'
 import { usePlayerStore } from '../stores/player'
 
 const store = useCatalogStore()
@@ -21,11 +21,13 @@ const detailEntries = computed(() => store.detailCard?.entries ?? [])
 /** 自动检测为不可用的片源不展示（当前正在查看的片源始终保留） */
 const playableEntries = computed(() => {
   const cur = store.detail ? `${store.detail.api}|${store.detail.vodId}` : ''
-  return detailEntries.value.filter((e) => {
-    if (`${e.api}|${e.vodId}` === cur) return true
-    const p = store.sourceProbes[`${e.api}|${e.vodId}`]
-    return !p || p.ok
-  })
+  return orderSourcesAdFreeFirst(
+    detailEntries.value.filter((e) => {
+      if (`${e.api}|${e.vodId}` === cur) return true
+      const p = store.sourceProbes[`${e.api}|${e.vodId}`]
+      return !p || p.ok
+    })
+  )
 })
 const removedSourceCount = computed(() => detailEntries.value.length - playableEntries.value.length)
 const playingEpisodeUrl = computed(() => player.url)
@@ -36,6 +38,13 @@ function entryResolution(e: { api: string; vodId: string }): string {
   if (!p) return store.detailProbing ? '检测中…' : ''
   if (!p.ok) return '不可用'
   return formatSourceResolution(p)
+}
+
+/** 片源 chip 上的视频数量标签（该站这部剧的剧集/视频数） */
+function entryEpisodeLabel(e: { api: string; vodId: string }): string {
+  const p = store.sourceProbes[`${e.api}|${e.vodId}`]
+  if (!p?.ok || !p.episodeCount) return ''
+  return `${p.episodeCount} 集`
 }
 
 /** 简介清洗：采集站 vod_content 常带 HTML（<p>、&nbsp; 等），剥标签 + 还原实体 + 压缩空白 */
@@ -297,13 +306,14 @@ async function selectCtxAction(key: string): Promise<void> {
                   class="chip"
                   :class="{ active: e.api === store.detail.api && e.vodId === store.detail.vodId }"
                   :disabled="store.detailSwitching"
-                  :title="`${e.siteName}${e.remarks ? ' · ' + e.remarks : ''}${entryResolution(e) ? ' · ' + entryResolution(e) : ''}`"
+                  :title="`${e.siteName}${e.remarks ? ' · ' + e.remarks : ''}${entryResolution(e) ? ' · ' + entryResolution(e) : ''}${entryEpisodeLabel(e) ? ' · ' + entryEpisodeLabel(e) : ''}`"
                   @click="switchSource(e)"
                   @keydown="onCtxKey($event, { kind: 'source', entry: e })"
                   @contextmenu.prevent="onSourceContext($event, e)"
                 >
                   {{ e.siteName }}<span v-if="e.remarks" class="chip-remark"> · {{ e.remarks }}</span>
                   <span v-if="entryResolution(e)" class="chip-remark chip-res"> · {{ entryResolution(e) }}</span>
+                  <span v-if="entryEpisodeLabel(e)" class="chip-remark chip-res"> · {{ entryEpisodeLabel(e) }}</span>
                 </button>
               </div>
             </div>
